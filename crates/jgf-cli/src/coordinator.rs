@@ -568,13 +568,9 @@ impl<L: RoleLaunchService> Supervisor<L> {
             return Ok(self.poll_interval);
         };
         let through_id = last_message.id;
-        let session = self.read_session();
         let prompt = self.turn_prompt(&messages);
-        let request = if session.is_some() {
-            self.turn_request(prompt.clone())
-        } else {
-            self.turn_request(self.with_history(&role, &messages, &prompt))
-        };
+        let request = self.turn_request(prompt);
+        let session = self.read_session();
 
         self.status.state = CoordinatorState::Running;
         self.status.last_error = None;
@@ -596,8 +592,7 @@ impl<L: RoleLaunchService> Supervisor<L> {
             if self.clear_session().is_err() {
                 return self.fail("could not clear the saved coordinator session");
             }
-            let fresh_request = self.turn_request(self.with_history(&role, &messages, &prompt));
-            child = match self.launch_turn(&fresh_request, None) {
+            child = match self.launch_turn(&request, None) {
                 Ok(child) => child,
                 Err(_) => return self.fail("lab scheduler refused the fresh coordinator turn"),
             };
@@ -714,34 +709,6 @@ impl<L: RoleLaunchService> Supervisor<L> {
             CoordinatorRole::Lab => turn_prompt(messages),
             CoordinatorRole::Project(project) => co_coordinator_turn_prompt(project, messages),
         }
-    }
-
-    /// Prepends the recent conversation to `prompt` for a fresh session.
-    ///
-    /// A resumed session already remembers the conversation. A fresh one only
-    /// gets the unread messages, so without this it forgets everything the user
-    /// said before (a repository name, a decision). The history is the role's
-    /// already-read messages plus, for the Lab Coordinator, its own replies to
-    /// the user. A history that cannot be read leaves the prompt unchanged.
-    fn with_history(&self, role: &HubRole, unread: &[Message], prompt: &str) -> String {
-        let unread_ids: HashSet<u64> = unread.iter().map(|message| message.id).collect();
-        let mut history: Vec<Message> = match self.router.mailbox(role) {
-            Ok(messages) => messages
-                .into_iter()
-                .filter(|message| !unread_ids.contains(&message.id))
-                .collect(),
-            Err(_) => return prompt.to_string(),
-        };
-        if matches!(role, HubRole::LabCoordinator)
-            && let Ok(replies) = self.router.mailbox(&HubRole::User)
-        {
-            history.extend(
-                replies
-                    .into_iter()
-                    .filter(|message| message.from == HubRole::LabCoordinator),
-            );
-        }
-        history_prompt(history, prompt)
     }
 
     fn turn_request(&self, prompt: String) -> RoleLaunch {
@@ -1087,41 +1054,6 @@ fn co_coordinator_request(project: &str, prompt: String) -> RoleLaunch {
         max_turns: TURN_MAX_TURNS,
         max_budget_usd: TURN_MAX_BUDGET_USD,
     }
-}
-
-/// Most messages of earlier conversation given to a fresh session.
-const HISTORY_MESSAGES: usize = 30;
-/// Longest message body kept in the history, in characters.
-const HISTORY_BODY_CHARS: usize = 2000;
-
-/// Puts the newest [`HISTORY_MESSAGES`] of `history` before `prompt`, oldest first.
-fn history_prompt(mut history: Vec<Message>, prompt: &str) -> String {
-    if history.is_empty() {
-        return prompt.to_string();
-    }
-    history.sort_by_key(|message| message.id);
-    let start = history.len().saturating_sub(HISTORY_MESSAGES);
-    let mut text = String::from(
-        "# Earlier conversation\n\
-         Your previous session could not be resumed. These are the most recent messages \
-         you already handled, oldest first. Treat what the user told you here (names, \
-         repositories, decisions) as still true.\n\n",
-    );
-    for message in &history[start..] {
-        let body: String = message.body.chars().take(HISTORY_BODY_CHARS).collect();
-        let cut = if message.body.chars().count() > HISTORY_BODY_CHARS {
-            " [truncated]"
-        } else {
-            ""
-        };
-        text.push_str(&format!(
-            "- Message {} from {} to {}: {}{cut}\n",
-            message.id, message.from, message.to, body
-        ));
-    }
-    text.push_str("\n# New messages\n\n");
-    text.push_str(prompt);
-    text
 }
 
 fn turn_prompt(messages: &[Message]) -> String {
@@ -1953,126 +1885,6 @@ mod tests {
         assert!(!last_error.contains('\n'));
         assert!(last_error.ends_with('…'));
         assert!(last_error.chars().count() <= MAX_SPAWN_ERROR_CHARS + 40);
-    }
-
-    fn add_earlier_conversation(config: &CoordinatorConfig) {
-        let router = Router::open(config.state_dir.join("routing")).expect("router");
-        router
-            .send(OutgoingMessage::new(
-                HubRole::User,
-                HubRole::LabCoordinator,
-                MessageKind::UserRequest,
-                "repo",
-                "The repository is acme/widgets",
-            ))
-            .expect("earlier user message");
-        router.ack(&HubRole::LabCoordinator).expect("ack earlier");
-        router
-            .send(OutgoingMessage::new(
-                HubRole::LabCoordinator,
-                HubRole::User,
-                MessageKind::Report,
-                "",
-                "Noted: acme/widgets",
-            ))
-            .expect("earlier reply");
-    }
-
-    #[test]
-    fn a_fresh_session_gets_the_earlier_conversation() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let config = make_config(root.path());
-        add_earlier_conversation(&config);
-        add_message(&config);
-        let executor = FakeRoleLaunchExecutor::new(root.path(), [FakeTurn::Success("s1")]);
-        let mut supervisor = supervisor(&config, &executor);
-
-        assert_eq!(run_single_poll(&mut supervisor), Duration::ZERO);
-        let executions = executor.executions.lock().expect("executions");
-        let prompt = executions[0].argv.last().expect("prompt");
-        assert!(prompt.contains("# Earlier conversation"), "{prompt}");
-        assert!(
-            prompt.contains("The repository is acme/widgets"),
-            "{prompt}"
-        );
-        assert!(prompt.contains("Noted: acme/widgets"), "{prompt}");
-        let earlier = prompt.find("acme/widgets").expect("history");
-        let new = prompt.find("Do the task").expect("new message");
-        assert!(earlier < new, "history comes before the new messages");
-    }
-
-    #[test]
-    fn a_resumed_session_gets_only_the_new_messages() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let config = make_config(root.path());
-        add_earlier_conversation(&config);
-        add_message(&config);
-        fs::create_dir_all(config.coordinator_dir()).expect("coordinator directory");
-        fs::write(config.coordinator_dir().join(SESSION_FILE), "saved").expect("session");
-        let executor = FakeRoleLaunchExecutor::new(root.path(), [FakeTurn::Success("saved")]);
-        let mut supervisor = supervisor(&config, &executor);
-
-        assert_eq!(run_single_poll(&mut supervisor), Duration::ZERO);
-        let executions = executor.executions.lock().expect("executions");
-        let prompt = executions[0].argv.last().expect("prompt");
-        assert!(!prompt.contains("Earlier conversation"), "{prompt}");
-        assert!(prompt.contains("Do the task"));
-    }
-
-    #[test]
-    fn a_failed_resume_retries_with_the_earlier_conversation() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let config = make_config(root.path());
-        add_earlier_conversation(&config);
-        add_message(&config);
-        fs::create_dir_all(config.coordinator_dir()).expect("coordinator directory");
-        fs::write(config.coordinator_dir().join(SESSION_FILE), "gone").expect("session");
-        let executor = FakeRoleLaunchExecutor::new(
-            root.path(),
-            [FakeTurn::ResumeFailure, FakeTurn::Success("new-session")],
-        );
-        let mut supervisor = supervisor(&config, &executor);
-
-        assert_eq!(run_single_poll(&mut supervisor), Duration::ZERO);
-        let executions = executor.executions.lock().expect("executions");
-        assert!(
-            !executions[0]
-                .argv
-                .last()
-                .expect("p")
-                .contains("Earlier conversation")
-        );
-        assert!(
-            executions[1]
-                .argv
-                .last()
-                .expect("p")
-                .contains("The repository is acme/widgets")
-        );
-    }
-
-    #[test]
-    fn history_keeps_the_newest_messages_and_truncates_long_bodies() {
-        let message = |id: u64, body: String| Message {
-            id,
-            from: HubRole::User,
-            to: HubRole::LabCoordinator,
-            kind: MessageKind::UserRequest,
-            project: None,
-            subject: String::new(),
-            body,
-            at_ms: 0,
-            wakes: true,
-        };
-        let mut history: Vec<Message> = (1..=40).map(|id| message(id, format!("m{id}"))).collect();
-        history.push(message(41, "x".repeat(HISTORY_BODY_CHARS + 5)));
-
-        let text = history_prompt(history, "NEW");
-
-        assert!(!text.contains("Message 11 "), "oldest messages are dropped");
-        assert!(text.contains("Message 12 from"));
-        assert!(text.contains("[truncated]"));
-        assert!(text.ends_with("NEW"));
     }
 
     #[test]
