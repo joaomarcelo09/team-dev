@@ -116,6 +116,9 @@ pub struct RoleExecution {
     pub worktree: PathBuf,
     /// Private scratch home for this role.
     pub scratch_home: PathBuf,
+    /// Whether Claude's session store survives into the next launch, so a
+    /// saved session can be resumed. Only the coordinators resume sessions.
+    pub persist_session: bool,
     /// Claude executable arguments, including the skill and standards prompt.
     pub argv: Vec<String>,
     /// Process wall-clock limit.
@@ -516,6 +519,7 @@ impl<'a> RoleLauncher<'a> {
             worker_id: request.worker_id.clone(),
             worktree,
             scratch_home,
+            persist_session,
             argv,
             timeout: request.timeout,
             scope,

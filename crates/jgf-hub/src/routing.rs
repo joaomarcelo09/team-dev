@@ -534,6 +534,16 @@ impl Router {
         Ok(messages.into_iter().skip(cursor).collect())
     }
 
+    /// Every message ever delivered to `role`, read or not, in delivery order.
+    ///
+    /// Mailboxes are append-only, so this is the role's full conversation
+    /// history; the supervisor uses it to rebuild context for a fresh session.
+    pub fn mailbox(&self, role: &Role) -> Result<Vec<Message>, RoutingError> {
+        role.validate()?;
+        let _lock = self.lock_shared()?;
+        self.read_messages(role)
+    }
+
     /// Oldest unread message of `role`, without advancing the cursor.
     pub fn next_unread(&self, role: &Role) -> Result<Option<Message>, RoutingError> {
         role.validate()?;
@@ -954,6 +964,35 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn mailbox_returns_read_and_unread_messages() {
+        let root = TempRoot::new();
+        let router = Router::open(root.path()).expect("router");
+        for body in ["first", "second"] {
+            router
+                .send(OutgoingMessage::new(
+                    Role::User,
+                    Role::LabCoordinator,
+                    MessageKind::UserRequest,
+                    "s",
+                    body,
+                ))
+                .expect("send");
+        }
+        router
+            .ack_through(&Role::LabCoordinator, 1)
+            .expect("ack first");
+
+        let all = router.mailbox(&Role::LabCoordinator).expect("mailbox");
+        let unread = router.inbox(&Role::LabCoordinator).expect("inbox");
+
+        assert_eq!(
+            all.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert_eq!(unread.len(), 1);
     }
 
     fn project(raw: &str) -> ProjectId {

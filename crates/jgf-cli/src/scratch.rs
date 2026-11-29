@@ -68,7 +68,29 @@ impl ScratchHome {
     ///
     /// The host credentials file is only checked and linked, never opened.
     pub fn prepare(root: impl Into<PathBuf>, real_home: &Path) -> Result<Self, ScratchError> {
-        let root = root.into();
+        Self::prepare_inner(root.into(), real_home, false)
+    }
+
+    /// Like [`Self::prepare`], but keeps Claude's session store
+    /// (`claude/projects`) from the previous launch.
+    ///
+    /// Roles that resume a saved session (the coordinators) need it: without
+    /// the store, `--resume` fails and every turn starts a new conversation
+    /// that has forgotten everything said before. Everything else in the
+    /// scratch home is still recreated. A session store that is not a plain
+    /// directory (for example a symlink planted by an earlier child) is dropped.
+    pub fn prepare_keeping_sessions(
+        root: impl Into<PathBuf>,
+        real_home: &Path,
+    ) -> Result<Self, ScratchError> {
+        Self::prepare_inner(root.into(), real_home, true)
+    }
+
+    fn prepare_inner(
+        root: PathBuf,
+        real_home: &Path,
+        keep_sessions: bool,
+    ) -> Result<Self, ScratchError> {
         let real_home =
             fs::canonicalize(real_home).map_err(|source| io_error(real_home, source))?;
         let credentials = real_home.join(HOST_CLAUDE_DIR).join(CREDENTIALS_FILE);
@@ -76,12 +98,21 @@ impl ScratchHome {
 
         // Every child gets a fresh scratch home, so nothing an earlier child wrote stays
         // behind; the only file in the Claude config dir is the credentials link.
+        let kept_sessions = if keep_sessions {
+            set_aside_sessions(&root)?
+        } else {
+            None
+        };
         if fs::symlink_metadata(&root).is_ok() {
             fs::remove_dir_all(&root).map_err(|source| io_error(&root, source))?;
         }
         create_private_dir(&root)?;
         for dir in ["home", "config", "data", "cache", "gh", "claude"] {
             create_private_dir(&root.join(dir))?;
+        }
+        if let Some(kept) = kept_sessions {
+            let sessions = root.join("claude").join(SESSION_STORE_DIR);
+            fs::rename(&kept, &sessions).map_err(|source| io_error(&sessions, source))?;
         }
 
         let link = root.join("claude").join(CREDENTIALS_FILE);
@@ -196,6 +227,30 @@ fn check_credentials(path: &Path) -> Result<(), ScratchError> {
     }
 }
 
+/// Claude's per-project session transcripts, inside `CLAUDE_CONFIG_DIR`.
+const SESSION_STORE_DIR: &str = "projects";
+
+/// Moves the session store next to the scratch root so the reset does not
+/// delete it. Returns where it was moved, or `None` when there is nothing to keep.
+fn set_aside_sessions(root: &Path) -> Result<Option<PathBuf>, ScratchError> {
+    let sessions = root.join("claude").join(SESSION_STORE_DIR);
+    let is_plain_dir = fs::symlink_metadata(&sessions)
+        .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink());
+    let is_plain_claude_dir = fs::symlink_metadata(root.join("claude"))
+        .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink());
+    if !is_plain_dir || !is_plain_claude_dir {
+        return Ok(None);
+    }
+    let mut aside_name = root.file_name().unwrap_or_default().to_os_string();
+    aside_name.push(".sessions");
+    let aside = root.with_file_name(aside_name);
+    if fs::symlink_metadata(&aside).is_ok() {
+        fs::remove_dir_all(&aside).map_err(|source| io_error(&aside, source))?;
+    }
+    fs::rename(&sessions, &aside).map_err(|source| io_error(&aside, source))?;
+    Ok(Some(aside))
+}
+
 fn create_private_dir(path: &Path) -> Result<(), ScratchError> {
     fs::DirBuilder::new()
         .recursive(true)
@@ -257,6 +312,47 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn coordinators_keep_their_claude_sessions_and_nothing_else() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let host = host_home(root.path());
+        fs::write(host.join(HOST_CLAUDE_DIR).join(CREDENTIALS_FILE), b"x").expect("credentials");
+        let scratch_root = root.path().join("scratch");
+        let first = ScratchHome::prepare_keeping_sessions(&scratch_root, &host).expect("prepare");
+        let transcript = first
+            .claude_config()
+            .join("projects/-workspace/session-1.jsonl");
+        fs::create_dir_all(transcript.parent().expect("parent")).expect("session dir");
+        fs::write(&transcript, "turn 1").expect("transcript");
+        fs::write(first.home().join("left-over"), "x").expect("left-over file");
+
+        let second = ScratchHome::prepare_keeping_sessions(&scratch_root, &host).expect("again");
+
+        assert_eq!(fs::read_to_string(&transcript).expect("kept"), "turn 1");
+        assert!(!second.home().join("left-over").exists());
+        assert!(fs::symlink_metadata(second.credentials_link()).is_ok());
+
+        let third = ScratchHome::prepare(&scratch_root, &host).expect("fresh");
+        assert!(!third.claude_config().join("projects").exists());
+    }
+
+    #[test]
+    fn a_symlinked_session_store_is_dropped() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let host = host_home(root.path());
+        fs::write(host.join(HOST_CLAUDE_DIR).join(CREDENTIALS_FILE), b"x").expect("credentials");
+        let scratch_root = root.path().join("scratch");
+        let first = ScratchHome::prepare_keeping_sessions(&scratch_root, &host).expect("prepare");
+        let elsewhere = root.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).expect("elsewhere");
+        symlink(&elsewhere, first.claude_config().join("projects")).expect("planted link");
+
+        let second = ScratchHome::prepare_keeping_sessions(&scratch_root, &host).expect("again");
+
+        assert!(!second.claude_config().join("projects").exists());
+        assert!(elsewhere.is_dir());
     }
 
     #[test]

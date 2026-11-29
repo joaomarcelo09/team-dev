@@ -720,7 +720,12 @@ impl ClaudeSandbox {
                 };
             }
         };
-        let scratch = match ScratchHome::prepare(&execution.scratch_home, &host_home) {
+        let scratch = if execution.persist_session {
+            ScratchHome::prepare_keeping_sessions(&execution.scratch_home, &host_home)
+        } else {
+            ScratchHome::prepare(&execution.scratch_home, &host_home)
+        };
+        let scratch = match scratch {
             Ok(scratch) => scratch,
             Err(error) => {
                 return ChildRun {
