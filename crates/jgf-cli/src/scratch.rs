@@ -68,7 +68,33 @@ impl ScratchHome {
     ///
     /// The host credentials file is only checked and linked, never opened.
     pub fn prepare(root: impl Into<PathBuf>, real_home: &Path) -> Result<Self, ScratchError> {
-        let root = root.into();
+        Self::prepare_inner(root.into(), real_home, None)
+    }
+
+    /// Like [`Self::prepare`], but keeps Claude's session store
+    /// (`claude/projects`) across launches and across Stop.
+    ///
+    /// Roles that resume a saved session (the coordinators) need it: without
+    /// the store, `--resume` fails and every turn starts a new conversation
+    /// that has forgotten everything said before. The store lives in
+    /// `durable` between launches; everything else in the scratch home is
+    /// still recreated. A store that is not a plain directory (for example a
+    /// symlink planted by an earlier child) is dropped. The scratch home is
+    /// marked so that [`preserve_sessions`] saves the store when the lab
+    /// world is torn down.
+    pub fn prepare_keeping_sessions(
+        root: impl Into<PathBuf>,
+        real_home: &Path,
+        durable: &Path,
+    ) -> Result<Self, ScratchError> {
+        Self::prepare_inner(root.into(), real_home, Some(durable))
+    }
+
+    fn prepare_inner(
+        root: PathBuf,
+        real_home: &Path,
+        durable: Option<&Path>,
+    ) -> Result<Self, ScratchError> {
         let real_home =
             fs::canonicalize(real_home).map_err(|source| io_error(real_home, source))?;
         let credentials = real_home.join(HOST_CLAUDE_DIR).join(CREDENTIALS_FILE);
@@ -76,12 +102,20 @@ impl ScratchHome {
 
         // Every child gets a fresh scratch home, so nothing an earlier child wrote stays
         // behind; the only file in the Claude config dir is the credentials link.
+        if let Some(durable) = durable {
+            save_sessions(&root, durable)?;
+        }
         if fs::symlink_metadata(&root).is_ok() {
             fs::remove_dir_all(&root).map_err(|source| io_error(&root, source))?;
         }
         create_private_dir(&root)?;
         for dir in ["home", "config", "data", "cache", "gh", "claude"] {
             create_private_dir(&root.join(dir))?;
+        }
+        if let Some(durable) = durable {
+            restore_sessions(&root, durable)?;
+            fs::write(root.join(KEEP_SESSIONS_MARKER), DURABLE_MARKER_TEXT)
+                .map_err(|source| io_error(root.join(KEEP_SESSIONS_MARKER), source))?;
         }
 
         let link = root.join("claude").join(CREDENTIALS_FILE);
@@ -196,6 +230,93 @@ fn check_credentials(path: &Path) -> Result<(), ScratchError> {
     }
 }
 
+/// Claude's per-project session transcripts, inside `CLAUDE_CONFIG_DIR`.
+const SESSION_STORE_DIR: &str = "projects";
+
+/// Marks a scratch home whose session store must survive teardown.
+const KEEP_SESSIONS_MARKER: &str = ".keep-sessions";
+const DURABLE_MARKER_TEXT: &str = "claude/projects is saved on teardown\n";
+/// Directory, next to the lab's scratch root, that holds saved session stores.
+const DURABLE_SESSIONS_DIR: &str = "sessions";
+
+/// Where the session store of the scratch home `role_root` (below
+/// `scratch_root`) is kept while the scratch home does not exist.
+pub(crate) fn durable_sessions_dir(scratch_root: &Path, role_root: &Path) -> Option<PathBuf> {
+    let relative = role_root.strip_prefix(scratch_root).ok()?;
+    if relative.as_os_str().is_empty() {
+        return None;
+    }
+    Some(
+        scratch_root
+            .with_file_name(DURABLE_SESSIONS_DIR)
+            .join(relative),
+    )
+}
+
+/// Saves the session store of every marked scratch home below
+/// `scratch_root`, before the lab world deletes the scratch root.
+///
+/// Only scratch homes prepared with
+/// [`ScratchHome::prepare_keeping_sessions`] are marked; coders and reviewers
+/// keep nothing. Symlinks are never followed.
+pub(crate) fn preserve_sessions(scratch_root: &Path) -> Result<(), ScratchError> {
+    let mut pending = vec![scratch_root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        if !is_plain_dir(&dir) {
+            continue;
+        }
+        if dir != scratch_root && fs::symlink_metadata(dir.join(KEEP_SESSIONS_MARKER)).is_ok() {
+            if let Some(durable) = durable_sessions_dir(scratch_root, &dir) {
+                save_sessions(&dir, &durable)?;
+            }
+            continue;
+        }
+        if dir
+            .strip_prefix(scratch_root)
+            .map_or(0, |rel| rel.components().count())
+            >= 2
+        {
+            continue;
+        }
+        let entries = fs::read_dir(&dir).map_err(|source| io_error(&dir, source))?;
+        for entry in entries {
+            let entry = entry.map_err(|source| io_error(&dir, source))?;
+            pending.push(entry.path());
+        }
+    }
+    Ok(())
+}
+
+/// Moves `root/claude/projects` to `durable/projects`, replacing an older copy.
+/// A missing or non-plain store leaves `durable` unchanged.
+fn save_sessions(root: &Path, durable: &Path) -> Result<(), ScratchError> {
+    let sessions = root.join("claude").join(SESSION_STORE_DIR);
+    if !is_plain_dir(&root.join("claude")) || !is_plain_dir(&sessions) {
+        return Ok(());
+    }
+    create_private_dir(durable)?;
+    let saved = durable.join(SESSION_STORE_DIR);
+    if fs::symlink_metadata(&saved).is_ok() {
+        fs::remove_dir_all(&saved).map_err(|source| io_error(&saved, source))?;
+    }
+    fs::rename(&sessions, &saved).map_err(|source| io_error(&saved, source))
+}
+
+/// Moves `durable/projects` back into the freshly created `root/claude`.
+fn restore_sessions(root: &Path, durable: &Path) -> Result<(), ScratchError> {
+    let saved = durable.join(SESSION_STORE_DIR);
+    if !is_plain_dir(durable) || !is_plain_dir(&saved) {
+        return Ok(());
+    }
+    let sessions = root.join("claude").join(SESSION_STORE_DIR);
+    fs::rename(&saved, &sessions).map_err(|source| io_error(&sessions, source))
+}
+
+fn is_plain_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+}
+
 fn create_private_dir(path: &Path) -> Result<(), ScratchError> {
     fs::DirBuilder::new()
         .recursive(true)
@@ -257,6 +378,91 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o700);
+    }
+
+    fn credentials_home(root: &Path) -> PathBuf {
+        let host = host_home(root);
+        fs::write(host.join(HOST_CLAUDE_DIR).join(CREDENTIALS_FILE), b"x").expect("credentials");
+        host
+    }
+
+    fn write_transcript(scratch: &ScratchHome, text: &str) -> PathBuf {
+        let transcript = scratch
+            .claude_config()
+            .join("projects/-workspace/session-1.jsonl");
+        fs::create_dir_all(transcript.parent().expect("parent")).expect("session dir");
+        fs::write(&transcript, text).expect("transcript");
+        transcript
+    }
+
+    #[test]
+    fn coordinators_keep_their_claude_sessions_and_nothing_else() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let host = credentials_home(root.path());
+        let role = root.path().join("scratch/lab-coordinator/lab-coordinator");
+        let durable = root.path().join("sessions/lab-coordinator/lab-coordinator");
+        let first = ScratchHome::prepare_keeping_sessions(&role, &host, &durable).expect("first");
+        let transcript = write_transcript(&first, "turn 1");
+        fs::write(first.home().join("left-over"), "x").expect("left-over file");
+
+        let second = ScratchHome::prepare_keeping_sessions(&role, &host, &durable).expect("again");
+
+        assert_eq!(fs::read_to_string(&transcript).expect("kept"), "turn 1");
+        assert!(!second.home().join("left-over").exists());
+        assert!(fs::symlink_metadata(second.credentials_link()).is_ok());
+
+        let fresh = ScratchHome::prepare(&role, &host).expect("fresh");
+        assert!(!fresh.claude_config().join("projects").exists());
+    }
+
+    #[test]
+    fn sessions_survive_teardown_and_come_back_on_the_next_launch() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let host = credentials_home(root.path());
+        let scratch_root = root.path().join("world/scratch");
+        let coordinator = scratch_root.join("lab-coordinator/lab-coordinator");
+        let coder = scratch_root.join("project-a/coder-1");
+        let durable = durable_sessions_dir(&scratch_root, &coordinator).expect("durable dir");
+        assert_eq!(
+            durable,
+            root.path()
+                .join("world/sessions/lab-coordinator/lab-coordinator")
+        );
+        let kept = ScratchHome::prepare_keeping_sessions(&coordinator, &host, &durable)
+            .expect("coordinator");
+        let transcript = write_transcript(&kept, "before stop");
+        let throwaway = ScratchHome::prepare(&coder, &host).expect("coder");
+        write_transcript(&throwaway, "coder run");
+
+        preserve_sessions(&scratch_root).expect("preserve");
+        fs::remove_dir_all(&scratch_root).expect("teardown");
+
+        assert!(
+            !root.path().join("world/sessions/project-a").exists(),
+            "coders keep nothing"
+        );
+        ScratchHome::prepare_keeping_sessions(&coordinator, &host, &durable).expect("restart");
+        assert_eq!(
+            fs::read_to_string(&transcript).expect("restored"),
+            "before stop"
+        );
+    }
+
+    #[test]
+    fn a_symlinked_session_store_is_dropped() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let host = credentials_home(root.path());
+        let role = root.path().join("scratch/lab-coordinator/lab-coordinator");
+        let durable = root.path().join("sessions/lab-coordinator/lab-coordinator");
+        let first = ScratchHome::prepare_keeping_sessions(&role, &host, &durable).expect("first");
+        let elsewhere = root.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).expect("elsewhere");
+        symlink(&elsewhere, first.claude_config().join("projects")).expect("planted link");
+
+        let second = ScratchHome::prepare_keeping_sessions(&role, &host, &durable).expect("again");
+
+        assert!(!second.claude_config().join("projects").exists());
+        assert!(elsewhere.is_dir());
     }
 
     #[test]

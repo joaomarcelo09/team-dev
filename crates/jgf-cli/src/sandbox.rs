@@ -28,7 +28,7 @@ use crate::{
     e2e::{KillSwitch, RunOutcome},
     lab_world::{EndOfLifePolicy, LabWorld, LabWorldSpec, RunEnd, WorldStatus},
     roles::{BrokerSurface, MessageSurface, RoleExecution},
-    scratch::{ScratchHome, real_home},
+    scratch::{ScratchHome, durable_sessions_dir, preserve_sessions, real_home},
 };
 
 #[cfg(test)]
@@ -706,6 +706,22 @@ impl ClaudeSandbox {
         }
     }
 
+    /// Where the session store of the role scratch home `role_root` is kept
+    /// between launches and across Stop.
+    fn durable_sessions(&self, role_root: &Path) -> Result<PathBuf, String> {
+        let scratch_root = self
+            .live
+            .lock()
+            .map_err(|_| "jg-sandbox state lock is poisoned".to_string())?
+            .as_ref()
+            .map(|active| active.scratch_root.clone())
+            .ok_or_else(|| "jg-sandbox world is not running".to_string())?;
+        let scratch_root = fs::canonicalize(&scratch_root)
+            .map_err(|error| format!("could not resolve the Claude scratch root: {error}"))?;
+        durable_sessions_dir(&scratch_root, role_root)
+            .ok_or_else(|| "role scratch home is outside the lab scratch root".to_string())
+    }
+
     pub(crate) fn execute_role(
         &self,
         execution: RoleExecution,
@@ -720,7 +736,24 @@ impl ClaudeSandbox {
                 };
             }
         };
-        let scratch = match ScratchHome::prepare(&execution.scratch_home, &host_home) {
+        let scratch = if execution.persist_session {
+            match self.durable_sessions(&execution.scratch_home) {
+                Ok(durable) => ScratchHome::prepare_keeping_sessions(
+                    &execution.scratch_home,
+                    &host_home,
+                    &durable,
+                ),
+                Err(error) => {
+                    return ChildRun {
+                        spawn_error: Some(error),
+                        ..ChildRun::default()
+                    };
+                }
+            }
+        } else {
+            ScratchHome::prepare(&execution.scratch_home, &host_home)
+        };
+        let scratch = match scratch {
             Ok(scratch) => scratch,
             Err(error) => {
                 return ChildRun {
@@ -817,12 +850,17 @@ fn cleanup_after_destroy(
     };
     let scratch_result = match fs::symlink_metadata(scratch_root) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-            fs::remove_dir_all(scratch_root).map_err(|error| {
-                format!(
-                    "could not remove Claude scratch home at {}: {error}",
-                    scratch_root.display()
-                )
-            })
+            // Coordinator sessions outlive the world, so a later Start resumes them.
+            preserve_sessions(scratch_root)
+                .map_err(|error| format!("could not save coordinator sessions: {error}"))
+                .and_then(|()| {
+                    fs::remove_dir_all(scratch_root).map_err(|error| {
+                        format!(
+                            "could not remove Claude scratch home at {}: {error}",
+                            scratch_root.display()
+                        )
+                    })
+                })
         }
         Ok(_) => Err(format!(
             "refusing to remove unexpected Claude scratch path {}",
@@ -1322,6 +1360,40 @@ mod tests {
         fs::set_permissions(&unsafe_scratch, fs::Permissions::from_mode(0o755))
             .expect("unsafe scratch mode");
         assert!(ensure_scratch_directory(&unsafe_scratch).is_err());
+    }
+
+    #[test]
+    fn teardown_keeps_coordinator_sessions_for_the_next_start() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state_dir = temp.path().join("world/state");
+        let scratch_root = temp.path().join("world/scratch");
+        fs::create_dir_all(&state_dir).expect("state directory");
+        let host_home = temp.path().join("host");
+        fs::create_dir_all(host_home.join(".claude")).expect("host claude dir");
+        fs::write(host_home.join(".claude/.credentials.json"), "x").expect("credentials");
+        let role = scratch_root.join("lab-coordinator/lab-coordinator");
+        let durable = durable_sessions_dir(&scratch_root, &role).expect("durable");
+        let scratch =
+            ScratchHome::prepare_keeping_sessions(&role, &host_home, &durable).expect("scratch");
+        let transcript = scratch.claude_config().join("projects/-workspace/s.jsonl");
+        fs::create_dir_all(transcript.parent().expect("parent")).expect("session dir");
+        fs::write(&transcript, "remember acme/widgets").expect("transcript");
+
+        let result = cleanup_after_destroy(
+            Ok(()),
+            &mut None,
+            &mut None,
+            &mut None,
+            &state_dir,
+            &scratch_root,
+        );
+
+        assert_eq!(result, Ok(()));
+        assert!(!scratch_root.exists(), "the scratch root is still removed");
+        assert_eq!(
+            fs::read_to_string(durable.join("projects/-workspace/s.jsonl")).expect("saved"),
+            "remember acme/widgets"
+        );
     }
 
     #[test]
