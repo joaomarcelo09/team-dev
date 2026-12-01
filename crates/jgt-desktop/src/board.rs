@@ -15,7 +15,7 @@ use iced::{
 };
 use jgt_core::{
     Actor, Finding, ReviewDecision, Session, Severity, Task, TaskEvent, TaskEventKind, TaskPriority, TaskStatus,
-    TestStatus, WaitingKind,
+    TestStatus, WaitingKind, config::TeamType,
 };
 
 /// Id of the "+" form's title input.
@@ -356,6 +356,33 @@ const fn others(skip: usize) -> [Column; 9] {
     out
 }
 
+fn is_hidden_column(team_type: TeamType, status: TaskStatus) -> bool {
+    team_type == TeamType::Independent && matches!(status, TaskStatus::ToCommit | TaskStatus::ToPush | TaskStatus::ToOpenPr)
+}
+
+fn visible_columns(team_type: TeamType) -> Vec<TaskStatus> {
+    TaskStatus::ALL.iter().copied().filter(|status| !is_hidden_column(team_type, *status)).collect()
+}
+
+fn move_to_options(status: TaskStatus, team_type: TeamType) -> Vec<Column> {
+    MOVE_TO[status.index()]
+        .iter()
+        .copied()
+        .filter(|column| !is_hidden_column(team_type, column.0))
+        .collect()
+}
+
+fn adjacent_visible_status(status: TaskStatus, right: bool, team_type: TeamType) -> Option<TaskStatus> {
+    let mut next = if right { status.next() } else { status.prev() };
+    while let Some(candidate) = next {
+        if !is_hidden_column(team_type, candidate) {
+            return Some(candidate);
+        }
+        next = if right { candidate.next() } else { candidate.prev() };
+    }
+    None
+}
+
 impl std::fmt::Display for Column {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.0.label())
@@ -373,7 +400,7 @@ pub fn board<'a>(app: &'a App, workspace: &str, theme: &Theme) -> Element<'a, Ms
         return container(muted("Loading the Board…")).center(Fill).into();
     };
     let mut lanes = row![].spacing(12).padding(Padding { top: 6.0, right: 16.0, bottom: 14.0, left: 16.0 }).height(Fill);
-    for status in TaskStatus::ALL.iter().copied() {
+    for status in visible_columns(app.team_type) {
         lanes = lanes.push(lane(app, tasks, status, theme));
     }
     let columns = scrollable(lanes)
@@ -570,13 +597,14 @@ fn card<'a>(app: &'a App, task: &'a Task, index: usize, len: usize, at: Target, 
         .style(style::ghost)
         .padding([1, 6]);
     let id = task.id.clone();
-    let move_to = pick_list(&MOVE_TO[task.status.index()][..], None::<Column>, move |c: Column| Msg::MoveTask { id: id.clone(), to: c.0, position: None })
+    let choices = move_to_options(task.status, app.team_type);
+    let move_to = pick_list(choices, None::<Column>, move |c: Column| Msg::MoveTask { id: id.clone(), to: c.0, position: None })
         .placeholder("Move to…")
         .text_size(style::fs(11))
         .padding([2, 6]);
     let controls = row![
-        tip(arrow("←", task.status.prev()), "Move left"),
-        tip(arrow("→", task.status.next()), "Move right"),
+        tip(arrow("←", adjacent_visible_status(task.status, false, app.team_type)), "Move left"),
+        tip(arrow("→", adjacent_visible_status(task.status, true, app.team_type)), "Move right"),
         tip(reorder_btn, target_choice.tooltip()),
         space::horizontal(),
         move_to,
@@ -1015,6 +1043,40 @@ mod tests {
             let expected: Vec<Column> = TaskStatus::ALL.iter().copied().filter(|s| *s != status).map(Column).collect();
             assert_eq!(MOVE_TO[status.index()].to_vec(), expected);
         }
+    }
+
+    #[test]
+    fn independent_board_hides_only_three_columns_without_removing_cards() {
+        use TaskStatus::*;
+        assert_eq!(visible_columns(TeamType::Default), TaskStatus::ALL.to_vec());
+        assert_eq!(visible_columns(TeamType::Independent), [Backlog, OnQueue, Working, Testing, Review, ToMerge, Done]);
+
+        let board = Board::new(vec![
+            task(1, ToCommit, 0),
+            task(2, ToPush, 0),
+            task(3, ToOpenPr, 0),
+            task(4, ToMerge, 0),
+            task(5, Done, 0),
+        ]);
+        assert_eq!(keys(board.tasks()), ["JGT-1", "JGT-2", "JGT-3", "JGT-4", "JGT-5"]);
+        assert_eq!(keys(board.column(ToCommit)), ["JGT-1"]);
+        assert_eq!(keys(board.column(ToPush)), ["JGT-2"]);
+        assert_eq!(keys(board.column(ToOpenPr)), ["JGT-3"]);
+        assert_eq!(keys(board.column(ToMerge)), ["JGT-4"]);
+        assert_eq!(keys(board.column(Done)), ["JGT-5"]);
+    }
+
+    #[test]
+    fn independent_move_choices_skip_hidden_columns_and_keep_visible_neighbours() {
+        use TaskStatus::*;
+        let choices: Vec<TaskStatus> = move_to_options(Review, TeamType::Independent)
+            .into_iter()
+            .map(|column| column.0)
+            .collect();
+        assert_eq!(choices, [Backlog, OnQueue, Working, Testing, ToMerge, Done]);
+        assert_eq!(move_to_options(Review, TeamType::Default), MOVE_TO[Review.index()].to_vec());
+        assert_eq!(adjacent_visible_status(Review, true, TeamType::Independent), Some(ToMerge));
+        assert_eq!(adjacent_visible_status(ToMerge, false, TeamType::Independent), Some(Review));
     }
 
     #[test]

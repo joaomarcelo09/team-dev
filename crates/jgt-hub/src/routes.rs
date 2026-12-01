@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
-use jgt_core::{Event, Harness, api::*};
+use jgt_core::{Actor, Event, Harness, api::*};
 use serde::Deserialize;
 use std::{convert::Infallible, sync::atomic::Ordering, time::Duration};
 use tokio::sync::broadcast::error::RecvError;
@@ -304,10 +304,16 @@ struct TasksQuery {
     workspace: String,
     #[serde(default)]
     archived: bool,
+    #[serde(default)]
+    session: Option<String>,
 }
 
 async fn list_tasks(State(hub): State<SharedHub>, Query(q): Query<TasksQuery>) -> ApiResult<TasksResponse> {
-    Ok(Json(TasksResponse { tasks: hub.tasks(&q.workspace, q.archived)? }))
+    let actor = match q.session {
+        Some(session) => Actor::Worker { session },
+        None => Actor::User,
+    };
+    Ok(Json(TasksResponse { tasks: hub.tasks_for_actor(&q.workspace, q.archived, &actor)? }))
 }
 
 async fn create_task(State(hub): State<SharedHub>, Json(req): Json<CreateTaskRequest>) -> ApiResult<jgt_core::Task> {
@@ -449,4 +455,116 @@ async fn events(State(hub): State<SharedHub>) -> Response {
         .header("cache-control", "no-cache")
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{db::Db, state::Hub};
+    use jgt_core::{
+        Harness, TaskStatus,
+        api::{CreateTaskRequest, MoveTaskRequest, RegisterRequest},
+        config::{Config, TeamType},
+    };
+    use std::path::Path;
+
+    #[tokio::test]
+    async fn task_listing_allows_plain_sessions_and_filters_independent_columns() {
+        let workspace = std::env::temp_dir().join(format!("jgt-list-route-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&workspace);
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace = workspace.to_string_lossy().into_owned();
+        let hub = Hub::new(Db::open(Path::new(":memory:")).unwrap(), Config::default());
+        let coordinator = hub
+            .register(&RegisterRequest {
+                harness: Harness::ClaudeCode,
+                external_id: "route-list-coordinator".into(),
+                cwd: Some(workspace.clone()),
+                title: None,
+                pid: None,
+                transcript_path: None,
+                source: Some("startup".into()),
+                role: Some(jgt_core::COORDINATOR.into()),
+                parent: None,
+            })
+            .unwrap();
+        assert!(coordinator.is_coordinator());
+        let plain_session = hub
+            .register(&RegisterRequest {
+                harness: Harness::ClaudeCode,
+                external_id: "route-list-plain-session".into(),
+                cwd: Some(workspace.clone()),
+                title: None,
+                pid: None,
+                transcript_path: None,
+                source: Some("startup".into()),
+                role: None,
+                parent: None,
+            })
+            .unwrap();
+        assert!(!plain_session.is_coordinator());
+        assert!(!plain_session.is_worker());
+
+        for (index, status) in [
+            TaskStatus::ToCommit,
+            TaskStatus::ToPush,
+            TaskStatus::ToOpenPr,
+            TaskStatus::ToMerge,
+            TaskStatus::Done,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let task = hub
+                .create_task(&CreateTaskRequest {
+                    actor: ActorRequest::User,
+                    workspace: workspace.clone(),
+                    title: format!("task-{index}"),
+                    description: String::new(),
+                    priority: None,
+                    status: None,
+                    parent_id: None,
+                })
+                .unwrap();
+            hub.move_task(
+                &task.id,
+                None,
+                &MoveTaskRequest { actor: ActorRequest::User, to: status, position: None, reason: None },
+            )
+            .unwrap();
+        }
+
+        let default = list_tasks(
+            State(hub.clone()),
+            Query(TasksQuery { workspace: workspace.clone(), archived: false, session: Some(plain_session.id.clone()) }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(default.0.tasks.len(), 5);
+
+        Config::default()
+            .team
+            .set_team_type(Path::new(&workspace), TeamType::Independent)
+            .unwrap();
+        let user = list_tasks(
+            State(hub.clone()),
+            Query(TasksQuery { workspace: workspace.clone(), archived: false, session: None }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(user.0.tasks.len(), 5);
+        let agent = list_tasks(
+            State(hub),
+            Query(TasksQuery { workspace: workspace.clone(), archived: false, session: Some(plain_session.id) }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(agent.0.tasks.len(), 2);
+        assert!(agent.0.tasks.iter().any(|task| task.status == TaskStatus::ToMerge));
+        assert!(agent.0.tasks.iter().any(|task| task.status == TaskStatus::Done));
+        assert!(agent.0.tasks.iter().all(|task| {
+            !matches!(task.status, TaskStatus::ToCommit | TaskStatus::ToPush | TaskStatus::ToOpenPr)
+        }));
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
 }

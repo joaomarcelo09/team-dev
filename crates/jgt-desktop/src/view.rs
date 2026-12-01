@@ -20,7 +20,7 @@ use iced::{
 };
 use jgt_core::{
     Delivery, Direction, Harness, Message, MessageKind, NotifyLevel, QuestionStatus, ReconnectMode, Session,
-    SessionStatus,
+    SessionStatus, config::TeamType,
 };
 
 pub(crate) fn bold() -> Font {
@@ -361,8 +361,24 @@ fn settings(app: &App) -> Element<'_, Msg> {
             .style(if app.theme_style == s { style::primary_button } else { style::pill_button })
             .padding([4, 12])
     };
+    let team_type_button = |label: &'static str, team_type: TeamType| {
+        button(text(label).size(style::fs(13)))
+            .on_press(Msg::SetTeamType(team_type))
+            .style(if app.team_type == team_type { style::primary_button } else { style::pill_button })
+            .padding([4, 12])
+    };
     let line = |label: &'static str, control: Element<'static, Msg>| {
         row![text(label).size(style::fs(14)).width(style::fs(14) * 10.0), control].spacing(12).align_y(Alignment::Center)
+    };
+    let team_type_control: Element<'static, Msg> = if app.workspace.is_some() {
+        row![
+            team_type_button("Default", TeamType::Default),
+            team_type_button("Independent", TeamType::Independent),
+        ]
+        .spacing(6)
+        .into()
+    } else {
+        muted("Select a team to change its type").size(style::fs(12)).into()
     };
     let card = container(
         column![
@@ -394,6 +410,9 @@ fn settings(app: &App) -> Element<'_, Msg> {
                                 .into(),
                         ),
                         muted("Turns off only the desktop pop-up. The tray dot and unread counts stay.")
+                            .size(style::fs(12)),
+                        line("Team type", team_type_control),
+                        muted("Independent teams hide To commit, To push and To open PR.")
                             .size(style::fs(12)),
                         line(
                             "Auto-commit",
@@ -1111,6 +1130,12 @@ fn sidebar<'a>(app: &'a App, theme: &Theme) -> Element<'a, Msg> {
 
     let mut sidebar_col = column![].spacing(8);
     if let Some(folder) = &app.new_team {
+        let team_type_button = |label: &'static str, team_type: TeamType| {
+            button(text(label).size(style::fs(12)))
+                .on_press_maybe((!app.starting_team).then_some(Msg::NewTeamType(team_type)))
+                .style(if app.new_team_type == team_type { style::primary_button } else { style::pill_button })
+                .padding([4, 9])
+        };
         let input = text_input("Project folder", folder)
             .id(NEW_TEAM_FOLDER_ID)
             .padding([7, 10])
@@ -1136,6 +1161,13 @@ fn sidebar<'a>(app: &'a App, theme: &Theme) -> Element<'a, Msg> {
         let mut form = column![
             muted("New team session: the Coordinator works in this folder").size(style::fs(11)),
             input,
+            row![
+                muted("Team type").size(style::fs(11)),
+                team_type_button("Default", TeamType::Default),
+                team_type_button("Independent", TeamType::Independent),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
             row![browse, space::horizontal(), cancel, start].spacing(6),
         ]
         .spacing(6);

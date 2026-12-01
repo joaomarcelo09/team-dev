@@ -8,7 +8,7 @@ use crate::db::{Board, NewTask};
 use jgt_core::{
     Actor, Finding, ROUND_LIMIT, ReviewDecision, ReviewResult, Session,
     Severity, Task, TaskEvent, TaskEventKind, TaskPriority, TaskStatus, TestResult, TestStatus, WaitingKind, api::*,
-    REVIEW_SKIPPED, follow_up_priority, now_ms, parse_task_key, review_skip_reason,
+    REVIEW_SKIPPED, config::TeamType, follow_up_priority, now_ms, parse_task_key, review_skip_reason,
 };
 use serde_json::json;
 use std::{
@@ -36,6 +36,10 @@ pub const STALLED_AFTER_MS: i64 = 10 * 60 * 1000;
 
 /// How long before re-pinging a stalled card that has not changed.
 pub const STALLED_REPING_AFTER_MS: i64 = 30 * 60 * 1000;
+
+fn independent_hidden_column(status: TaskStatus) -> bool {
+    matches!(status, TaskStatus::ToCommit | TaskStatus::ToPush | TaskStatus::ToOpenPr)
+}
 
 /// `meta.usage_limit` of a `worker_finished` event: (resets, until, resume brief path).
 fn usage_limit(meta: &serde_json::Value) -> Option<(String, Option<i64>, Option<String>)> {
@@ -248,7 +252,11 @@ impl Hub {
 
     /// Like `actor`, for requests that change the Board: workers only read it.
     fn writer(&self, req: &ActorRequest, workspace: &str) -> HubResult<Actor> {
-        match self.actor(req, workspace)? {
+        Self::writer_actor(self.actor(req, workspace)?)
+    }
+
+    fn writer_actor(actor: Actor) -> HubResult<Actor> {
+        match actor {
             Actor::Worker { .. } => Err(HubError::Forbidden(
                 "workers can read the Board but not change it; report to your Coordinator".into(),
             )),
@@ -276,6 +284,20 @@ impl Hub {
             return Err(HubError::BadRequest("workspace is required".into()));
         }
         Ok(self.db.board::<_, rusqlite::Error>(|b| b.tasks(&workspace, include_archived))?)
+    }
+
+    /// Tasks visible to an actor. Users retain the whole Board; independent teams omit their
+    /// three hidden git columns from agent listings.
+    pub fn tasks_for_actor(&self, workspace: &str, include_archived: bool, actor: &Actor) -> HubResult<Vec<Task>> {
+        let tasks = self.tasks(workspace, include_archived)?;
+        if matches!(actor, Actor::User) {
+            return Ok(tasks);
+        }
+        let team_type = self.config().team.team_type(Path::new(&normalize_workspace(workspace)));
+        if team_type != TeamType::Independent {
+            return Ok(tasks);
+        }
+        Ok(tasks.into_iter().filter(|task| !independent_hidden_column(task.status)).collect())
     }
 
     pub fn task_events(&self, id: &str, workspace: Option<&str>) -> HubResult<Vec<TaskEvent>> {
@@ -630,13 +652,22 @@ impl Hub {
 
     pub fn move_task(&self, id: &str, workspace: Option<&str>, req: &MoveTaskRequest) -> HubResult<MoveResponse> {
         let task = self.task(id, workspace)?;
-        let actor = self.writer(&req.actor, &task.workspace)?;
+        let resolved_actor = self.actor(&req.actor, &task.workspace)?;
+        let config = self.config();
+        let team_type = config.team.team_type(Path::new(&task.workspace));
+        if team_type == TeamType::Independent
+            && resolved_actor != Actor::User
+            && independent_hidden_column(req.to)
+        {
+            return Err(HubError::Conflict(format!("{} is hidden for independent teams", req.to.label())));
+        }
+        let actor = Self::writer_actor(resolved_actor)?;
         // `policy` is what the user set; `git` is what this workspace can do of it: without a
         // remote or without `gh`, the steps that need them count as OFF (the card waits there).
-        let policy = self.config().git;
+        let policy = config.git;
         let caps = if req.to.is_past_review() { git_caps(&task.workspace) } else { Default::default() };
         let git = policy.effective(caps);
-        let wip_limit = self.config().team.wip_limit(Path::new(&task.workspace));
+        let wip_limit = config.team.wip_limit(Path::new(&task.workspace));
         let reason = req.reason.as_deref().map(str::trim).filter(|r| !r.is_empty());
         let mut changes = Changes::default();
         let mut queued = false;
@@ -652,7 +683,13 @@ impl Hub {
             let routed = actor != Actor::User
                 && req.to == TaskStatus::Done
                 && (matches!(from, TaskStatus::Review | TaskStatus::Testing) || from.is_git_stage());
-            let to = if routed { policy.stop_after(from, caps) } else { req.to };
+            let stop = routed.then(|| policy.stop_after(from, caps));
+            let route_skips_hidden = team_type == TeamType::Independent
+                && stop.is_some_and(independent_hidden_column);
+            let to = if route_skips_hidden { TaskStatus::ToMerge } else { stop.unwrap_or(req.to) };
+            if actor != Actor::User && team_type == TeamType::Independent && independent_hidden_column(to) {
+                return Err(HubError::Conflict(format!("{} is hidden for independent teams", to.label())));
+            }
             git_steps = git.steps_between(from, to).into_iter().map(String::from).collect();
             queued = to == TaskStatus::OnQueue && from != to;
             if from == to {
@@ -664,7 +701,13 @@ impl Hub {
                 changes.task(&task.id);
                 return Ok(());
             }
-            let gate = self.check_team_move(b, &task, to, wip_limit, reason, &git)?;
+            let mut gate_git = git.clone();
+            if route_skips_hidden {
+                gate_git.auto_commit = true;
+                gate_git.auto_push = true;
+                gate_git.auto_open_pr = true;
+            }
+            let gate = self.check_team_move(b, &task, to, wip_limit, reason, &gate_git)?;
             let gate_skipped = match (gate, &actor) {
                 (Ok(()), _) => None,
                 (Err(_), Actor::User) if users_own_move(from, to) => None,
@@ -675,7 +718,8 @@ impl Hub {
             b.save(&task)?;
             b.place(&task.id, &task.workspace, to, req.position)?;
             let body = if routed && to != TaskStatus::Done {
-                let why = policy.stop_reason(to, caps).unwrap_or_default();
+                let stop_status = stop.unwrap_or(to);
+                let why = policy.stop_reason(stop_status, caps).unwrap_or_default();
                 let base = format!("routed to {}: {why}", to.label());
                 match reason {
                     Some(r) => format!("{base}; {r}"),
