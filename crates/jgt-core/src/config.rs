@@ -43,6 +43,24 @@ pub struct Team {
     pub wip_limit: u8,
 }
 
+/// How a project's team uses its Board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamType {
+    #[default]
+    Default,
+    Independent,
+}
+
+impl TeamType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Independent => "independent",
+        }
+    }
+}
+
 impl Default for Team {
     fn default() -> Self {
         Self {
@@ -191,6 +209,8 @@ struct ProjectTeam {
     defaults: SkillSettings,
     skills: BTreeMap<String, SkillSettings>,
     wip_limit: Option<u8>,
+    #[serde(rename = "type")]
+    team_type: Option<TeamType>,
 }
 
 /// What a team session with one skill is started with.
@@ -328,6 +348,41 @@ impl Team {
     /// user's, clamped to `WIP_LIMIT_RANGE`.
     pub fn wip_limit(&self, folder: &Path) -> u8 {
         self.resolve_wip_limit(&project_team(folder))
+    }
+
+    /// The project team type for `folder`; a missing `type` keeps existing teams on `default`.
+    pub fn team_type(&self, folder: &Path) -> TeamType {
+        project_team(folder).team_type.unwrap_or_default()
+    }
+
+    /// Writes the project team type without dropping other keys from `.team/config.toml`.
+    pub fn set_team_type(&self, folder: &Path, team_type: TeamType) -> std::io::Result<()> {
+        let path = project_config_path(folder).unwrap_or_else(|| {
+            let folder = folder.to_string_lossy();
+            Path::new(crate::team::project_folder(&folder)).join(".team/config.toml")
+        });
+        let mut project = match std::fs::read_to_string(&path) {
+            Ok(text) => toml::from_str::<toml::Value>(&text).map_err(std::io::Error::other)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                toml::Value::Table(toml::map::Map::new())
+            }
+            Err(error) => return Err(error),
+        };
+        let project_table = project.as_table_mut().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "project config must be a TOML table")
+        })?;
+        let team = project_table
+            .entry("team")
+            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+        let team_table = team.as_table_mut().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "project config [team] must be a TOML table")
+        })?;
+        team_table.insert("type".into(), toml::Value::String(team_type.as_str().into()));
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = toml::to_string_pretty(&project).map_err(std::io::Error::other)?;
+        std::fs::write(path, text)
     }
 
     fn resolve_wip_limit(&self, project: &ProjectTeam) -> u8 {
@@ -1081,6 +1136,56 @@ mod tests {
         assert_eq!(user.team.resolve_wip_limit(&too_many.team), 3);
         let zero: Config = toml::from_str("[team]\nwip_limit = 0\n").unwrap();
         assert_eq!(zero.team.resolve_wip_limit(&ProjectTeam::default()), 1);
+    }
+
+    #[test]
+    fn project_team_type_defaults_when_missing_and_reads_the_project_value() {
+        let root = std::env::temp_dir().join(format!("jgt-team-type-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let team = Config::default().team;
+        assert_eq!(team.team_type(&root), TeamType::Default);
+
+        let config_path = root.join(".team/config.toml");
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        std::fs::write(&config_path, "[team]\nwip_limit = 2\n").unwrap();
+        assert_eq!(team.team_type(&root), TeamType::Default);
+
+        std::fs::write(&config_path, "[team]\ntype = \"independent\"\n").unwrap();
+        assert_eq!(team.team_type(&root), TeamType::Independent);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn project_team_type_write_preserves_other_config_keys_and_round_trips() {
+        let root = std::env::temp_dir().join(format!("jgt-team-type-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let config_path = root.join(".team/config.toml");
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &config_path,
+            "[other]\nkey = \"keep\"\n\n[team]\nwip_limit = 2\n\n[team.skills.coder]\nmodel = \"sonnet\"\n",
+        )
+        .unwrap();
+
+        let team = Config::default().team;
+        team.set_team_type(&root, TeamType::Independent).unwrap();
+        assert_eq!(team.team_type(&root), TeamType::Independent);
+        let independent: toml::Value = toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(independent["other"]["key"].as_str(), Some("keep"));
+        assert_eq!(independent["team"]["wip_limit"].as_integer(), Some(2));
+        assert_eq!(independent["team"]["skills"]["coder"]["model"].as_str(), Some("sonnet"));
+        assert_eq!(independent["team"]["type"].as_str(), Some("independent"));
+
+        team.set_team_type(&root, TeamType::Default).unwrap();
+        assert_eq!(team.team_type(&root), TeamType::Default);
+        let default: toml::Value = toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(default["other"]["key"].as_str(), Some("keep"));
+        assert_eq!(default["team"]["wip_limit"].as_integer(), Some(2));
+        assert_eq!(default["team"]["skills"]["coder"]["model"].as_str(), Some("sonnet"));
+        assert_eq!(default["team"]["type"].as_str(), Some("default"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

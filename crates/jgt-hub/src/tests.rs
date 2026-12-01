@@ -5,7 +5,8 @@ use crate::{
     state::{Hub, HubError, SharedHub},
 };
 use jgt_core::{
-    Delivery, Direction, Harness, MessageKind, QuestionStatus, ReconnectMode, SessionStatus, api::*, config::Config,
+    Delivery, Direction, Harness, MessageKind, QuestionStatus, ReconnectMode, SessionStatus, api::*,
+    config::{Config, TeamType},
 };
 use std::time::Duration;
 
@@ -801,6 +802,17 @@ mod board {
         Team { hub, coord, coder, reviewer, ws: ws.into() }
     }
 
+    fn temp_project(name: &str) -> std::path::PathBuf {
+        let folder = std::env::temp_dir().join(format!("jgt-board-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    fn set_team_type(team: &Team, team_type: TeamType) {
+        Config::default().team.set_team_type(std::path::Path::new(&team.ws), team_type).unwrap();
+    }
+
     fn finding(critical: Option<bool>, category: Option<FindingCategory>) -> FindingInput {
         FindingInput {
             critical,
@@ -1008,6 +1020,45 @@ mod board {
             ("b".to_string(), OnQueue, 1),
         ]);
         let _ = (a, b, c, d);
+    }
+
+    #[test]
+    fn independent_team_lists_hide_git_columns_only_from_agents_and_type_switch_keeps_cards() {
+        let folder = temp_project("independent-list");
+        let t = team_in(folder.to_str().unwrap());
+        for (index, status) in [
+            Backlog, OnQueue, Working, Testing, Review, ToCommit, ToPush, ToOpenPr, ToMerge, Done,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let task = t.create(ActorRequest::User, &format!("card-{index}"), None).unwrap();
+            if status != Backlog {
+                t.user_move(&task, status);
+            }
+        }
+        let before = t.hub.tasks(&t.ws, true).unwrap();
+        let coordinator = t.hub.actor(&t.coordinator(), &t.ws).unwrap();
+        let worker = t
+            .hub
+            .actor(&ActorRequest::Session { session: t.coder.id.clone() }, &t.ws)
+            .unwrap();
+
+        set_team_type(&t, TeamType::Independent);
+        assert_eq!(t.hub.tasks(&t.ws, true).unwrap(), before);
+        assert_eq!(t.hub.tasks_for_actor(&t.ws, true, &Actor::User).unwrap(), before);
+        for actor in [&coordinator, &worker] {
+            let listed = t.hub.tasks_for_actor(&t.ws, true, actor).unwrap();
+            assert_eq!(listed.len(), 7);
+            assert!(listed.iter().any(|task| task.status == ToMerge));
+            assert!(listed.iter().any(|task| task.status == Done));
+            assert!(listed.iter().all(|task| !matches!(task.status, ToCommit | ToPush | ToOpenPr)));
+        }
+
+        set_team_type(&t, TeamType::Default);
+        assert_eq!(t.hub.tasks(&t.ws, true).unwrap(), before);
+        assert_eq!(t.hub.tasks_for_actor(&t.ws, true, &coordinator).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
@@ -2949,6 +3000,64 @@ mod board {
     }
 
     // ── M4: git column routing, refusals, user moves, wip, follow-up, notify ──
+
+    #[test]
+    fn independent_team_refuses_agent_moves_into_hidden_columns_but_keeps_user_moves() {
+        let folder = temp_project("independent-moves");
+        let t = team_in(folder.to_str().unwrap());
+        set_team_type(&t, TeamType::Independent);
+
+        for (index, to) in [ToCommit, ToPush, ToOpenPr].into_iter().enumerate() {
+            let task = t.create(ActorRequest::User, &format!("card-{index}"), None).unwrap();
+            let why = conflict(t.mv(&task, to));
+            assert!(why.contains("hidden for independent teams"), "{why}");
+            assert_eq!(t.get(&task).status, Backlog);
+            assert_eq!(t.user_move(&task, to).status, to);
+        }
+
+        let task = t.create(ActorRequest::User, "worker-card", None).unwrap();
+        let worker_move = t.hub.move_task(
+            &task.id,
+            None,
+            &MoveTaskRequest {
+                actor: ActorRequest::Session { session: t.coder.id.clone() },
+                to: ToCommit,
+                position: None,
+                reason: None,
+            },
+        );
+        assert!(conflict(worker_move).contains("hidden for independent teams"));
+        let ordinary_worker_move = t.hub.move_task(
+            &task.id,
+            None,
+            &MoveTaskRequest {
+                actor: ActorRequest::Session { session: t.coder.id.clone() },
+                to: OnQueue,
+                position: None,
+                reason: None,
+            },
+        );
+        forbidden(ordinary_worker_move);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn independent_routing_skips_hidden_columns_and_keeps_git_steps() {
+        let folder = temp_project("independent-routing");
+        let t = team_in(folder.to_str().unwrap());
+        set_team_type(&t, TeamType::Independent);
+        t.set_git_switches(false, false, false, false);
+        let task = t.working("feature");
+        let reviewed = t.pass(&task, ReviewDecision::Approved, vec![]);
+        let resp = t.mv_full(&reviewed, Done).unwrap();
+        assert_eq!(resp.task.status, ToMerge);
+        assert_eq!(resp.git_steps, ["commit", "push", "open_pr"]);
+
+        let events = t.events(&resp.task);
+        let move_event = events.iter().rfind(|event| event.kind == TaskEventKind::Moved).unwrap();
+        assert_eq!(move_event.body, "routed to To merge: auto-commit OFF");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 
     #[test]
     fn routing_all_switches_off_routes_to_to_commit() {

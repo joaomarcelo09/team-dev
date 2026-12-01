@@ -203,16 +203,21 @@ impl Board {
     pub(crate) fn path(&self, task: &str, tail: &str) -> String {
         format!("/v1/tasks/{}{tail}?workspace={}", encode_query(task), encode_query(&self.workspace))
     }
+
+    fn list_path(&self, all: bool) -> String {
+        let mut path = format!("/v1/tasks?workspace={}&archived={all}", encode_query(&self.workspace));
+        if let ActorRequest::Session { session } = &self.actor {
+            path.push_str(&format!("&session={}", encode_query(session)));
+        }
+        path
+    }
 }
 
 pub async fn command(args: TaskArgs) -> Result<()> {
     let cx = Board::new(args.workspace).await?;
     match args.command {
         TaskCommand::List { all } => {
-            let r: TasksResponse = cx
-                .client
-                .get(&format!("/v1/tasks?workspace={}&archived={all}", encode_query(&cx.workspace)))
-                .await?;
+            let r: TasksResponse = cx.client.get(&cx.list_path(all)).await?;
             if r.tasks.is_empty() {
                 println!("The Board of {} is empty. Add a task with `jg-team-dev task create --title …`.", cx.workspace);
                 return Ok(());
@@ -347,10 +352,7 @@ pub async fn command(args: TaskArgs) -> Result<()> {
             }
         }
         TaskCommand::Export { out, all } => {
-            let r: TasksResponse = cx
-                .client
-                .get(&format!("/v1/tasks?workspace={}&archived={all}", encode_query(&cx.workspace)))
-                .await?;
+            let r: TasksResponse = cx.client.get(&cx.list_path(all)).await?;
             let path = out.unwrap_or_else(|| jgt_core::board::export_path(&cx.workspace));
             jgt_core::board::write_atomic(&path, &jgt_core::board::to_markdown(&r.tasks))
                 .with_context(|| format!("writing {}", path.display()))?;
@@ -459,6 +461,23 @@ pub(crate) fn show(t: &Task) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_list_url_carries_agent_session_but_not_user_identity() {
+        let user = Board {
+            client: HubClient::default(),
+            actor: ActorRequest::User,
+            workspace: "/w".into(),
+        };
+        assert_eq!(user.list_path(false), "/v1/tasks?workspace=%2Fw&archived=false");
+
+        let agent = Board {
+            client: HubClient::default(),
+            actor: ActorRequest::Session { session: "sess-1".into() },
+            workspace: "/w".into(),
+        };
+        assert_eq!(agent.list_path(true), "/v1/tasks?workspace=%2Fw&archived=true&session=sess-1");
+    }
 
     #[test]
     fn columns_parse_the_way_people_type_them() {

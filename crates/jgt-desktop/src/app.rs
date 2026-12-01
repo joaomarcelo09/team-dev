@@ -11,7 +11,7 @@ use jgt_core::{
     Direction, Event, Harness, Message, MessageKind, Question, ReconnectMode, Session, SessionStatus, Task as BoardTask,
     TaskEvent, TaskPriority, TaskStatus, TeamAgents,
     api::{MoveResponse, PatchSessionRequest},
-    config::{Config, Desktop as DesktopConfig, Git},
+    config::{Config, Desktop as DesktopConfig, Git, TeamType},
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -284,6 +284,7 @@ pub struct App {
     pub sessions: Vec<Session>,
     pub selected: Option<String>,
     pub workspace: Option<String>,
+    pub team_type: TeamType,
     pub module: Module,
     pub threads: HashMap<String, Thread>,
     pub composer: text_editor::Content,
@@ -352,6 +353,8 @@ pub struct App {
     pub agents_locked: Option<TeamAgents>,
     /// Folder typed in the "New team" form, while it is open.
     pub new_team: Option<String>,
+    /// Team type selected in the "New team" form.
+    pub new_team_type: TeamType,
     pub starting_team: bool,
     /// The tasks of each Board opened so far, by workspace.
     pub boards: HashMap<String, crate::board::Board>,
@@ -428,11 +431,12 @@ pub enum Msg {
     Reconnected(Result<String, String>),
     NewTeamOpen,
     NewTeamInput(String),
+    NewTeamType(TeamType),
     NewTeamBrowse,
     NewTeamPicked(Option<String>),
     NewTeamStart,
     NewTeamCancel,
-    TeamStarted(Result<String, String>),
+    TeamStarted { folder: String, team_type: Option<TeamType>, result: Result<String, String> },
     ToggleWorkers,
     /// Collapses or expands the left side bar (Ctrl+B).
     ToggleLeftBar,
@@ -498,6 +502,7 @@ pub enum Msg {
     SetTheme(ThemePref),
     SetStyle(ThemeStyle),
     ToggleSettings,
+    SetTeamType(TeamType),
     TogglePopups,
     ToggleGit(GitSwitch),
     GitBranchPattern(String),
@@ -596,6 +601,7 @@ impl App {
             sessions: Vec::new(),
             selected: None,
             workspace: None,
+            team_type: TeamType::Default,
             module: Module::Coordinator,
             threads: HashMap::new(),
             composer: text_editor::Content::new(),
@@ -635,6 +641,7 @@ impl App {
             model_efforts: HashMap::new(),
             agents_locked: None,
             new_team: None,
+            new_team_type: TeamType::Default,
             starting_team: false,
             boards: HashMap::new(),
             open_task: None,
@@ -771,6 +778,23 @@ impl App {
         Task::perform(hub::mark_read(session_id.to_string()), Msg::Done)
     }
 
+    fn set_workspace(&mut self, workspace: Option<String>) {
+        self.workspace = workspace;
+        self.team_type = self
+            .workspace
+            .as_deref()
+            .map(|workspace| Config::load().team.team_type(Path::new(workspace)))
+            .unwrap_or_default();
+    }
+
+    fn expand_team_folder(folder: &str) -> String {
+        let folder = folder.trim();
+        match folder.strip_prefix('~') {
+            Some(rest) => format!("{}{rest}", jgt_core::paths::home_dir().display()),
+            None => folder.to_string(),
+        }
+    }
+
     fn presence(&self) -> Task<Msg> {
         Task::perform(hub::presence(self.focused, self.selected.clone()), Msg::Done)
     }
@@ -782,12 +806,14 @@ impl App {
 
     fn select(&mut self, id: String) -> Task<Msg> {
         if let Some(s) = self.sessions.iter().find(|s| s.id == id) {
-            self.workspace = session_workspace(s, &self.sessions);
-            self.module = if s.is_worker() {
+            let workspace = session_workspace(s, &self.sessions);
+            let module = if s.is_worker() {
                 Module::Worker(id.clone())
             } else {
                 Module::Coordinator
             };
+            self.set_workspace(workspace);
+            self.module = module;
         }
         self.close_task();
         self.new_task = None;
@@ -1151,7 +1177,8 @@ impl App {
                     Some(id) if self.sessions.iter().any(|s| s.id == id) => self.select(id),
                     _ => {
                         if let Some(s) = self.selected.as_deref().and_then(|id| self.sessions.iter().find(|s| s.id == id)) {
-                            self.workspace = session_workspace(s, &self.sessions);
+                            let workspace = session_workspace(s, &self.sessions);
+                            self.set_workspace(workspace);
                         }
                         Task::none()
                     }
@@ -1166,7 +1193,7 @@ impl App {
                 let ws_norm = jgt_core::team::project_folder(&ws).to_string();
                 self.confirm_delete_team = false;
                 let project_changed = self.workspace.as_ref().map(|w| jgt_core::team::project_folder(w)) != Some(&ws_norm);
-                self.workspace = Some(ws_norm.clone());
+                self.set_workspace(Some(ws_norm.clone()));
                 self.module = Module::Coordinator;
                 if project_changed {
                     self.ide = IdeState::default();
@@ -1190,7 +1217,8 @@ impl App {
                         if self.workspace.is_none()
                             && let Some(s) = self.selected_session()
                         {
-                            self.workspace = session_workspace(s, &self.sessions);
+                            let workspace = session_workspace(s, &self.sessions);
+                            self.set_workspace(workspace);
                         }
                         if let Some(id) = &self.selected {
                             self.drafts.insert(id.clone(), self.composer.text());
@@ -1205,7 +1233,8 @@ impl App {
                         if self.workspace.is_none()
                             && let Some(s) = self.selected_session()
                         {
-                            self.workspace = session_workspace(s, &self.sessions);
+                            let workspace = session_workspace(s, &self.sessions);
+                            self.set_workspace(workspace);
                         }
                         if let Some(id) = &self.selected {
                             self.drafts.insert(id.clone(), self.composer.text());
@@ -1329,10 +1358,15 @@ impl App {
             Msg::NewTeamOpen => {
                 let home = jgt_core::paths::home_dir().display().to_string();
                 self.new_team = Some(format!("{home}/"));
+                self.new_team_type = TeamType::Default;
                 Task::none()
             }
             Msg::NewTeamInput(folder) => {
                 self.new_team = Some(folder);
+                Task::none()
+            }
+            Msg::NewTeamType(team_type) => {
+                self.new_team_type = team_type;
                 Task::none()
             }
             Msg::NewTeamBrowse => {
@@ -1367,15 +1401,40 @@ impl App {
             Msg::NewTeamStart => {
                 let Some(folder) = self.new_team.clone().filter(|f| !f.trim().is_empty()) else { return Task::none() };
                 self.starting_team = true;
-                Task::perform(hub::start_team(folder), Msg::TeamStarted)
+                let folder_for_message = Self::expand_team_folder(&folder);
+                let team_type = self.new_team_type;
+                Task::perform(hub::start_team(folder), move |result| Msg::TeamStarted {
+                    folder: folder_for_message,
+                    team_type: Some(team_type),
+                    result,
+                })
             }
-            Msg::TeamStarted(result) => {
+            Msg::TeamStarted { folder, team_type, result } => {
                 self.starting_team = false;
                 match result {
                     Ok(line) => {
                         self.new_team = None;
                         self.offer_team = None;
-                        self.toast(line, false);
+                        let saved_type = team_type.map(|team_type| {
+                            Config::default()
+                                .team
+                                .set_team_type(Path::new(&folder), team_type)
+                                .map(|()| team_type)
+                        });
+                        match saved_type {
+                            Some(Ok(team_type)) => {
+                                if self.workspace.as_deref().map(jgt_core::team::project_folder)
+                                    == Some(jgt_core::team::project_folder(&folder))
+                                {
+                                    self.team_type = team_type;
+                                }
+                                self.toast(line, false);
+                            }
+                            Some(Err(error)) => {
+                                self.toast(format!("Team started, but its type could not be saved: {error}"), true);
+                            }
+                            None => self.toast(line, false),
+                        }
                     }
                     Err(e) => self.toast(format!("Could not start the team: {e}"), true),
                 }
@@ -1534,7 +1593,11 @@ impl App {
             }
             Msg::StartTeamFor(folder) => {
                 self.starting_team = true;
-                Task::perform(hub::start_team(folder), Msg::TeamStarted)
+                Task::perform(hub::start_team(folder.clone()), move |result| Msg::TeamStarted {
+                    folder,
+                    team_type: None,
+                    result,
+                })
             }
             Msg::DismissTeamOffer => {
                 self.offer_team = None;
@@ -1718,6 +1781,7 @@ impl App {
             Msg::TeamDeleted(Ok(())) => {
                 self.toast("Team deleted", false);
                 if let Some(ws) = self.workspace.take() {
+                    self.team_type = TeamType::Default;
                     self.boards.remove(&ws);
                     self.boards.remove(&format!("{ws}/"));
                     if let Some(s) = self.selected_session()
@@ -1732,7 +1796,7 @@ impl App {
                     }
                     let other = workspaces(&self.sessions).into_iter().find(|w| w.key != ws);
                     let select_task = if let Some(other) = other {
-                        self.workspace = Some(other.key.clone());
+                        self.set_workspace(Some(other.key.clone()));
                         self.module = Module::Coordinator;
                         if let Some(coord) = coordinator_for(&self.sessions, &other.key) {
                             self.select(coord.id.clone())
@@ -1740,7 +1804,7 @@ impl App {
                             Task::none()
                         }
                     } else {
-                        self.workspace = None;
+                        self.set_workspace(None);
                         Task::none()
                     };
                     Task::batch([select_task, Task::perform(hub::sessions(), Msg::SessionsLoaded)])
@@ -1829,6 +1893,11 @@ impl App {
                 self.show_settings = !self.show_settings;
                 if self.show_settings {
                     let config = Config::load();
+                    self.team_type = self
+                        .workspace
+                        .as_deref()
+                        .map(|workspace| config.team.team_type(Path::new(workspace)))
+                        .unwrap_or_default();
                     self.popups = config.notifications.enabled;
                     self.auto_commit = config.git.auto_commit;
                     self.branch_pattern = config.git.branch_pattern.clone();
@@ -1921,6 +1990,17 @@ impl App {
                 apply_popups(&mut config, self.popups);
                 let _ = config.save();
                 Task::perform(hub::reload_config(), Msg::Done)
+            }
+            Msg::SetTeamType(team_type) => {
+                let Some(workspace) = self.workspace.as_deref() else { return Task::none() };
+                match Config::default().team.set_team_type(Path::new(workspace), team_type) {
+                    Ok(()) => {
+                        self.team_type = team_type;
+                        self.toast(format!("Team type set to {}", team_type.as_str()), false);
+                    }
+                    Err(error) => self.toast(format!("Could not save team type: {error}"), true),
+                }
+                Task::none()
             }
             Msg::ToggleGit(switch) => {
                 match switch {
@@ -2110,7 +2190,8 @@ impl App {
                 if self.workspace.is_none()
                     && let Some(s) = self.selected_session()
                 {
-                    self.workspace = session_workspace(s, &self.sessions);
+                    let workspace = session_workspace(s, &self.sessions);
+                    self.set_workspace(workspace);
                 }
                 if let Some(id) = &self.selected {
                     self.drafts.insert(id.clone(), self.composer.text());
@@ -2683,6 +2764,38 @@ mod tests {
         assert!(config.git.branch_pattern.is_empty());
         assert!(config.notifications.enabled);
         assert_eq!(config.team.wip_limit, 1);
+    }
+
+    #[test]
+    fn team_type_setting_updates_an_existing_project() {
+        let folder = std::env::temp_dir().join(format!("jgt-desktop-team-type-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let (mut app, _) = App::new(None);
+        app.workspace = Some(folder.to_string_lossy().into_owned());
+
+        let _ = app.update(Msg::SetTeamType(TeamType::Independent));
+        assert_eq!(app.team_type, TeamType::Independent);
+        assert_eq!(Config::default().team.team_type(&folder), TeamType::Independent);
+
+        let _ = app.update(Msg::SetTeamType(TeamType::Default));
+        assert_eq!(app.team_type, TeamType::Default);
+        assert_eq!(Config::default().team.team_type(&folder), TeamType::Default);
+
+        let _ = app.update(Msg::NewTeamOpen);
+        assert_eq!(app.new_team_type, TeamType::Default);
+        let folder_text = folder.to_string_lossy().into_owned();
+        let _ = app.update(Msg::NewTeamInput(folder_text.clone()));
+        let _ = app.update(Msg::NewTeamType(TeamType::Independent));
+        assert_eq!(app.new_team_type, TeamType::Independent);
+        let _ = app.update(Msg::TeamStarted {
+            folder: folder_text.clone(),
+            team_type: Some(TeamType::Independent),
+            result: Ok("started".into()),
+        });
+        assert_eq!(app.team_type, TeamType::Independent);
+        assert_eq!(Config::default().team.team_type(Path::new(&folder_text)), TeamType::Independent);
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

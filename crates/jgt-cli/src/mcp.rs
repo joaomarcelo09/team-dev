@@ -503,7 +503,7 @@ impl JgtMcp {
     #[tool(description = "List this folder's Board in column order (Done left out unless include_done). \
         Filter with status: backlog, on_queue, working, testing, review, to_commit, to_push, to_open_pr, to_merge or done.")]
     async fn task_list(&self, Parameters(args): Parameters<TaskListArgs>) -> Result<CallToolResult, McpError> {
-        let (_, workspace) = match self.board(args.jgt_session.as_deref()).await {
+        let (session, workspace) = match self.board(args.jgt_session.as_deref()).await {
             Ok(b) => b,
             Err(e) => return tool_error(e),
         };
@@ -511,7 +511,12 @@ impl JgtMcp {
             Ok(s) => s,
             Err(e) => return tool_error(e),
         };
-        match self.client.get::<TasksResponse>(&format!("/v1/tasks?workspace={}", encode_query(&workspace))).await {
+        let path = format!(
+            "/v1/tasks?workspace={}&session={}",
+            encode_query(&workspace),
+            encode_query(&session.id)
+        );
+        match self.client.get::<TasksResponse>(&path).await {
             Ok(r) => {
                 let tasks: Vec<Task> = r
                     .tasks
