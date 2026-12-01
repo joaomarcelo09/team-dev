@@ -25,7 +25,6 @@ bwrap \
   --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group \
   --proc /proc --dev /dev --tmpfs /tmp --tmpfs "$HOME" \
   --bind "$PROJECT" "$PROJECT" \
-  --bind "$PROJECT/.team" "$PROJECT/.team" \
   --chdir "$PROJECT" \
   --clearenv --setenv HOME "$HOME" --setenv PATH /usr/bin:/bin ... \
   -- <command>
@@ -40,8 +39,7 @@ Use `--ro-bind-try` for optional paths that may not exist on the host (for examp
 |---|---|---|
 | `/usr`, `/bin`, `/lib`, `/lib64`, `/sbin` | read-only | toolchain and system |
 | selected `/etc` files (resolver, TLS certs, passwd, group) | read-only | DNS, HTTPS, uid lookup |
-| `$PROJECT` (the team's folder, including its git worktrees) | read-write | the only writable host path |
-| `$PROJECT/.team` | read-write | hub state, briefs, runs, worktrees |
+| `$PROJECT` (the team's folder, including its `.team` folder and git worktrees) | read-write | the only writable host path |
 | hub socket | read-write | the Coordinator and workers reach the hub (see below) |
 | `/tmp`, `$HOME` | `tmpfs` (empty) | scratch, throw-away fake home |
 | `/proc`, `/dev` | `--proc`, `--dev` | minimal |

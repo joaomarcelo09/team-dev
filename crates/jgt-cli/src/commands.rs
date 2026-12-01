@@ -3,10 +3,53 @@
 use anyhow::{Context, Result, bail};
 use chrono::{Local, TimeZone};
 use jgt_core::{
-    Direction, Harness, HubClient, Message, MessageKind, QuestionStatus, ReconnectMode, Session, SessionStatus,
-    api::*, config::Config, launch, procs,
+    Direction, Harness, HubClient, Message, MessageKind, QuestionStatus, ReconnectMode, Session,
+    SessionStatus,
+    api::*,
+    config::Config,
+    launch, procs,
+    sandbox::{self as core_sandbox, SandboxSpec},
 };
-use std::time::Duration;
+use std::{
+    ffi::OsString,
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+
+pub fn sandbox(project: Option<PathBuf>, command: Vec<OsString>) -> Result<()> {
+    let project = crate::agents::resolve_folder(project)?;
+    if !project.is_dir() {
+        bail!("{} is not a folder", project.display());
+    }
+
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute() && home != Path::new("/"))
+        .unwrap_or_else(|| PathBuf::from("/home/sandbox"));
+    // Validate before check(), which starts bwrap.
+    let project = core_sandbox::validate_project(&project, &home).map_err(anyhow::Error::msg)?;
+    core_sandbox::check().map_err(anyhow::Error::msg)?;
+
+    let mut allowed_env = vec![(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))];
+    for name in ["LANG", "TERM"] {
+        if let Some(value) = std::env::var_os(name) {
+            allowed_env.push((OsString::from(name), value));
+        }
+    }
+
+    let spec = SandboxSpec {
+        project,
+        home,
+        command,
+        allowed_env,
+        ..SandboxSpec::default()
+    };
+    let mut bwrap = Command::new("bwrap");
+    bwrap.args(core_sandbox::build_args(&spec));
+    Err(bwrap.exec()).context("executing bwrap")
+}
 
 fn client() -> HubClient {
     HubClient::default()
@@ -333,4 +376,3 @@ mod tests {
         assert!(!text.contains("main branch:"), "{text}");
     }
 }
-
