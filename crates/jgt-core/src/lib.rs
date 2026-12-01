@@ -10,6 +10,7 @@ pub mod launch;
 pub mod model;
 pub mod paths;
 pub mod procs;
+pub mod sandbox;
 pub mod team;
 
 pub use agents::{AgentSetting, AgentSettings, TeamAgents, agents_path};

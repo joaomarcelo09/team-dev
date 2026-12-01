@@ -48,6 +48,15 @@ enum Command {
     /// Runs a worker and relays its result (started by `worker`).
     #[command(hide = true)]
     WorkerRun(workers::WorkerRunArgs),
+    /// Run a command in the project's bubblewrap sandbox.
+    Sandbox {
+        /// Project folder. Defaults to the current folder's team folder.
+        #[arg(long)]
+        project: Option<std::path::PathBuf>,
+        /// Command and arguments to run after `--`.
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
     /// Hand the Coordinator's folder to a fresh Coordinator (run by the Coordinator after the user
     /// agreed); this one is retired.
     Reset {
@@ -144,6 +153,7 @@ async fn main() {
         Command::Snapshot(args) => snapshot::run(args).await,
         Command::Run(cmd) => runs::command(cmd).await,
         Command::Task(args) => tasks::command(args).await,
+        Command::Sandbox { project, command } => commands::sandbox(project, command),
         Command::Reset { summary } => team::reset(summary).await,
         Command::Settings { mcp } => settings::print(mcp),
         Command::Status => commands::status().await,

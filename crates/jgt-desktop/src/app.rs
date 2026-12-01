@@ -1992,7 +1992,19 @@ impl App {
                 Task::perform(hub::reload_config(), Msg::Done)
             }
             Msg::SetTeamType(team_type) => {
-                let Some(workspace) = self.workspace.as_deref() else { return Task::none() };
+                let Some(workspace) = self.workspace.as_deref() else {
+                    return Task::none();
+                };
+                if team_type == TeamType::Independent
+                    && self.team_type != TeamType::Independent
+                    && let Err(error) = jgt_core::sandbox::check()
+                {
+                    self.toast(
+                        format!("Could not switch to independent mode: {error}"),
+                        true,
+                    );
+                    return Task::none();
+                }
                 match Config::default().team.set_team_type(Path::new(workspace), team_type) {
                     Ok(()) => {
                         self.team_type = team_type;
@@ -2774,9 +2786,19 @@ mod tests {
         let (mut app, _) = App::new(None);
         app.workspace = Some(folder.to_string_lossy().into_owned());
 
+        let sandbox_available = jgt_core::sandbox::check().is_ok();
         let _ = app.update(Msg::SetTeamType(TeamType::Independent));
-        assert_eq!(app.team_type, TeamType::Independent);
-        assert_eq!(Config::default().team.team_type(&folder), TeamType::Independent);
+        if sandbox_available {
+            assert_eq!(app.team_type, TeamType::Independent);
+            assert_eq!(
+                Config::default().team.team_type(&folder),
+                TeamType::Independent
+            );
+        } else {
+            assert_eq!(app.team_type, TeamType::Default);
+            assert_eq!(Config::default().team.team_type(&folder), TeamType::Default);
+            assert!(app.toast.as_ref().is_some_and(|toast| toast.error));
+        }
 
         let _ = app.update(Msg::SetTeamType(TeamType::Default));
         assert_eq!(app.team_type, TeamType::Default);
