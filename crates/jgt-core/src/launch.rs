@@ -6,7 +6,7 @@
 
 use crate::{
     config::Config,
-    model::{Harness, ReconnectMode, Session},
+    model::{COORDINATOR, Harness, ReconnectMode, Session},
 };
 use std::{
     path::{Path, PathBuf},
@@ -31,11 +31,21 @@ pub struct LaunchPlan {
 }
 
 impl LaunchPlan {
-    /// The command line, shell-quoted, for display.
+    /// The command line, shell-quoted, for display. A sandbox token passed to `bwrap` is hidden:
+    /// it is a per-launch secret and must not reach logs, briefs, the chat or the app.
     pub fn display(&self) -> String {
+        let mut redact_next = false;
         std::iter::once(self.program.to_string_lossy().into_owned())
             .chain(self.args.iter().cloned())
-            .map(|a| shell_quote(&a))
+            .map(|arg| {
+                let shown = if redact_next {
+                    "<redacted>".to_string()
+                } else {
+                    shell_quote(&arg)
+                };
+                redact_next = arg == crate::sandbox_token::ENV;
+                shown
+            })
             .collect::<Vec<_>>()
             .join(" ")
     }
@@ -44,8 +54,140 @@ impl LaunchPlan {
 const DEFAULT_PROMPT: &str = "You were reconnected from the jg-team-dev app. Say briefly that you are back online and \
      ready; the user will write to you through jg-team-dev.";
 
+/// The command that starts a Coordinator in `folder`. A default team hands it to `claude --bg`;
+/// an independent team runs the same session in the foreground (`-p`) under bwrap, so the sandbox
+/// stays alive for the whole session. `handover` follows the skill in the first prompt when a
+/// fresh Coordinator replaces one that reset.
+pub fn coordinator_plan(
+    claude: PathBuf,
+    folder: &Path,
+    files: &Path,
+    config: &Config,
+    handover: Option<&str>,
+    sandboxed: bool,
+) -> LaunchPlan {
+    let prompt = match handover {
+        Some(text) => format!("/{}:{COORDINATOR} {text}", crate::team::PLUGIN_NAME),
+        None => format!("/{}:{COORDINATOR}", crate::team::PLUGIN_NAME),
+    };
+    let start = if sandboxed { "-p" } else { "--bg" };
+    let mut args = vec![start.to_string(), prompt];
+    args.extend(crate::team::coordinator_args(files, folder, config));
+    LaunchPlan {
+        path_prepend: claude.parent().map(Path::to_path_buf),
+        program: claude,
+        args,
+        cwd: Some(folder.to_path_buf()),
+        // A foreground sandboxed session outlives this command; the hub sees it register.
+        wait: !sandboxed,
+        log: sandboxed.then(|| {
+            crate::paths::data_dir()
+                .join("logs")
+                .join(format!("coordinator-{}.log", crate::sandbox::team_key(folder)))
+        }),
+        env: vec![(crate::team::ROLE_ENV.into(), COORDINATOR.into())],
+        env_remove: vec![],
+    }
+}
+
+/// The first prompt's tail for a Coordinator that takes over after a reset: the summary file and a
+/// pointer to the Board, which the new Coordinator reads itself with `task_list`.
+pub fn handover_note(summary: Option<&Path>) -> String {
+    let summary = summary.map(|p| format!(" Its summary of the last topic is `{}`.", p.display())).unwrap_or_default();
+    format!(
+        "You take over from the previous Coordinator of this folder, which reset (after a topic change, or because \
+         its context passed its reset limit) to start with a fresh context.{summary} \
+         Earlier task summaries are in `.team/tasks/`; read the Board with `task_list` (open Backlog and On Queue \
+         cards, and cards waiting for a decision). Greet the user as the fresh \
+         Coordinator and say in one line which summary you can pick up from."
+    )
+}
+
+/// What `worker-run` needs to start one worker. Both the host CLI and the hub (for a start asked
+/// from inside a sandbox) build the same command from it.
+#[derive(Debug, Clone, Copy)]
+pub struct WorkerRunSpec<'a> {
+    pub skill: &'a str,
+    pub task: &'a str,
+    pub parent: &'a str,
+    pub session_id: &'a str,
+    pub brief_file: &'a Path,
+    pub cwd: &'a Path,
+    pub run_dir: &'a Path,
+    pub task_id: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+}
+
+/// The detached `worker-run` command for `spec`; its output goes to `data_dir/logs/worker-<id>.log`.
+/// A host start and a sandbox-requested start differ only in that log's directory and the extra
+/// environment the caller adds.
+pub fn worker_run_plan(exe: PathBuf, spec: &WorkerRunSpec<'_>, data_dir: &Path) -> LaunchPlan {
+    let mut args = vec![
+        "worker-run".to_string(),
+        "--skill".to_string(),
+        spec.skill.to_string(),
+        "--task".to_string(),
+        spec.task.to_string(),
+        "--parent".to_string(),
+        spec.parent.to_string(),
+        "--session-id".to_string(),
+        spec.session_id.to_string(),
+        "--brief-file".to_string(),
+        spec.brief_file.to_string_lossy().into_owned(),
+        "--cwd".to_string(),
+        spec.cwd.to_string_lossy().into_owned(),
+        "--run-dir".to_string(),
+        spec.run_dir.to_string_lossy().into_owned(),
+    ];
+    for (flag, value) in [
+        ("--task-id", spec.task_id),
+        ("--model", spec.model),
+        ("--effort", spec.effort),
+    ] {
+        if let Some(value) = value {
+            args.push(flag.to_string());
+            args.push(value.to_string());
+        }
+    }
+    LaunchPlan {
+        program: exe,
+        args,
+        cwd: Some(spec.cwd.to_path_buf()),
+        path_prepend: None,
+        wait: false,
+        log: Some(data_dir.join("logs").join(format!("worker-{}.log", spec.session_id))),
+        env: vec![],
+        env_remove: vec![],
+    }
+}
+
 /// Builds the command that resumes `session`.
 pub fn plan(session: &Session, mode: ReconnectMode, prompt: Option<&str>, config: &Config) -> Result<LaunchPlan, String> {
+    let tagged = session.sandbox_project.as_deref().map(PathBuf::from);
+    let session = match tagged.as_deref() {
+        Some(project) => with_sandbox_cwd(session.clone(), project),
+        None => session.clone(),
+    };
+    let sandboxed = tagged.is_some()
+        || session
+            .cwd
+            .as_deref()
+            .is_some_and(|cwd| crate::sandbox::is_independent(Path::new(cwd)));
+    plan_for_team(&session, mode, prompt, config, sandboxed, tagged.as_deref())
+}
+
+/// [`plan`] with the team type passed in, so the reconnect flow can reuse the project it already
+/// resolved and validated. `tagged_project` is set for a session whose launch token bound it to a
+/// sandbox: its plan always runs there, even if the registry changed since.
+fn plan_for_team(
+    session: &Session,
+    mode: ReconnectMode,
+    prompt: Option<&str>,
+    config: &Config,
+    sandboxed: bool,
+    tagged_project: Option<&Path>,
+) -> Result<LaunchPlan, String> {
     if session.is_worker() && mode == ReconnectMode::Background {
         // A worker answers one message headless on its own harness, then exits again.
         let adapter = crate::harness::adapter(session.harness)
@@ -66,6 +208,26 @@ pub fn plan(session: &Session, mode: ReconnectMode, prompt: Option<&str>, config
     let prompt = prompt.map(str::to_owned);
 
     match (session.harness, mode) {
+        (Harness::ClaudeCode, ReconnectMode::Background) if sandboxed && session.is_coordinator() => {
+            // Inside the sandbox the Coordinator runs in the foreground: `--bg` would hand it to a
+            // daemon in bwrap's PID namespace, which dies with bwrap. `--resume` needs the session
+            // state that the sandbox mounts from the team's folder under the data directory.
+            let folder = cwd.clone().unwrap_or_default();
+            agent_args.extend(["-p".into(), "--resume".into(), ext]);
+            agent_args.push(prompt.unwrap_or_else(|| DEFAULT_PROMPT.into()));
+            agent_args.extend(crate::team::coordinator_args(&crate::team::files_dir(), &folder, config));
+            let log = crate::paths::data_dir().join("logs").join(format!("{}.log", session.id));
+            Ok(LaunchPlan {
+                program,
+                args: agent_args,
+                cwd,
+                path_prepend,
+                wait: false,
+                log: Some(log),
+                env: vec![(crate::team::ROLE_ENV.into(), crate::model::COORDINATOR.into())],
+                env_remove: vec![],
+            })
+        }
         (Harness::ClaudeCode, ReconnectMode::Background) => {
             let mut env = vec![];
             let restore = session.is_coordinator() && !crate::team::has_saved_options(&ext);
@@ -88,7 +250,7 @@ pub fn plan(session: &Session, mode: ReconnectMode, prompt: Option<&str>, config
             }
             agent_args.extend(["--resume".into(), ext]);
             agent_args.extend(prompt);
-            in_terminal(program, agent_args, cwd, path_prepend, env, config)
+            in_terminal(program, agent_args, cwd, path_prepend, env, config, tagged_project)
         }
         (Harness::Opencode, ReconnectMode::Background) => {
             agent_args.extend(["run".into(), "--session".into(), ext]);
@@ -107,7 +269,7 @@ pub fn plan(session: &Session, mode: ReconnectMode, prompt: Option<&str>, config
             if let Some(p) = prompt {
                 agent_args.extend(["--prompt".into(), p]);
             }
-            in_terminal(program, agent_args, cwd, path_prepend, vec![], config)
+            in_terminal(program, agent_args, cwd, path_prepend, vec![], config, tagged_project)
         }
         (Harness::Antigravity | Harness::ClaudeDs | Harness::Custom, _) => unreachable!(),
     }
@@ -136,6 +298,53 @@ pub fn spawn(plan: &LaunchPlan) -> Result<String, String> {
     // Detach from our process group so closing the app does not take the agent with it.
     cmd.process_group(0);
 
+    finish(cmd, plan)
+}
+
+/// Starts `plan` inside the team sandbox when `folder` belongs to an independent team, and
+/// exactly like [`spawn`] otherwise.
+pub fn spawn_in_team(plan: &LaunchPlan, config: &Config, folder: &Path) -> Result<String, String> {
+    let Some(wrapped) = crate::sandbox::wrap_plan(plan, config, folder)? else {
+        return spawn(plan);
+    };
+    spawn_wrapped(plan, wrapped)
+}
+
+/// Starts `plan` inside the sandbox of the project that tagged the session. Never falls back to an
+/// unwrapped launch: the origin token is what makes this session sandboxed.
+pub fn spawn_in_team_tagged(plan: &LaunchPlan, config: &Config, project: &Path) -> Result<String, String> {
+    let wrapped = crate::sandbox::wrap_plan_tagged(plan, config, project)?;
+    spawn_wrapped(plan, wrapped)
+}
+
+/// [`spawn_in_team_tagged`] with the data directory and the `jg-team-dev` executable passed in.
+/// The hub is a different binary from the CLI, so a reset it starts must use the hub's data
+/// directory and mount the CLI, not itself.
+pub fn spawn_in_team_tagged_from(
+    plan: &LaunchPlan,
+    config: &Config,
+    project: &Path,
+    data_dir: &Path,
+    exe: &Path,
+) -> Result<String, String> {
+    let wrapped = crate::sandbox::wrap_plan_tagged_from(plan, config, project, data_dir, exe)?;
+    spawn_wrapped(plan, wrapped)
+}
+
+fn spawn_wrapped(plan: &LaunchPlan, wrapped: crate::sandbox::SandboxCommand) -> Result<String, String> {
+    use std::os::unix::process::CommandExt;
+
+    let mut cmd = Command::new(&wrapped.program);
+    cmd.args(&wrapped.args).stdin(Stdio::null());
+    if let Some(dir) = &plan.cwd {
+        cmd.current_dir(dir);
+    }
+    cmd.process_group(0);
+
+    finish(cmd, plan)
+}
+
+fn finish(mut cmd: Command, plan: &LaunchPlan) -> Result<String, String> {
     if plan.wait {
         let out = cmd.output().map_err(|e| format!("could not start {}: {e}", plan.program.display()))?;
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -185,6 +394,7 @@ fn in_terminal(
     path_prepend: Option<PathBuf>,
     env: Vec<(String, String)>,
     config: &Config,
+    tagged_project: Option<&Path>,
 ) -> Result<LaunchPlan, String> {
     let dir = cwd
         .clone()
@@ -195,11 +405,53 @@ fn in_terminal(
         Some(template) if !template.is_empty() => template.iter().map(|a| a.replace("{cwd}", &dir)).collect(),
         _ => detect_terminal(&dir).ok_or("no terminal emulator found; set [commands] terminal in config.toml")?,
     };
-    command.push(program.to_string_lossy().into_owned());
-    command.extend(agent_args);
+    let agent = sandbox_agent(
+        LaunchPlan { program, args: agent_args, cwd: cwd.clone(), path_prepend, wait: false, log: None, env, env_remove: vec![] },
+        config,
+        tagged_project,
+    )?;
+    command.push(agent.program.to_string_lossy().into_owned());
+    command.extend(agent.args);
     let terminal = command.remove(0);
     let terminal = which(&terminal).unwrap_or_else(|| PathBuf::from(&terminal));
-    Ok(LaunchPlan { program: terminal, args: command, cwd, path_prepend, wait: false, log: None, env, env_remove: vec![] })
+    Ok(LaunchPlan {
+        program: terminal,
+        args: command,
+        cwd,
+        path_prepend: agent.path_prepend,
+        wait: false,
+        log: None,
+        env: agent.env,
+        env_remove: vec![],
+    })
+}
+
+/// The agent command of a terminal plan, inside the sandbox when its folder is an independent
+/// team. The terminal itself stays on the host so it can reach the display. A tagged session is
+/// wrapped in its origin project even if the registry no longer says independent.
+fn sandbox_agent(
+    plan: LaunchPlan,
+    config: &Config,
+    tagged_project: Option<&Path>,
+) -> Result<LaunchPlan, String> {
+    let wrapped = match tagged_project {
+        Some(project) => Some(crate::sandbox::wrap_plan_tagged(&plan, config, project)?),
+        None => {
+            let Some(folder) = plan.cwd.clone() else { return Ok(plan) };
+            crate::sandbox::wrap_plan(&plan, config, &folder)?
+        }
+    };
+    let Some(wrapped) = wrapped else { return Ok(plan) };
+    Ok(LaunchPlan {
+        program: wrapped.program,
+        args: wrapped.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect(),
+        cwd: None,
+        path_prepend: None,
+        wait: false,
+        log: None,
+        env: vec![],
+        env_remove: vec![],
+    })
 }
 
 fn detect_terminal(cwd: &str) -> Option<Vec<String>> {
@@ -275,15 +527,94 @@ pub async fn reconnect(client: &crate::HubClient, session: &Session, mode: Recon
         .post(&format!("/v1/sessions/{}/reconnect", session.id), &ReconnectRequest { mode })
         .await
         .map_err(|e| e.to_string())?;
-    let plan = plan(&ticket.session, mode, ticket.prompt.as_deref(), &Config::load())?;
+    let config = Config::load();
+    let mut session = ticket.session;
+    let tagged_project = session.sandbox_project.as_deref().map(PathBuf::from);
+    let project = reconnect_project_in(&crate::paths::data_dir(), &session);
+    if tagged_project.is_some()
+        && let Some(project) = project.as_deref()
+    {
+        // A tagged session always runs in its origin project, whatever cwd it reported.
+        session = with_sandbox_cwd(session, project);
+    }
+    let sandboxed = project.is_some();
+    let plan = plan_for_team(&session, mode, ticket.prompt.as_deref(), &config, sandboxed, tagged_project.as_deref())?;
     let shown = plan.display();
-    let output = tokio::task::spawn_blocking(move || spawn(&plan)).await.map_err(|e| e.to_string())??;
+    let tagged = tagged_project.is_some();
+    let output = tokio::task::spawn_blocking(move || match (mode, project) {
+        // The terminal itself stays on the host; `plan` runs the agent through the sandbox when
+        // its team is independent or its origin token tagged it (`sandbox_agent`).
+        (ReconnectMode::Terminal, _) => spawn(&plan),
+        // A session launched in a sandbox always reconnects through bwrap in its origin project.
+        (ReconnectMode::Background, Some(project)) if tagged => spawn_in_team_tagged(&plan, &config, &project),
+        // A session inside a registered independent project always reconnects through bwrap.
+        (ReconnectMode::Background, Some(project)) => spawn_in_team(&plan, &config, &project),
+        // Every other session reconnects unwrapped, exactly as before the sandbox existed.
+        (ReconnectMode::Background, None) => spawn(&plan),
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     Ok(if output.is_empty() { shown } else { format!("{shown}\n{output}") })
+}
+
+/// Keeps the reported folder when it really is inside the tagged project (a worker's worktree);
+/// otherwise launches from the project itself. Never trusts a path outside it.
+fn with_sandbox_cwd(mut session: Session, project: &Path) -> Session {
+    let inside = session
+        .cwd
+        .as_deref()
+        .map(Path::new)
+        .and_then(|folder| folder.canonicalize().ok())
+        .is_some_and(|folder| folder.starts_with(project));
+    if !inside {
+        session.cwd = Some(project.to_string_lossy().into_owned());
+    }
+    session
+}
+
+/// The sandbox project a reconnect must run inside, if any. A session tagged by its launch token
+/// is pinned to that project; otherwise the reported cwd decides, so a folder outside every
+/// registered independent project keeps the old unwrapped reconnect and needs no registry entry.
+fn reconnect_project_in(data_dir: &Path, session: &Session) -> Option<PathBuf> {
+    if let Some(project) = session.sandbox_project.as_deref() {
+        return Some(PathBuf::from(project));
+    }
+    let folder = Path::new(session.cwd.as_deref()?).canonicalize().ok()?;
+    crate::sandbox::is_independent_in(data_dir, &folder)
+        .then(|| crate::registry::project_root(data_dir, &folder))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_run_plan_carries_the_worker_arguments_and_its_log() {
+        let data_dir = Path::new("/data");
+        let spec = WorkerRunSpec {
+            skill: "coder",
+            task: "fix it",
+            parent: "c1",
+            session_id: "worker-1",
+            brief_file: Path::new("/p/.team/runs/r1/briefs/worker-1.md"),
+            cwd: Path::new("/p/.team/worktrees/jgt-12"),
+            run_dir: Path::new("/p/.team/runs/r1"),
+            task_id: Some("t1"),
+            model: Some("opus"),
+            effort: Some("high"),
+        };
+        let plan = worker_run_plan(PathBuf::from("/bin/jg-team-dev"), &spec, data_dir);
+        assert_eq!(plan.program, PathBuf::from("/bin/jg-team-dev"));
+        assert_eq!(plan.args.first().map(String::as_str), Some("worker-run"));
+        let args = plan.args.join(" ");
+        assert!(args.contains("--skill coder"), "{args}");
+        assert!(args.contains("--brief-file /p/.team/runs/r1/briefs/worker-1.md"), "{args}");
+        assert!(args.contains("--cwd /p/.team/worktrees/jgt-12"), "{args}");
+        assert!(args.contains("--run-dir /p/.team/runs/r1"), "{args}");
+        assert!(args.contains("--task-id t1 --model opus --effort high"), "{args}");
+        assert!(!plan.wait);
+        assert_eq!(plan.log, Some(data_dir.join("logs").join("worker-worker-1.log")));
+    }
 
     #[test]
     fn user_installs_win_over_path() {
@@ -327,9 +658,172 @@ mod tests {
         assert!(p_bg.env.contains(&(crate::team::ROLE_ENV.into(), crate::model::COORDINATOR.into())));
         // Background plan restore path includes coordinator flags with role settings file
         assert!(p_bg.args.iter().any(|arg| arg.contains("settings-coordinator")));
+        assert!(p_bg.args.iter().any(|arg| arg == "--bg"));
+        assert!(p_bg.wait);
 
         let p_term = plan(&session, ReconnectMode::Terminal, None, &config).unwrap();
         // Terminal plan preserves JGT_ROLE in env
         assert!(p_term.env.contains(&(crate::team::ROLE_ENV.into(), crate::model::COORDINATOR.into())));
+    }
+
+    #[test]
+    fn sandboxed_coordinator_reconnect_runs_in_the_foreground() {
+        let session: Session = serde_json::from_value(serde_json::json!({
+            "id": "1",
+            "harness": "claude-code",
+            "external_id": "ext1",
+            "status": "disconnected",
+            "role": crate::model::COORDINATOR,
+            "listen": false,
+            "mirror": false,
+            "archived": false,
+            "awaiting_reply": false,
+            "created_at": 0,
+            "updated_at": 0,
+            "last_seen_at": 0,
+        }))
+        .unwrap();
+        let mut config = Config::default();
+        config.commands.claude = Some("/bin/sh".into());
+
+        let plan = plan_for_team(&session, ReconnectMode::Background, None, &config, true, None).unwrap();
+
+        // No `--bg`: bwrap must stay the Coordinator's parent for the whole session.
+        assert!(!plan.args.iter().any(|arg| arg == "--bg"));
+        assert_eq!(plan.args.first().map(String::as_str), Some("-p"));
+        assert!(plan.args.windows(2).any(|pair| pair[0] == "--resume" && pair[1] == "ext1"));
+        assert!(plan.args.iter().any(|arg| arg.contains("settings-coordinator")));
+        assert_eq!(plan.env, vec![("JGT_ROLE".to_string(), "coordinator".to_string())]);
+        assert!(!plan.wait);
+        assert!(
+            plan.log.as_deref().is_some_and(|log| log.ends_with("logs/1.log")),
+            "{:?}",
+            plan.log
+        );
+    }
+
+    fn reconnecting_session(cwd: Option<&str>) -> Session {
+        serde_json::from_value(serde_json::json!({
+            "id": "1",
+            "harness": "claude-code",
+            "external_id": "ext1",
+            "status": "disconnected",
+            "cwd": cwd,
+            "role": crate::model::COORDINATOR,
+            "listen": false,
+            "mirror": false,
+            "archived": false,
+            "awaiting_reply": false,
+            "created_at": 0,
+            "updated_at": 0,
+            "last_seen_at": 0,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn reconnect_wraps_a_session_in_a_registered_independent_project() {
+        let root = std::env::temp_dir().join(format!("jgt-reconnect-project-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = root.join("project");
+        let worktree = project.join(".team/worktrees/jgt-1");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&worktree).unwrap();
+        crate::registry::set_team_type(&data_dir, &project, crate::config::TeamType::Independent).unwrap();
+
+        // The project itself and a worktree inside it always reconnect through its sandbox.
+        for folder in [&project, &worktree] {
+            let session = reconnecting_session(Some(folder.to_str().unwrap()));
+            assert_eq!(reconnect_project_in(&data_dir, &session), Some(project.canonicalize().unwrap()));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tagged_session_ignores_a_foreign_cwd_and_stays_wrapped() {
+        let root = std::env::temp_dir().join(format!("jgt-reconnect-tagged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = root.join("project");
+        let foreign = root.join("default");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&foreign).unwrap();
+        let project = project.canonicalize().unwrap();
+        // The host registry says default now: the session's origin tag still wins.
+        crate::registry::set_team_type(&data_dir, &project, crate::config::TeamType::Default).unwrap();
+
+        let mut session = reconnecting_session(Some(foreign.to_str().unwrap()));
+        session.sandbox_project = Some(project.to_string_lossy().into_owned());
+
+        assert_eq!(reconnect_project_in(&data_dir, &session), Some(project.clone()));
+        let pinned = with_sandbox_cwd(session, &project);
+        assert_eq!(pinned.cwd.as_deref(), Some(project.to_string_lossy().as_ref()));
+
+        let mut config = Config::default();
+        config.commands.claude = Some("/bin/sh".into());
+        let plan = plan_for_team(
+            &pinned,
+            ReconnectMode::Background,
+            None,
+            &config,
+            true,
+            Some(&project),
+        )
+        .unwrap();
+        // A tagged Coordinator never goes back to `--bg`; it stays in the foreground sandbox.
+        assert!(!plan.args.iter().any(|arg| arg == "--bg"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconnect_keeps_the_old_unwrapped_flow_outside_independent_projects() {
+        let root = std::env::temp_dir().join(format!("jgt-reconnect-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let default_project = root.join("default");
+        let unregistered = root.join("unregistered");
+        let missing = root.join("missing");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&default_project).unwrap();
+        std::fs::create_dir_all(&unregistered).unwrap();
+        crate::registry::set_team_type(&data_dir, &default_project, crate::config::TeamType::Default).unwrap();
+
+        // A default project, an unregistered folder, a folder that does not resolve and a session
+        // without a folder all keep the pre-sandbox reconnect, with no registry entry required.
+        for folder in [Some(&default_project), Some(&unregistered), Some(&missing), None] {
+            let session = reconnecting_session(folder.map(|f| f.to_str().unwrap()));
+            assert_eq!(reconnect_project_in(&data_dir, &session), None);
+        }
+
+        // That unwrapped plan is the old one: `--bg` on the host, never a bwrap command.
+        let mut config = Config::default();
+        config.commands.claude = Some("/bin/sh".into());
+        let session = reconnecting_session(Some(unregistered.to_str().unwrap()));
+        let plan = plan_for_team(&session, ReconnectMode::Background, None, &config, false, None).unwrap();
+        assert!(plan.args.iter().any(|arg| arg == "--bg"));
+        assert!(crate::sandbox::wrap_plan_in(&plan, &config, &unregistered, &data_dir).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_sandbox_token_is_never_shown_in_a_plan() {
+        let plan = LaunchPlan {
+            program: PathBuf::from("bwrap"),
+            args: vec![
+                "--setenv".into(),
+                crate::sandbox_token::ENV.into(),
+                "0123456789abcdef".into(),
+                "--".into(),
+                "claude".into(),
+            ],
+            cwd: None,
+            path_prepend: None,
+            wait: false,
+            log: None,
+            env: vec![],
+            env_remove: vec![],
+        };
+        let shown = plan.display();
+        assert!(!shown.contains("0123456789abcdef"), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
     }
 }

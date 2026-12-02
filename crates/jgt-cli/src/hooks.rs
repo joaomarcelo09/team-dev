@@ -112,6 +112,7 @@ impl Hook {
             source: source.map(str::to_owned),
             role: self.resolve_role(),
             parent: std::env::var(PARENT_ENV).ok().filter(|p| !p.is_empty()),
+            token: jgt_core::sandbox_token::from_env(),
         };
         Ok(self.client.post("/v1/sessions/register", &req).await?)
     }

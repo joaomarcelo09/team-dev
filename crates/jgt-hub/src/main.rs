@@ -10,7 +10,7 @@ mod tray;
 
 use anyhow::{Context, Result};
 use jgt_core::{config::Config, paths};
-use std::os::unix::fs::PermissionsExt;
+use std::{future::IntoFuture, os::unix::fs::PermissionsExt};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -37,6 +37,19 @@ async fn main() -> Result<()> {
         std::fs::remove_file(&socket)?;
     }
 
+    // The second listener for sandboxed processes. Its requests must carry a launch token; the
+    // host/default socket above stays open to untagged default-team clients.
+    let sandbox_socket = paths::sandbox_socket_path(&paths::data_dir());
+    if let Some(dir) = sandbox_socket.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    if sandbox_socket.exists() {
+        if tokio::net::UnixStream::connect(&sandbox_socket).await.is_ok() {
+            anyhow::bail!("another jg-team-dev-hub is already listening on {}", sandbox_socket.display());
+        }
+        std::fs::remove_file(&sandbox_socket)?;
+    }
+
     let db_path = paths::db_path();
     let db = db::Db::open(&db_path).with_context(|| format!("opening {}", db_path.display()))?;
     // Waiters from a previous run are gone; their hooks re-park when they reconnect.
@@ -51,27 +64,45 @@ async fn main() -> Result<()> {
 
     let listener = tokio::net::UnixListener::bind(&socket).with_context(|| format!("binding {}", socket.display()))?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
-    tracing::info!("listening on {} (db: {})", socket.display(), db_path.display());
+    let sandbox_listener = tokio::net::UnixListener::bind(&sandbox_socket)
+        .with_context(|| format!("binding {}", sandbox_socket.display()))?;
+    std::fs::set_permissions(&sandbox_socket, std::fs::Permissions::from_mode(0o600))?;
+    tracing::info!(
+        "listening on {} and {} (db: {})",
+        socket.display(),
+        sandbox_socket.display(),
+        db_path.display()
+    );
 
-    let stopping = std::sync::Arc::new(tokio::sync::Notify::new());
-    let signal = {
-        let stopping = stopping.clone();
-        async move {
-            shutdown().await;
-            stopping.notify_one();
-        }
+    // `watch` keeps the stop signal even if it is sent before a server polls it.
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown().await;
+        let _ = stop.send(true);
+    });
+    let wait_stop = |mut stopped: tokio::sync::watch::Receiver<bool>| async move {
+        let _ = stopped.wait_for(|stop| *stop).await;
     };
-    let server = axum::serve(listener, routes::router(hub)).with_graceful_shutdown(signal);
+    let server = axum::serve(listener, routes::router(hub.clone()))
+        .with_graceful_shutdown(wait_stop(stopped.clone()));
+    let sandbox_server = axum::serve(sandbox_listener, routes::sandbox_router(hub))
+        .with_graceful_shutdown(wait_stop(stopped.clone()));
+    let mut stopped = stopped;
     // Long-polls (parked agents, the app's event stream) never finish on their own: give
     // in-flight requests a moment, then exit. Their clients reconnect to the next hub.
     tokio::select! {
-        result = server => result?,
+        result = async {
+            tokio::try_join!(server.into_future(), sandbox_server.into_future())
+        } => {
+            result?;
+        },
         _ = async {
-            stopping.notified().await;
+            let _ = stopped.wait_for(|stop| *stop).await;
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         } => {}
     }
     let _ = std::fs::remove_file(&socket);
+    let _ = std::fs::remove_file(&sandbox_socket);
     tracing::info!("stopped");
     Ok(())
 }

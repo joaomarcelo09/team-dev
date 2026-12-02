@@ -293,7 +293,7 @@ impl Hub {
         if matches!(actor, Actor::User) {
             return Ok(tasks);
         }
-        let team_type = self.config().team.team_type(Path::new(&normalize_workspace(workspace)));
+        let team_type = self.config().team.team_type_in(&self.data_dir, Path::new(&normalize_workspace(workspace)));
         if team_type != TeamType::Independent {
             return Ok(tasks);
         }
@@ -654,7 +654,7 @@ impl Hub {
         let task = self.task(id, workspace)?;
         let resolved_actor = self.actor(&req.actor, &task.workspace)?;
         let config = self.config();
-        let team_type = config.team.team_type(Path::new(&task.workspace));
+        let team_type = config.team.team_type_in(&self.data_dir, Path::new(&task.workspace));
         if team_type == TeamType::Independent
             && resolved_actor != Actor::User
             && independent_hidden_column(req.to)

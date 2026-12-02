@@ -6,11 +6,12 @@ use crate::{
 };
 use anyhow::Result;
 use jgt_core::{
-    Delivery, Direction, Event, Message, MessageKind, Question, QuestionStatus, Session, SessionStatus, api::*,
-    config::Config, now_ms, procs,
+    Delivery, Direction, Event, Message, MessageKind, Question, QuestionStatus, RETIRED, Session, SessionStatus,
+    api::*, config::Config, now_ms, procs,
 };
 use std::{
     collections::HashMap,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicUsize, Ordering},
@@ -30,6 +31,12 @@ pub struct Presence {
 pub struct Hub {
     pub db: Db,
     pub config: RwLock<Config>,
+    /// Where the host-side team registry and sandbox tokens live. Production is jg-team-dev's
+    /// data dir; tests point it at a temp folder so they never touch the user's state.
+    data_dir: std::path::PathBuf,
+    /// The `jg-team-dev` CLI that starts workers asked for from a sandbox. `None` finds it next to
+    /// the hub (else on PATH); tests pass a fake so no real worker starts.
+    worker_cli: Option<std::path::PathBuf>,
     events: broadcast::Sender<Event>,
     /// Bumped on every change a long-poll may be waiting for.
     changes: watch::Sender<u64>,
@@ -48,6 +55,117 @@ pub struct Hub {
 }
 
 pub type SharedHub = Arc<Hub>;
+
+/// The folder to keep for a session: a tagged (sandboxed) session keeps its reported folder only
+/// when it really resolves inside its origin project; otherwise the project replaces it. The
+/// reported `cwd` never decides where a tagged session reconnects.
+fn sandbox_cwd(reported: Option<&str>, project: Option<&std::path::Path>) -> Option<String> {
+    let Some(project) = project else {
+        return reported.map(str::to_owned);
+    };
+    let inside = reported
+        .map(std::path::Path::new)
+        .and_then(|folder| folder.canonicalize().ok())
+        .is_some_and(|folder| folder.starts_with(project));
+    match (reported, inside) {
+        (Some(cwd), true) => Some(cwd.to_string()),
+        _ => Some(project.to_string_lossy().into_owned()),
+    }
+}
+
+/// A validated sandbox reset and the replacement Coordinator plan to start on the host.
+#[derive(Debug)]
+pub struct ResetPlan {
+    pub old: Session,
+    pub project: PathBuf,
+    pub plan: jgt_core::launch::LaunchPlan,
+}
+
+/// A validated worker start asked from inside a sandbox: the host command that starts the same
+/// `worker-run` as a host `jg-team-dev worker`, in the project the launch token names.
+#[derive(Debug)]
+pub struct WorkerStartPlan {
+    pub project: PathBuf,
+    pub plan: jgt_core::launch::LaunchPlan,
+    /// The run id, for the "Started …" line.
+    pub run: String,
+    /// The brief, read by the hub itself, and the host-private copy `worker-run` reads it from.
+    pub brief: String,
+    pub brief_copy: PathBuf,
+}
+
+/// The largest brief the hub reads from a sandboxed project.
+const MAX_BRIEF_BYTES: u64 = 1024 * 1024;
+
+/// Reads a sandbox's brief (already resolved inside `project`) without following any symlink, so
+/// a brief swapped for a link to a host file after the check is refused, never read.
+pub(crate) fn read_sandbox_brief(project: &Path, brief: &Path) -> HubResult<String> {
+    let rel = brief
+        .strip_prefix(project)
+        .map_err(|_| HubError::BadRequest("the brief must be inside the project".into()))?;
+    jgt_core::confined::read(project, rel, MAX_BRIEF_BYTES)
+        .map_err(|e| HubError::BadRequest(format!("the brief {} cannot be read safely: {e}", brief.display())))
+}
+
+/// A path from a sandbox request, resolved against the token's project and refused unless it lies
+/// inside it. `what` names it in the error ("brief", "folder").
+fn project_path(project: &Path, given: &str, what: &str) -> HubResult<PathBuf> {
+    let given = Path::new(given);
+    let absolute = if given.is_absolute() {
+        given.to_path_buf()
+    } else {
+        project.join(given)
+    };
+    let canonical = absolute
+        .canonicalize()
+        .map_err(|_| HubError::BadRequest(format!("the {what} {} does not exist", absolute.display())))?;
+    if !canonical.starts_with(project) {
+        return Err(HubError::BadRequest(format!("the {what} must be inside the project")));
+    }
+    Ok(canonical)
+}
+
+/// Our worker id is a UUID: keep it to characters that are safe in the worker log's file name.
+fn safe_worker_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// The summary file as a path relative to the project, checked here so a sandbox cannot point the
+/// host at an arbitrary file.
+fn reset_summary(project: &Path, summary: Option<&str>) -> HubResult<Option<PathBuf>> {
+    let Some(summary) = summary else {
+        return Ok(None);
+    };
+    let given = Path::new(summary);
+    let absolute = if given.is_absolute() {
+        given.to_path_buf()
+    } else {
+        project.join(given)
+    };
+    let canonical = absolute.canonicalize().map_err(|_| {
+        HubError::BadRequest(format!("summary {} does not exist", absolute.display()))
+    })?;
+    if !canonical.is_file() {
+        return Err(HubError::BadRequest(format!("summary {} is not a file", absolute.display())));
+    }
+    let relative = canonical
+        .strip_prefix(project)
+        .map_err(|_| HubError::BadRequest("the summary must be inside the project".into()))?;
+    Ok(Some(relative.to_path_buf()))
+}
+
+/// The `jg-team-dev` CLI installed next to the hub binary (else the one on PATH). A reset started
+/// by the hub mounts this executable and its settings in the new sandbox.
+fn cli_exe() -> HubResult<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("jg-team-dev")))
+        .filter(|path| path.is_file())
+        .or_else(|| jgt_core::launch::which("jg-team-dev"))
+        .ok_or_else(|| HubError::Internal(anyhow::anyhow!("the jg-team-dev command was not found")))
+}
 
 #[derive(Debug)]
 pub enum HubError {
@@ -76,11 +194,29 @@ pub type HubResult<T> = Result<T, HubError>;
 
 impl Hub {
     pub fn new(db: Db, config: Config) -> SharedHub {
+        Self::with_data_dir(db, config, jgt_core::paths::data_dir())
+    }
+
+    /// A hub whose team registry lives in `data_dir` (tests pass a temp folder).
+    pub fn with_data_dir(db: Db, config: Config, data_dir: std::path::PathBuf) -> SharedHub {
+        Self::with_data_dir_and_cli(db, config, data_dir, None)
+    }
+
+    /// [`Hub::with_data_dir`] with the CLI used for sandbox-requested worker starts (tests pass a
+    /// fake).
+    pub fn with_data_dir_and_cli(
+        db: Db,
+        config: Config,
+        data_dir: std::path::PathBuf,
+        worker_cli: Option<std::path::PathBuf>,
+    ) -> SharedHub {
         let (events, _) = broadcast::channel(1024);
         let (changes, _) = watch::channel(0);
         Arc::new(Hub {
             db,
             config: RwLock::new(config),
+            data_dir,
+            worker_cli,
             events,
             changes,
             presence: Mutex::new(Presence::default()),
@@ -94,6 +230,11 @@ impl Hub {
 
     pub fn config(&self) -> Config {
         self.config.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The host-side data folder: team registry and sandbox tokens.
+    pub(crate) fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
@@ -162,15 +303,46 @@ impl Hub {
 
     // ── lifecycle ───────────────────────────────────────────────────────────
 
+    /// Registers a session that reached the hub over the sandbox socket. The launch token is
+    /// mandatory there and must belong to the socket's project, so no register from inside a
+    /// sandbox can fall back to an untagged default-team session.
+    pub fn register_sandbox(&self, req: &RegisterRequest, origin: &Path) -> HubResult<Session> {
+        let token = req
+            .token
+            .as_deref()
+            .ok_or_else(|| HubError::Forbidden("a sandbox token is required on the sandbox socket".into()))?;
+        let project = jgt_core::sandbox_token::project(&self.data_dir, token)
+            .ok_or_else(|| HubError::Forbidden("invalid sandbox token".into()))?;
+        if project != origin {
+            return Err(HubError::Forbidden(
+                "the sandbox token does not belong to this socket's project".into(),
+            ));
+        }
+        self.register(req)
+    }
+
     pub fn register(&self, req: &RegisterRequest) -> HubResult<Session> {
         if req.external_id.trim().is_empty() {
             return Err(HubError::BadRequest("external_id is required".into()));
         }
+        // A launch token binds the session to the project the sandbox was started in. A bad token
+        // is an error, never an untagged registration; only a request without one stays untagged
+        // (a default team, which needs no token).
+        let sandbox_project = match req.token.as_deref() {
+            Some(token) => Some(
+                jgt_core::sandbox_token::project(&self.data_dir, token)
+                    .ok_or_else(|| HubError::Forbidden("invalid sandbox token".into()))?,
+            ),
+            None => None,
+        };
+        let sandbox_project_text =
+            sandbox_project.as_ref().map(|project| project.to_string_lossy().into_owned());
+        let cwd = sandbox_cwd(req.cwd.as_deref(), sandbox_project.as_deref());
         let pid_start = req.pid.and_then(procs::start_time);
         let (session, previous) = self.db.upsert_session(&Registration {
             harness: req.harness,
             external_id: &req.external_id,
-            cwd: req.cwd.as_deref(),
+            cwd: cwd.as_deref(),
             title: req.title.as_deref(),
             pid: req.pid,
             pid_start,
@@ -178,6 +350,7 @@ impl Hub {
             status: SessionStatus::Idle,
             role: req.role.as_deref(),
             parent_id: req.parent.as_deref(),
+            sandbox_project: sandbox_project_text.as_deref(),
         })?;
         // The Coordinator runs in the background and only hears the user through the app.
         if session.is_coordinator() && !session.listen {
@@ -616,6 +789,192 @@ impl Hub {
             self.emit_question(&q);
         }
         Ok(())
+    }
+
+    // ── sandbox reset ───────────────────────────────────────────────────────
+
+    /// A reset asked from inside a team sandbox: the origin token decides the project (never the
+    /// reported `cwd`), and the summary must be inside that project.
+    pub fn reset_plan(&self, id: &str, req: &ResetRequest) -> HubResult<ResetPlan> {
+        let project = jgt_core::sandbox_token::project(&self.data_dir, &req.token)
+            .ok_or_else(|| HubError::Forbidden("invalid sandbox token".into()))?;
+        let project = project.canonicalize().map_err(|_| {
+            HubError::BadRequest("the project of this sandbox no longer exists".into())
+        })?;
+        let old = self.session(id)?;
+        if old.status == SessionStatus::Ended {
+            return Err(HubError::Gone("this session has ended; its context is gone".into()));
+        }
+        if !old.is_coordinator() {
+            return Err(HubError::Forbidden("only a Coordinator can reset".into()));
+        }
+        if old.sandbox_project.as_deref().map(Path::new) != Some(project.as_path()) {
+            return Err(HubError::Forbidden("the sandbox token does not belong to this session".into()));
+        }
+        let summary = reset_summary(&project, req.summary.as_deref())?;
+        let config = self.config();
+        let claude = jgt_core::launch::find_program("claude", config.commands.claude.as_deref())
+            .map_err(|e| HubError::Internal(anyhow::anyhow!(e)))?;
+        let files = jgt_core::team::files_dir_in(&self.data_dir);
+        let note = jgt_core::launch::handover_note(summary.as_deref());
+        let plan = jgt_core::launch::coordinator_plan(claude, &project, &files, &config, Some(&note), true);
+        Ok(ResetPlan { old, project, plan })
+    }
+
+    /// Starts a sandboxed reset's replacement on the host (the hub is outside every sandbox) and
+    /// retires the old session. The child is in its own process group, so it survives the old
+    /// sandbox's exit.
+    pub async fn reset_sandboxed(&self, id: &str, req: &ResetRequest) -> HubResult<ResetResponse> {
+        let ResetPlan { old, project, plan } = self.reset_plan(id, req)?;
+        let config = self.config();
+        let data_dir = self.data_dir.clone();
+        let exe = cli_exe()?;
+        let project_for_spawn = project.clone();
+        tokio::task::spawn_blocking(move || {
+            jgt_core::launch::spawn_in_team_tagged_from(&plan, &config, &project_for_spawn, &data_dir, &exe)
+        })
+        .await
+        .map_err(|e| HubError::Internal(anyhow::anyhow!("starting the fresh Coordinator: {e}")))?
+        .map_err(|e| HubError::Internal(anyhow::anyhow!("starting the fresh Coordinator: {e}")))?;
+        self.end(&old.id, &EndRequest { reason: format!("{RETIRED}: a fresh Coordinator took over"), gone: true })?;
+        self.patch(&old.id, &PatchSessionRequest { archived: Some(true), ..Default::default() }, false)?;
+        Ok(ResetResponse { project: project.to_string_lossy().into_owned(), started: String::new() })
+    }
+
+    // ── sandbox worker start ────────────────────────────────────────────────
+
+    /// The `jg-team-dev` CLI a sandbox-requested worker start runs on the host.
+    fn worker_cli(&self) -> HubResult<PathBuf> {
+        match &self.worker_cli {
+            Some(path) => Ok(path.clone()),
+            None => cli_exe(),
+        }
+    }
+
+    /// A worker start asked from inside a team sandbox: the origin token decides the project (never
+    /// the request), the parent must be a Coordinator tagged with it, and every path must stay
+    /// inside it. The host then starts the same `worker-run` a host Coordinator would.
+    pub fn worker_start_plan(&self, req: &WorkerStartRequest) -> HubResult<WorkerStartPlan> {
+        let project = jgt_core::sandbox_token::project(&self.data_dir, &req.token)
+            .ok_or_else(|| HubError::Forbidden("invalid sandbox token".into()))?;
+        let project = project.canonicalize().map_err(|_| {
+            HubError::BadRequest("the project of this sandbox no longer exists".into())
+        })?;
+        let parent = self.session(&req.parent)?;
+        if parent.status == SessionStatus::Ended {
+            return Err(HubError::Gone("this Coordinator has ended; its context is gone".into()));
+        }
+        if !parent.is_coordinator() {
+            return Err(HubError::Forbidden("only a Coordinator can start a worker".into()));
+        }
+        if parent.sandbox_project.as_deref().map(Path::new) != Some(project.as_path()) {
+            return Err(HubError::Forbidden(
+                "the sandbox token does not belong to this Coordinator".into(),
+            ));
+        }
+        if !jgt_core::team::WORKER_SKILLS.contains(&req.skill.as_str()) {
+            return Err(HubError::BadRequest(format!(
+                "unknown skill `{}`; use one of: {}",
+                req.skill,
+                jgt_core::team::WORKER_SKILLS.join(", ")
+            )));
+        }
+        if let Some(effort) = req.effort.as_deref().filter(|e| !jgt_core::config::EFFORT_LEVELS.contains(e)) {
+            return Err(HubError::BadRequest(format!(
+                "unknown effort `{effort}`; use one of: {}",
+                jgt_core::config::EFFORT_LEVELS.join(", ")
+            )));
+        }
+        if !safe_worker_id(&req.session_id) {
+            return Err(HubError::BadRequest("the worker id is not valid".into()));
+        }
+        let brief = project_path(&project, &req.brief_file, "brief")?;
+        let brief_text = read_sandbox_brief(&project, &brief)?;
+        let cwd = project_path(&project, &req.cwd, "folder")?;
+        if !cwd.is_dir() {
+            return Err(HubError::BadRequest(format!("the folder {} is not a folder", cwd.display())));
+        }
+        let run_dir = project_path(&project, &req.run_dir, "run folder")?;
+        if !run_dir.is_dir() {
+            return Err(HubError::BadRequest(format!("the run folder {} is not a folder", run_dir.display())));
+        }
+        if !run_dir.starts_with(project.join(".team").join("runs")) {
+            return Err(HubError::BadRequest("the run folder must be under .team/runs".into()));
+        }
+        let run = run_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| HubError::BadRequest("the run folder has no id".into()))?
+            .to_string();
+        if let Some(name) = &req.worktree {
+            jgt_core::team::check_worktree_name(name).map_err(HubError::BadRequest)?;
+        }
+
+        // The worker limits are the host's: the sandbox cannot start more than a host Coordinator
+        // could. A finished or dead session does not count.
+        let sessions = self.db.sessions(false)?;
+        let alive = |s: &Session| s.pid.is_none_or(|p| procs::is_alive(p, s.pid_start));
+        let running: Vec<&Session> = jgt_core::team::running_workers(&sessions, &parent.id, alive).collect();
+        if req.skill == "coder"
+            && let Some(coder) = running.iter().find(|s| s.role.as_deref() == Some("coder"))
+        {
+            return Err(HubError::Conflict(format!(
+                "a coder is already running ({} · {}): only one coder codes at a time; wait for it or stop it",
+                coder.display_name(),
+                jgt_core::short_id(&coder.external_id)
+            )));
+        }
+        let limit = jgt_core::config::WIP_LIMIT_RANGE.1;
+        if running.len() >= usize::from(limit) {
+            return Err(HubError::Conflict(format!(
+                "at most {limit} workers run at a time; wait for one to finish"
+            )));
+        }
+
+        // `worker-run` runs on the host: it reads the hub's private copy, never the project's file.
+        // The sandboxed worker is pointed at the project's one, which it can read.
+        let brief_copy = self.data_dir.join("briefs").join(format!("{}.md", req.session_id));
+        let spec = jgt_core::launch::WorkerRunSpec {
+            skill: &req.skill,
+            task: &req.task,
+            parent: &parent.id,
+            session_id: &req.session_id,
+            brief_file: &brief_copy,
+            cwd: &cwd,
+            run_dir: &run_dir,
+            task_id: req.task_id.as_deref(),
+            model: req.model.as_deref(),
+            effort: req.effort.as_deref(),
+        };
+        let mut plan = jgt_core::launch::worker_run_plan(self.worker_cli()?, &spec, &self.data_dir);
+        plan.args.extend(["--project-brief".to_string(), brief.to_string_lossy().into_owned()]);
+        plan.env.push((
+            jgt_core::sandbox::FORCED_PROJECT_ENV.into(),
+            project.to_string_lossy().into_owned(),
+        ));
+        // `worker-run` runs on the host, so it must read and write the host's data directory even
+        // though the request came from a sandbox with its own fake one.
+        plan.env.push(("JGT_DATA_DIR".into(), self.data_dir.to_string_lossy().into_owned()));
+        plan.env_remove.push(jgt_core::sandbox_token::ENV.into());
+        Ok(WorkerStartPlan { project, plan, run, brief: brief_text, brief_copy })
+    }
+
+    /// Starts a sandbox-requested worker on the host. The `worker-run` process wraps the worker
+    /// itself with a host-issued launch token, so it registers through the sandbox socket; nothing
+    /// is nested inside the requesting sandbox and the hub does not wait for the worker.
+    pub fn start_worker(&self, req: &WorkerStartRequest) -> HubResult<WorkerStartResponse> {
+        let WorkerStartPlan { project, plan, run, brief, brief_copy } = self.worker_start_plan(req)?;
+        jgt_core::confined::write_private(&brief_copy, brief.as_bytes())
+            .map_err(|e| HubError::Internal(anyhow::anyhow!("writing the brief copy {}: {e}", brief_copy.display())))?;
+        if let Err(e) = jgt_core::launch::spawn(&plan) {
+            let _ = std::fs::remove_file(&brief_copy);
+            return Err(HubError::Internal(anyhow::anyhow!(e)));
+        }
+        Ok(WorkerStartResponse {
+            project: project.to_string_lossy().into_owned(),
+            started: jgt_core::team::worker_started_line(&req.skill, &req.session_id, &req.task, &run),
+        })
     }
 
     // ── reconnect ───────────────────────────────────────────────────────────

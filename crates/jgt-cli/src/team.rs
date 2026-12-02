@@ -1,16 +1,16 @@
-//! `jg-team-dev start [folder]`: starts the folder's Coordinator, a background Claude Code session
-//! that loads jg-team-dev's hooks, MCP server and skills for this session only.
+//! `jg-team-dev start [folder]`: starts the folder's Coordinator, a Claude Code session that loads
+//! jg-team-dev's hooks, MCP server and skills for this session only. A default team starts it in
+//! the background (`--bg`); an independent team runs it in the foreground under bwrap.
 
 use crate::settings;
 use anyhow::{Context, Result, bail};
 use jgt_core::{
-    COORDINATOR, Harness, HubClient, RETIRED, ReconnectMode, Session, SessionStatus, TeamAgents, procs,
-    short_id,
-    api::{EndRequest, HealthResponse, PatchSessionRequest, SessionsResponse},
+    Harness, HubClient, RETIRED, ReconnectMode, Session, SessionStatus, TeamAgents, procs, short_id,
+    api::{EndRequest, HealthResponse, PatchSessionRequest, ResetRequest, ResetResponse, SessionsResponse},
     config::Config,
-    launch::{self, LaunchPlan},
+    launch,
     paths,
-    team::{self, PLUGIN_NAME, ROLE_ENV},
+    team::{self, PLUGIN_NAME},
 };
 use serde_json::{Value, json};
 use std::{
@@ -211,26 +211,7 @@ pub fn trust(claude_json: &Path, folder: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// The `claude --bg` command that starts a Coordinator in `folder`. `handover` follows the skill
-/// in the first prompt when a fresh Coordinator replaces one that reset.
-pub fn coordinator_plan(claude: PathBuf, folder: &Path, files: &Path, config: &Config, handover: Option<&str>) -> LaunchPlan {
-    let prompt = match handover {
-        Some(text) => format!("/{PLUGIN_NAME}:{COORDINATOR} {text}"),
-        None => format!("/{PLUGIN_NAME}:{COORDINATOR}"),
-    };
-    let mut args = vec!["--bg".to_string(), prompt];
-    args.extend(team::coordinator_args(files, folder, config));
-    LaunchPlan {
-        path_prepend: claude.parent().map(Path::to_path_buf),
-        program: claude,
-        args,
-        cwd: Some(folder.to_path_buf()),
-        wait: true,
-        log: None,
-        env: vec![(ROLE_ENV.into(), COORDINATOR.into())],
-        env_remove: vec![],
-    }
-}
+pub use jgt_core::launch::{coordinator_plan, handover_note};
 
 /// Repeatedly calls `check` every `interval` until it returns a `Session` or `timeout` expires.
 pub async fn poll_coordinator<F, Fut>(
@@ -377,6 +358,14 @@ pub async fn start(folder: Option<PathBuf>) -> Result<()> {
         .await
         .context("the hub must be running: systemctl --user enable --now jg-team-dev-hub")?;
 
+    // The host records the project before any launch, so a later reconnect knows it even when the
+    // team is a default (unwrapped) team.
+    let config = Config::load();
+    if let Err(error) = config.team.register(&folder) {
+        eprintln!("jg-team-dev: could not record the team type for {}: {error}", folder.display());
+    }
+    let sandboxed = jgt_core::sandbox::is_independent(&folder);
+
     if let Some(session) = existing(&client, &folder).await? {
         if session.status.is_connected() {
             println!("The Coordinator for {} is already running ({}).", folder.display(), session.id);
@@ -393,14 +382,19 @@ pub async fn start(folder: Option<PathBuf>) -> Result<()> {
     }
     let files = prepare_files()?;
 
-    let config = Config::load();
     let agents = TeamAgents::resolve(&config.team, &folder);
     agents.write(&folder).with_context(|| format!("writing .team/agents.json for {}", folder.display()))?;
     println!("{}", agents.describe());
 
     let claude = launch::find_program("claude", config.commands.claude.as_deref()).map_err(anyhow::Error::msg)?;
-    let plan = coordinator_plan(claude.clone(), &folder, &files, &config, None);
-    let mut output = tokio::task::spawn_blocking(move || launch::spawn(&plan)).await?.map_err(anyhow::Error::msg)?;
+    let plan = coordinator_plan(claude.clone(), &folder, &files, &config, None, sandboxed);
+    let config_for_spawn = config.clone();
+    let folder_for_spawn = folder.clone();
+    let mut output = tokio::task::spawn_blocking(move || {
+        launch::spawn_in_team(&plan, &config_for_spawn, &folder_for_spawn)
+    })
+    .await?
+    .map_err(anyhow::Error::msg)?;
 
     let claude_for_spawn = claude.clone();
     let folder_for_spawn = folder.clone();
@@ -419,8 +413,8 @@ pub async fn start(folder: Option<PathBuf>) -> Result<()> {
         let relaunch_output = relaunch_output_for_spawn.clone();
         async move {
             trust(&claude_json, &folder)?;
-            let plan = coordinator_plan(claude, &folder, &files, &config, None);
-            let out = tokio::task::spawn_blocking(move || launch::spawn(&plan))
+            let plan = coordinator_plan(claude, &folder, &files, &config, None, sandboxed);
+            let out = tokio::task::spawn_blocking(move || launch::spawn_in_team(&plan, &config, &folder))
                 .await?
                 .map_err(anyhow::Error::msg)?;
             *relaunch_output.lock().unwrap() = Some(out);
@@ -482,21 +476,24 @@ pub async fn claim_coordinator() -> Result<()> {
     Ok(())
 }
 
-/// The first prompt's tail for a Coordinator that takes over after a reset: the summary file and a
-/// pointer to the Board, which the new Coordinator reads itself with `task_list`.
-pub fn handover_note(summary: Option<&Path>) -> String {
-    let summary = summary.map(|p| format!(" Its summary of the last topic is `{}`.", p.display())).unwrap_or_default();
-    format!(
-        "You take over from the previous Coordinator of this folder, which reset (after a topic change, or because \
-         its context passed its reset limit) to start with a fresh context.{summary} \
-         Earlier task summaries are in `.team/tasks/`; read the Board with `task_list` (open Backlog and On Queue \
-         cards, and cards waiting for a decision). Greet the user as the fresh \
-         Coordinator and say in one line which summary you can pick up from."
-    )
+/// Whether a reset runs on this host or must be asked of the hub because this process is inside a
+/// team sandbox.
+#[derive(Debug, PartialEq, Eq)]
+enum ResetRoute {
+    Host,
+    Sandbox { token: String },
+}
+
+fn reset_route(token: Option<String>) -> ResetRoute {
+    match token {
+        Some(token) => ResetRoute::Sandbox { token },
+        None => ResetRoute::Host,
+    }
 }
 
 /// `jg-team-dev reset` (run by a Coordinator): a fresh Coordinator takes over the folder; this one
-/// is retired (its chat archived and read-only) and its process stops shortly after.
+/// is retired (its chat archived and read-only) and its process stops shortly after. Inside a
+/// sandbox the hub starts the replacement on the host; outside, this process starts it itself.
 pub async fn reset(summary: Option<PathBuf>) -> Result<()> {
     let client = HubClient::default();
     let pid = procs::harness_pid().context("run `jg-team-dev reset` from the Coordinator's session")?;
@@ -507,26 +504,126 @@ pub async fn reset(summary: Option<PathBuf>) -> Result<()> {
     if !old.is_coordinator() {
         bail!("only a Coordinator can reset");
     }
-    let cwd = old.cwd.clone().context("the Coordinator has no folder")?;
-    let folder = PathBuf::from(team::project_folder(&cwd));
-    let summary = match summary {
-        Some(p) => {
-            let p = if p.is_absolute() { p } else { folder.join(p) };
-            if !p.is_file() {
-                bail!("summary {} does not exist; write it first", p.display());
-            }
-            Some(p.strip_prefix(&folder).map(Path::to_path_buf).unwrap_or(p))
-        }
-        None => None,
-    };
+    match reset_route(jgt_core::sandbox_token::from_env()) {
+        ResetRoute::Sandbox { token } => reset_in_sandbox(&client, &old, &token, summary).await,
+        ResetRoute::Host => reset_on_host(&client, &old, summary).await,
+    }
+}
 
-    // Start the fresh Coordinator first: if that fails, the current one stays in charge.
+/// The summary path to hand to the host, relative to `folder` when it is inside it, and checked
+/// here so the old Coordinator stays in charge when the file is missing.
+fn summary_path(folder: &Path, summary: Option<PathBuf>) -> Result<Option<PathBuf>> {
+    let Some(p) = summary else { return Ok(None) };
+    let p = if p.is_absolute() { p } else { folder.join(p) };
+    if !p.is_file() {
+        bail!("summary {} does not exist; write it first", p.display());
+    }
+    Ok(Some(p.strip_prefix(folder).map(Path::to_path_buf).unwrap_or(p)))
+}
+
+/// A reset asked from inside bwrap: the hub (on the host) validates the launch token, takes the
+/// project from it and starts the replacement in a new sandbox. Starting it here would die with
+/// the old sandbox, or need a nested bwrap.
+async fn reset_in_sandbox(
+    client: &HubClient,
+    old: &Session,
+    token: &str,
+    summary: Option<PathBuf>,
+) -> Result<()> {
+    let folder = reset_folder(old)?;
+    let summary = summary_path(&folder, summary)?;
+    // Find the old harness before asking for the replacement, so a missing binary does not leave
+    // two Coordinators running.
+    let claude = launch::find_program("claude", None).map_err(anyhow::Error::msg)?;
+    let response = request_sandbox_reset(client, old, token, &folder, summary).await?;
+    stop_retired(&claude, &old.external_id)?;
+    println!(
+        "A fresh Coordinator is starting for {} ({}). This session is retired and stops in about 15 seconds: \
+         end your turn now without further messages; the new Coordinator greets the user.",
+        response.project,
+        response.started.lines().next().unwrap_or_default()
+    );
+    Ok(())
+}
+
+/// Sends the reset to the hub; nothing is started in this process.
+async fn request_sandbox_reset(
+    client: &HubClient,
+    old: &Session,
+    token: &str,
+    folder: &Path,
+    summary: Option<PathBuf>,
+) -> Result<ResetResponse> {
+    let summary = summary
+        .map(|p| p.strip_prefix(folder).map(Path::to_path_buf).unwrap_or(p))
+        .map(|p| p.to_string_lossy().into_owned());
+    client
+        .post(
+            &format!("/v1/sessions/{}/reset", old.id),
+            &ResetRequest { token: token.to_string(), summary },
+        )
+        .await
+        .context("could not ask the host to reset the Coordinator")
+}
+
+/// The old reset flow, unchanged: start the replacement first (this process is on the host), then
+/// retire this session.
+async fn reset_on_host(client: &HubClient, old: &Session, summary: Option<PathBuf>) -> Result<()> {
+    // Validate before rewriting the team files, exactly as before the sandbox.
+    let folder = reset_folder(old)?;
+    summary_path(&folder, summary.clone())?;
     let files = prepare_files()?;
     let config = Config::load();
+    reset_on_host_with(client, old, summary, &files, &config).await
+}
+
+/// The project a reset runs in. A session tagged by its launch token keeps its origin project,
+/// even when the registry changed since.
+fn reset_folder(old: &Session) -> Result<PathBuf> {
+    let cwd = old.cwd.clone().context("the Coordinator has no folder")?;
+    Ok(old
+        .sandbox_project
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(team::project_folder(&cwd))))
+}
+
+/// Starts the replacement when `reset` runs on the host. Returns the program, the project and the
+/// spawn output.
+async fn start_host_replacement(
+    old: &Session,
+    summary: Option<PathBuf>,
+    files: &Path,
+    config: &Config,
+) -> Result<(PathBuf, PathBuf, String)> {
+    let tagged_project = old.sandbox_project.as_deref().map(PathBuf::from);
+    let folder = reset_folder(old)?;
+    let summary = summary_path(&folder, summary)?;
+
+    // Start the fresh Coordinator first: if that fails, the current one stays in charge.
+    let sandboxed = tagged_project.is_some() || jgt_core::sandbox::is_independent(&folder);
     let claude = launch::find_program("claude", config.commands.claude.as_deref()).map_err(anyhow::Error::msg)?;
     let note = handover_note(summary.as_deref());
-    let plan = coordinator_plan(claude.clone(), &folder, &files, &config, Some(&note));
-    let output = tokio::task::spawn_blocking(move || launch::spawn(&plan)).await?.map_err(anyhow::Error::msg)?;
+    let plan = coordinator_plan(claude.clone(), &folder, files, config, Some(&note), sandboxed);
+    let config_for_spawn = config.clone();
+    let folder_for_spawn = folder.clone();
+    let output = tokio::task::spawn_blocking(move || match tagged_project {
+        Some(project) => launch::spawn_in_team_tagged(&plan, &config_for_spawn, &project),
+        None => launch::spawn_in_team(&plan, &config_for_spawn, &folder_for_spawn),
+    })
+    .await?
+    .map_err(anyhow::Error::msg)?;
+    Ok((claude, folder, output))
+}
+
+async fn reset_on_host_with(
+    client: &HubClient,
+    old: &Session,
+    summary: Option<PathBuf>,
+    files: &Path,
+    config: &Config,
+) -> Result<()> {
+    let (claude, folder, output) = start_host_replacement(old, summary, files, config).await?;
 
     let _: Session = client
         .post(
@@ -537,17 +634,7 @@ pub async fn reset(summary: Option<PathBuf>) -> Result<()> {
     let _: Session = client
         .patch(&format!("/v1/sessions/{}", old.id), &PatchSessionRequest { archived: Some(true), ..Default::default() })
         .await?;
-    // Stop this session once it has finished its turn, and drop Claude Code's record of it:
-    // a retired Coordinator is never woken again.
-    let mut stop = Command::new("sh");
-    stop.args(["-c", "sleep 15; \"$0\" stop \"$1\"; sleep 3; exec \"$0\" rm \"$1\""])
-        .arg(&claude)
-        .arg(short_id(&old.external_id))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    std::os::unix::process::CommandExt::process_group(&mut stop, 0);
-    stop.spawn()?;
+    stop_retired(&claude, &old.external_id)?;
 
     println!(
         "A fresh Coordinator is starting for {} ({}). This session is retired and stops in about 15 seconds: \
@@ -555,6 +642,21 @@ pub async fn reset(summary: Option<PathBuf>) -> Result<()> {
         folder.display(),
         output.lines().next().unwrap_or_default()
     );
+    Ok(())
+}
+
+/// Stop this session once it has finished its turn, and drop Claude Code's record of it:
+/// a retired Coordinator is never woken again.
+fn stop_retired(claude: &Path, external_id: &str) -> Result<()> {
+    let mut stop = Command::new("sh");
+    stop.args(["-c", "sleep 15; \"$0\" stop \"$1\"; sleep 3; exec \"$0\" rm \"$1\""])
+        .arg(claude)
+        .arg(short_id(external_id))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    std::os::unix::process::CommandExt::process_group(&mut stop, 0);
+    stop.spawn()?;
     Ok(())
 }
 
@@ -695,7 +797,7 @@ mod tests {
         assert!(note.contains("`.team/tasks/task-1-css.md`"));
         assert!(note.contains("Earlier task summaries are in `.team/tasks/`"));
         let config = Config::default();
-        let plan = coordinator_plan(PathBuf::from("claude"), Path::new("/w"), Path::new("/d"), &config, Some("Hi."));
+        let plan = coordinator_plan(PathBuf::from("claude"), Path::new("/w"), Path::new("/d"), &config, Some("Hi."), false);
         assert_eq!(plan.args[1], "/jg-team-dev:coordinator Hi.");
     }
 
@@ -709,8 +811,14 @@ mod tests {
     #[test]
     fn coordinator_plan_isolates_the_session() {
         let config = Config::default();
-        let plan =
-            coordinator_plan(PathBuf::from("/usr/bin/claude"), Path::new("/work/app"), Path::new("/data/claude"), &config, None);
+        let plan = coordinator_plan(
+            PathBuf::from("/usr/bin/claude"),
+            Path::new("/work/app"),
+            Path::new("/data/claude"),
+            &config,
+            None,
+            false,
+        );
         let args = plan.args.join(" ");
         assert!(args.starts_with("--bg /jg-team-dev:coordinator "));
         assert!(args.contains("--model opus --effort medium --permission-mode auto"));
@@ -723,6 +831,36 @@ mod tests {
         assert!(args.ends_with("--disallowedTools Skill"));
         assert!(!args.contains("EnterWorktree"));
         assert_eq!(plan.cwd.as_deref(), Some(Path::new("/work/app")));
+        assert_eq!(plan.env, vec![("JGT_ROLE".to_string(), "coordinator".to_string())]);
+    }
+
+    #[test]
+    fn sandboxed_coordinator_plan_has_no_background_handoff() {
+        let config = Config::default();
+        let plan = coordinator_plan(
+            PathBuf::from("/usr/bin/claude"),
+            Path::new("/work/app"),
+            Path::new("/data/claude"),
+            &config,
+            None,
+            true,
+        );
+        let args = plan.args.join(" ");
+
+        // `--bg` would leave a daemon in bwrap's PID namespace; the foreground `-p` session keeps
+        // bwrap as its parent until the Stop hook parks or ends it.
+        assert!(!plan.args.iter().any(|arg| arg == "--bg"));
+        assert_eq!(plan.args.first().map(String::as_str), Some("-p"));
+        assert!(args.starts_with("-p /jg-team-dev:coordinator "));
+        assert!(args.contains("--settings /data/claude/settings-coordinator.json"));
+        assert!(!plan.wait);
+        assert!(
+            plan.log
+                .as_deref()
+                .is_some_and(|log| log.to_string_lossy().ends_with(".log")),
+            "{:?}",
+            plan.log
+        );
         assert_eq!(plan.env, vec![("JGT_ROLE".to_string(), "coordinator".to_string())]);
     }
 
@@ -967,6 +1105,134 @@ mod tests {
         let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("target_dir")]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reset_inside_a_sandbox_is_routed_to_the_hub() {
+        assert_eq!(reset_route(None), ResetRoute::Host, "host and default teams keep the old flow");
+        assert_eq!(
+            reset_route(Some("token".into())),
+            ResetRoute::Sandbox { token: "token".into() },
+            "a launch token means the replacement must be started by the host"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sandboxed_reset_sends_the_token_and_summary_to_the_hub() {
+        let dir = temp("sandbox-reset");
+        let project = dir.join("project");
+        std::fs::create_dir_all(project.join(".team/tasks")).unwrap();
+        let summary = project.join(".team/tasks/task-1.md");
+        std::fs::write(&summary, "summary").unwrap();
+
+        let socket = dir.join("hub.sock");
+        let answer = serde_json::to_string(&ResetResponse {
+            project: project.display().to_string(),
+            started: String::new(),
+        })
+        .unwrap();
+        let hub = fake_hub(&socket, vec![answer]).await;
+        let client = HubClient::new(socket);
+
+        let mut old = dummy_session("c1", 0);
+        old.cwd = Some(project.to_string_lossy().into_owned());
+        old.sandbox_project = Some(project.to_string_lossy().into_owned());
+        let answer = request_sandbox_reset(&client, &old, "the-token", &project, Some(summary))
+            .await
+            .unwrap();
+        assert_eq!(answer.project, project.display().to_string());
+
+        let requests = hub.await.unwrap();
+        assert_eq!(requests.len(), 1, "one request, and no agent started in this process");
+        let request = &requests[0];
+        assert!(request.starts_with("POST /v1/sessions/c1/reset "), "{request}");
+        assert!(request.contains("\"token\":\"the-token\""), "{request}");
+        assert!(request.contains(".team/tasks/task-1.md"), "{request}");
+        assert!(!request.contains(&dir.to_string_lossy().into_owned()), "the summary is project-relative");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_host_reset_still_starts_the_replacement_itself() {
+        let dir = temp("host-reset");
+        let project = dir.join("project");
+        let files = dir.join("files");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&files).unwrap();
+        let marker = dir.join("claude-ran");
+        let claude = dir.join("claude");
+        std::fs::write(
+            &claude,
+            format!("#!/bin/sh\necho \"$@\" > '{}'\n", marker.display()),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = Config::default();
+        config.commands.claude = Some(claude.to_string_lossy().into_owned());
+
+        let mut old = dummy_session("c1", 0);
+        old.cwd = Some(project.to_string_lossy().into_owned());
+        old.sandbox_project = None;
+        let (started, folder, output) = start_host_replacement(&old, None, &files, &config).await.unwrap();
+        assert_eq!(folder, project);
+        assert_eq!(started, claude);
+        assert_eq!(output.trim(), "");
+        let args = std::fs::read_to_string(&marker).expect("the host path starts the replacement itself");
+        assert!(args.contains("-jg-team-dev:coordinator") || args.contains("/jg-team-dev:coordinator"), "{args}");
+        assert!(!args.contains("bwrap"), "a default team is still not wrapped: {args}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fake hub on `socket`: answers each request with `responses` in order, and returns the
+    /// request texts it saw.
+    async fn fake_hub(
+        socket: &Path,
+        responses: Vec<String>,
+    ) -> tokio::task::JoinHandle<Vec<String>> {
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for body in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                requests.push(read_http_request(&mut stream).await);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                use tokio::io::AsyncWriteExt;
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.flush().await.unwrap();
+            }
+            requests
+        })
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::UnixStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buffer = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            if let Some(head_end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head_end = head_end + 4;
+                let head = String::from_utf8_lossy(&buffer[..head_end]).to_ascii_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buffer.len() >= head_end + length {
+                    break;
+                }
+            }
+            let read = stream.read(&mut chunk).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+        }
+        String::from_utf8_lossy(&buffer).into_owned()
     }
 
     #[test]

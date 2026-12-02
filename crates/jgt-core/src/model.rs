@@ -197,6 +197,10 @@ pub struct Session {
     /// For a worker: the hub id of the Coordinator that started it.
     #[serde(default)]
     pub parent_id: Option<String>,
+    /// For a session launched inside a team sandbox: the canonical project its origin token was
+    /// issued for. Reconnect always wraps it in that project, whatever `cwd` it reports.
+    #[serde(default)]
+    pub sandbox_project: Option<String>,
     /// For a finished worker: the cost of its run in USD, when Claude Code reported it.
     #[serde(default)]
     pub cost_usd: Option<f64>,

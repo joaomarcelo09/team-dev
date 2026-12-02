@@ -1,7 +1,11 @@
 //! What team sessions are started with. Shared by `jg-team-dev start` and the reconnect launcher,
 //! so a Coordinator always comes back with the same hooks, MCP server and skills.
 
-use crate::{config::Config, model::COORDINATOR, paths};
+use crate::{
+    config::Config,
+    model::{COORDINATOR, Session},
+    paths,
+};
 use std::path::{Path, PathBuf};
 
 /// Plugin name; its skills are invoked as `/jg-team-dev:<skill>`.
@@ -147,7 +151,12 @@ pub fn git_permission_settings(skill: &str) -> Option<String> {
 
 /// Where `settings.json`, `mcp.json` and `plugin/` for team sessions are written.
 pub fn files_dir() -> PathBuf {
-    paths::data_dir().join("claude")
+    files_dir_in(&paths::data_dir())
+}
+
+/// [`files_dir`] for a hub with its own data directory (tests, or a non-default install).
+pub fn files_dir_in(data_dir: &Path) -> PathBuf {
+    data_dir.join("claude")
 }
 
 /// Claude Code flags for a Coordinator in `folder`, without `--bg` and the prompt. The Coordinator
@@ -164,6 +173,42 @@ pub fn coordinator_args(files: &Path, folder: &Path, config: &Config) -> Vec<Str
 /// Chat title of a worker: `<skill> · <task>`.
 pub fn worker_title(skill: &str, task: &str) -> String {
     format!("{skill} · {}", task.trim())
+}
+
+/// The line `jg-team-dev worker` prints when it started a worker, and the hub returns for a
+/// sandboxed start: one text in both paths.
+pub fn worker_started_line(skill: &str, session_id: &str, task: &str, run: &str) -> String {
+    format!(
+        "Started {skill} worker {} for \"{}\" in run {run}. It reports progress in its own chat; its result will \
+         reach you as a message.",
+        crate::short_id(session_id),
+        task.trim()
+    )
+}
+
+/// Worktree names become folder and branch names: keep them simple.
+pub fn check_worktree_name(name: &str) -> Result<(), String> {
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        && !name.starts_with('-');
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("worktree name `{name}`: use lowercase letters, digits, - and _ (up to 64)"))
+    }
+}
+
+/// The live workers of `parent`: connected, and their process still running when it is known. A
+/// finished session, or one whose process is gone (`alive` says no), does not count.
+pub fn running_workers<'a>(
+    sessions: &'a [Session],
+    parent: &'a str,
+    alive: impl Fn(&Session) -> bool + 'a,
+) -> impl Iterator<Item = &'a Session> + 'a {
+    sessions.iter().filter(move |s| {
+        s.parent_id.as_deref() == Some(parent) && s.is_worker() && s.status.is_connected() && alive(s)
+    })
 }
 
 pub use crate::harness::{session_args, session_args_for_role};

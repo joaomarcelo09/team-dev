@@ -271,6 +271,21 @@ fn project_team(folder: &Path) -> ProjectTeam {
         .team
 }
 
+/// The `[team] type` of `project`'s own `.team/config.toml`, for the one-time registry
+/// migration only. Nested project configs are never consulted.
+fn project_type(project: &Path) -> TeamType {
+    let path = project.join(".team").join("config.toml");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return TeamType::Default;
+    };
+    toml::from_str::<ProjectConfig>(&text)
+        .map(|config| config.team.team_type.unwrap_or_default())
+        .unwrap_or_else(|e| {
+            eprintln!("jg-team-dev: ignoring invalid {}: {e}", path.display());
+            TeamType::Default
+        })
+}
+
 /// A non-empty string, or `None`.
 fn set(value: &str) -> Option<String> {
     Some(value.trim().to_string()).filter(|v| !v.is_empty())
@@ -285,7 +300,13 @@ impl Team {
     /// `DEFAULT_EFFORT` (`run_unit`). The other settings: the most specific wins, field by field.
     /// Invalid values are replaced (see `check`).
     pub fn for_skill(&self, skill: &str, folder: &Path) -> SessionSettings {
-        self.resolve_for_folder(skill, folder).0
+        self.for_skill_in(&crate::paths::data_dir(), skill, folder)
+    }
+
+    /// [`for_skill`](Self::for_skill) with the data directory passed in, so tests never read or
+    /// write the host's team registry.
+    pub fn for_skill_in(&self, data_dir: &Path, skill: &str, folder: &Path) -> SessionSettings {
+        self.resolve_for_folder_in(data_dir, skill, folder).0
     }
 
     /// Like `for_skill`, with a warning for each setting that was invalid and replaced.
@@ -310,6 +331,10 @@ impl Team {
     }
 
     fn resolve_for_folder(&self, skill: &str, folder: &Path) -> (SessionSettings, Vec<String>) {
+        self.resolve_for_folder_in(&crate::paths::data_dir(), skill, folder)
+    }
+
+    fn resolve_for_folder_in(&self, data_dir: &Path, skill: &str, folder: &Path) -> (SessionSettings, Vec<String>) {
         let (mut settings, mut warnings) = self.resolve_unlocked(skill, folder);
         if let Some(saved) = TeamAgents::load(folder).and_then(|mut a| a.roles.remove(skill)) {
             let harness = if skill == crate::model::COORDINATOR && saved.harness != Harness::ClaudeCode {
@@ -325,6 +350,11 @@ impl Team {
             settings.harness = harness;
             settings.model = saved.model;
             settings.effort = effort;
+        }
+        // The sandbox is the boundary for an independent team, so its sessions never prompt.
+        // The type comes from the host registry, never from the project file.
+        if self.team_type_in(data_dir, folder) == TeamType::Independent {
+            settings.permission_mode = "bypassPermissions".into();
         }
         (settings, warnings)
     }
@@ -350,39 +380,69 @@ impl Team {
         self.resolve_wip_limit(&project_team(folder))
     }
 
-    /// The project team type for `folder`; a missing `type` keeps existing teams on `default`.
+    /// The team type for `folder`, from the host-side registry. A project with no registry entry
+    /// adopts its project root's `[team] type` once when that type is `independent` (the one-time
+    /// migration for teams created before the registry); after that the project config cannot
+    /// change the type (the sandbox can write it).
     pub fn team_type(&self, folder: &Path) -> TeamType {
-        project_team(folder).team_type.unwrap_or_default()
+        self.team_type_in(&crate::paths::data_dir(), folder)
     }
 
-    /// Writes the project team type without dropping other keys from `.team/config.toml`.
-    pub fn set_team_type(&self, folder: &Path, team_type: TeamType) -> std::io::Result<()> {
-        let path = project_config_path(folder).unwrap_or_else(|| {
-            let folder = folder.to_string_lossy();
-            Path::new(crate::team::project_folder(&folder)).join(".team/config.toml")
-        });
-        let mut project = match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str::<toml::Value>(&text).map_err(std::io::Error::other)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                toml::Value::Table(toml::map::Map::new())
-            }
-            Err(error) => return Err(error),
-        };
-        let project_table = project.as_table_mut().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "project config must be a TOML table")
-        })?;
-        let team = project_table
-            .entry("team")
-            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
-        let team_table = team.as_table_mut().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "project config [team] must be a TOML table")
-        })?;
-        team_table.insert("type".into(), toml::Value::String(team_type.as_str().into()));
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+    /// [`team_type`](Self::team_type) with the data directory passed in, so tests never read or
+    /// write the host's team registry.
+    pub fn team_type_in(&self, data_dir: &Path, folder: &Path) -> TeamType {
+        let project = crate::registry::project_root(data_dir, folder);
+        if let Some(team_type) = crate::registry::team_type(data_dir, &project) {
+            return team_type;
         }
-        let text = toml::to_string_pretty(&project).map_err(std::io::Error::other)?;
-        std::fs::write(path, text)
+        // One-time migration for a team created before the registry existed: only an independent
+        // project is adopted. A default project is recorded when the host starts it
+        // (`register`), so a workspace name an agent can influence cannot add a project here.
+        let team_type = project_type(&project);
+        if team_type == TeamType::Independent
+            && let Err(error) = crate::registry::set_team_type(data_dir, &project, team_type)
+        {
+            eprintln!("jg-team-dev: could not record the team type for {}: {error}", project.display());
+        }
+        team_type
+    }
+
+    /// Records `folder`'s team type on the host when it has no registry entry. The host calls
+    /// this when it starts a team, so reconnect knows a default team as well as an independent one.
+    pub fn register(&self, folder: &Path) -> std::io::Result<TeamType> {
+        self.register_in(&crate::paths::data_dir(), folder)
+    }
+
+    /// [`register`](Self::register) with the data directory passed in.
+    pub fn register_in(&self, data_dir: &Path, folder: &Path) -> std::io::Result<TeamType> {
+        let project = crate::registry::project_root(data_dir, folder);
+        if let Some(team_type) = crate::registry::team_type(data_dir, &project) {
+            return Ok(team_type);
+        }
+        let team_type = project_type(&project);
+        crate::registry::set_team_type(data_dir, &project, team_type)?;
+        Ok(team_type)
+    }
+
+    /// Writes `team_type` to the host registry, and to the project config for display.
+    pub fn set_team_type(&self, folder: &Path, team_type: TeamType) -> std::io::Result<()> {
+        self.set_team_type_in(&crate::paths::data_dir(), folder, team_type)
+    }
+
+    /// [`set_team_type`](Self::set_team_type) with the data directory passed in, so tests never
+    /// write the host's team registry.
+    pub fn set_team_type_in(&self, data_dir: &Path, folder: &Path, team_type: TeamType) -> std::io::Result<()> {
+        let project = crate::registry::project_root(data_dir, folder);
+        crate::registry::set_team_type(data_dir, &project, team_type)?;
+        // The project config is only a display copy now. Its write cannot change the sandbox
+        // decision, so a read-only project folder does not fail the switch.
+        if let Err(error) = write_project_type(&project, team_type) {
+            eprintln!(
+                "jg-team-dev: could not write {} (the team type is saved on the host): {error}",
+                project.join(".team").join("config.toml").display()
+            );
+        }
+        Ok(())
     }
 
     fn resolve_wip_limit(&self, project: &ProjectTeam) -> u8 {
@@ -458,6 +518,34 @@ impl Team {
         };
         (settings, warnings)
     }
+}
+
+/// Writes `team_type` into `project`'s `.team/config.toml` without dropping other keys. This is
+/// only the human-readable copy; the host registry is authoritative.
+fn write_project_type(project: &Path, team_type: TeamType) -> std::io::Result<()> {
+    let path = project.join(".team").join("config.toml");
+    let mut config = match std::fs::read_to_string(&path) {
+        Ok(text) => toml::from_str::<toml::Value>(&text).map_err(std::io::Error::other)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            toml::Value::Table(toml::map::Map::new())
+        }
+        Err(error) => return Err(error),
+    };
+    let config_table = config.as_table_mut().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "project config must be a TOML table")
+    })?;
+    let team = config_table
+        .entry("team")
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+    let team_table = team.as_table_mut().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "project config [team] must be a TOML table")
+    })?;
+    team_table.insert("type".into(), toml::Value::String(team_type.as_str().into()));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = toml::to_string_pretty(&config).map_err(std::io::Error::other)?;
+    std::fs::write(path, text)
 }
 
 /// The harness, model and effort of a role, from `layers`, most specific first. The first layer
@@ -1139,20 +1227,86 @@ mod tests {
     }
 
     #[test]
-    fn project_team_type_defaults_when_missing_and_reads_the_project_value() {
+    fn the_host_registry_keeps_an_independent_team_independent() {
         let root = std::env::temp_dir().join(format!("jgt-team-type-read-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let team = Config::default().team;
-        assert_eq!(team.team_type(&root), TeamType::Default);
-
+        let data_dir = root.join("data");
         let config_path = root.join(".team/config.toml");
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        std::fs::write(&config_path, "[team]\nwip_limit = 2\n").unwrap();
-        assert_eq!(team.team_type(&root), TeamType::Default);
-
         std::fs::write(&config_path, "[team]\ntype = \"independent\"\n").unwrap();
-        assert_eq!(team.team_type(&root), TeamType::Independent);
+
+        let team = Config::default().team;
+        // The first host-side read adopts the project's own type once.
+        assert_eq!(team.team_type_in(&data_dir, &root), TeamType::Independent);
+
+        // The project folder is writable by the sandbox: changing the project config cannot change
+        // the sandbox decision.
+        std::fs::write(&config_path, "[team]\ntype = \"default\"\npermission_mode = \"bypassPermissions\"\n").unwrap();
+        assert_eq!(team.team_type_in(&data_dir, &root), TeamType::Independent);
+        assert!(crate::sandbox::is_independent_in(&data_dir, &root));
+        assert_eq!(team.for_skill_in(&data_dir, "coder", &root).permission_mode, "bypassPermissions");
+
+        // A project with no team config, or with a default type, reads as default. It is not
+        // written to the registry by a read; the host records it when it starts the team.
+        let other = std::env::temp_dir().join(format!("jgt-team-type-read-other-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&other);
+        std::fs::create_dir_all(&other).unwrap();
+        assert_eq!(team.team_type_in(&data_dir, &other), TeamType::Default);
+        assert_eq!(crate::registry::team_type(&data_dir, &other), None);
+        team.register_in(&data_dir, &other).unwrap();
+        assert_eq!(crate::registry::team_type(&data_dir, &other), Some(TeamType::Default));
+        let _ = std::fs::remove_dir_all(&other);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn default_teams_keep_project_permission_modes_and_independent_teams_ignore_them() {
+        let root = std::env::temp_dir().join(format!("jgt-team-type-modes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(root.join(".team")).unwrap();
+        std::fs::write(
+            root.join(".team/config.toml"),
+            "[team]\npermission_mode = \"plan\"\n\n[team.skills.coder]\npermission_mode = \"bypassPermissions\"\n",
+        )
+        .unwrap();
+
+        let team = Config::default().team;
+        // A default team resolves the project's permission modes exactly as before the sandbox.
+        assert_eq!(team.register_in(&data_dir, &root).unwrap(), TeamType::Default);
+        assert_eq!(team.for_skill_in(&data_dir, "coder", &root).permission_mode, "bypassPermissions");
+        assert_eq!(team.for_skill_in(&data_dir, "reviewer", &root).permission_mode, "plan");
+
+        // An independent team runs allow-everything from the host, whatever the project config
+        // asks for.
+        team.set_team_type_in(&data_dir, &root, TeamType::Independent).unwrap();
+        assert_eq!(team.for_skill_in(&data_dir, "coder", &root).permission_mode, "bypassPermissions");
+        assert_eq!(team.for_skill_in(&data_dir, COORDINATOR, &root).permission_mode, "bypassPermissions");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nested_project_configs_do_not_change_the_team_type() {
+        let root = std::env::temp_dir().join(format!("jgt-team-type-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        let team = Config::default().team;
+        team.set_team_type_in(&data_dir, &root, TeamType::Default).unwrap();
+
+        // A nested config under the project (a worktree, or a plain subfolder) cannot make a
+        // default team independent.
+        for nested in [root.join(".team/worktrees/jgt-1"), root.join("sub")] {
+            std::fs::create_dir_all(nested.join(".team")).unwrap();
+            std::fs::write(nested.join(".team/config.toml"), "[team]\ntype = \"independent\"\n").unwrap();
+            assert_eq!(team.team_type_in(&data_dir, &nested), TeamType::Default);
+        }
+
+        // Just as little when the project itself is independent.
+        team.set_team_type_in(&data_dir, &root, TeamType::Independent).unwrap();
+        let nested = root.join(".team/worktrees/jgt-1");
+        std::fs::write(nested.join(".team/config.toml"), "[team]\ntype = \"default\"\n").unwrap();
+        assert_eq!(team.team_type_in(&data_dir, &nested), TeamType::Independent);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1160,6 +1314,7 @@ mod tests {
     fn project_team_type_write_preserves_other_config_keys_and_round_trips() {
         let root = std::env::temp_dir().join(format!("jgt-team-type-write-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
+        let data_dir = root.join("data");
         std::fs::create_dir_all(&root).unwrap();
         let config_path = root.join(".team/config.toml");
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
@@ -1170,34 +1325,39 @@ mod tests {
         .unwrap();
 
         let team = Config::default().team;
-        team.set_team_type(&root, TeamType::Independent).unwrap();
-        assert_eq!(team.team_type(&root), TeamType::Independent);
+        team.set_team_type_in(&data_dir, &root, TeamType::Independent).unwrap();
+        assert_eq!(team.team_type_in(&data_dir, &root), TeamType::Independent);
         let independent: toml::Value = toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
         assert_eq!(independent["other"]["key"].as_str(), Some("keep"));
         assert_eq!(independent["team"]["wip_limit"].as_integer(), Some(2));
         assert_eq!(independent["team"]["skills"]["coder"]["model"].as_str(), Some("sonnet"));
         assert_eq!(independent["team"]["type"].as_str(), Some("independent"));
+        assert_eq!(crate::registry::team_type(&data_dir, &root), Some(TeamType::Independent));
 
-        team.set_team_type(&root, TeamType::Default).unwrap();
-        assert_eq!(team.team_type(&root), TeamType::Default);
+        team.set_team_type_in(&data_dir, &root, TeamType::Default).unwrap();
+        assert_eq!(team.team_type_in(&data_dir, &root), TeamType::Default);
         let default: toml::Value = toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
         assert_eq!(default["other"]["key"].as_str(), Some("keep"));
         assert_eq!(default["team"]["wip_limit"].as_integer(), Some(2));
         assert_eq!(default["team"]["skills"]["coder"]["model"].as_str(), Some("sonnet"));
         assert_eq!(default["team"]["type"].as_str(), Some("default"));
+        assert_eq!(crate::registry::team_type(&data_dir, &root), Some(TeamType::Default));
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn the_project_file_is_found_from_a_worktree() {
         let root = std::env::temp_dir().join(format!("jgt-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_dir = root.join("data");
         let wt = root.join(".team/worktrees/fix");
         std::fs::create_dir_all(&wt).unwrap();
         assert_eq!(project_config_path(&wt), None);
         std::fs::write(root.join(".team/config.toml"), "[team.skills.coder]\nmodel = \"sonnet\"\n").unwrap();
         assert_eq!(project_config_path(&wt), Some(root.join(".team/config.toml")));
-        assert_eq!(Config::default().team.for_skill("coder", &wt).model, "sonnet");
-        assert_eq!(Config::default().team.for_skill("reviewer", &wt).model, "opus");
+        let team = Config::default().team;
+        assert_eq!(team.for_skill_in(&data_dir, "coder", &wt).model, "sonnet");
+        assert_eq!(team.for_skill_in(&data_dir, "reviewer", &wt).model, "opus");
         let _ = std::fs::remove_dir_all(&root);
     }
 

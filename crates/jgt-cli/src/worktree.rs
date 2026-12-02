@@ -39,14 +39,7 @@ pub fn exclude_team_dir(root: &Path) -> Result<()> {
 
 /// Worktree names become folder and branch names: keep them simple.
 pub fn check_name(name: &str) -> Result<()> {
-    let ok = !name.is_empty()
-        && name.len() <= 64
-        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-        && !name.starts_with('-');
-    if !ok {
-        bail!("worktree name `{name}`: use lowercase letters, digits, - and _ (up to 64)");
-    }
-    Ok(())
+    jgt_core::team::check_worktree_name(name).map_err(anyhow::Error::msg)
 }
 
 /// The direct child folders of `dir` that are git repositories, sorted by name (hidden folders

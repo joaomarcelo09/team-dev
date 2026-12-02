@@ -2780,9 +2780,16 @@ mod tests {
 
     #[test]
     fn team_type_setting_updates_an_existing_project() {
+        let _guard = CONFIG_LOCK.lock().unwrap();
         let folder = std::env::temp_dir().join(format!("jgt-desktop-team-type-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
+        // Keep the team registry out of the user's real data directory.
+        let data_dir = folder.join("data");
+        let previous = std::env::var_os("JGT_DATA_DIR");
+        unsafe {
+            std::env::set_var("JGT_DATA_DIR", &data_dir);
+        }
         let (mut app, _) = App::new(None);
         app.workspace = Some(folder.to_string_lossy().into_owned());
 
@@ -2817,6 +2824,10 @@ mod tests {
         });
         assert_eq!(app.team_type, TeamType::Independent);
         assert_eq!(Config::default().team.team_type(Path::new(&folder_text)), TeamType::Independent);
+        match previous {
+            Some(value) => unsafe { std::env::set_var("JGT_DATA_DIR", value) },
+            None => unsafe { std::env::remove_var("JGT_DATA_DIR") },
+        }
         let _ = std::fs::remove_dir_all(&folder);
     }
 

@@ -260,6 +260,7 @@ pub async fn agent(cmd: AgentCommand) -> Result<()> {
                         source: None,
                         role: None,
                         parent: None,
+                        token: jgt_core::sandbox_token::from_env(),
                     },
                 )
                 .await?;
