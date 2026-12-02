@@ -4,14 +4,15 @@ use crate::state::{HubError, SharedHub};
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, Request, State},
     http::StatusCode,
+    middleware::Next,
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
 use jgt_core::{Actor, Event, Harness, api::*};
 use serde::Deserialize;
-use std::{convert::Infallible, sync::atomic::Ordering, time::Duration};
+use std::{convert::Infallible, path::PathBuf, sync::atomic::Ordering, time::Duration};
 use tokio::sync::broadcast::error::RecvError;
 
 impl IntoResponse for HubError {
@@ -72,6 +73,8 @@ pub fn router(hub: SharedHub) -> Router {
         .route("/v1/sessions/{id}/read", post(read))
         .route("/v1/sessions/{id}/questions", post(ask))
         .route("/v1/sessions/{id}/reconnect", post(reconnect))
+        .route("/v1/sessions/{id}/reset", post(reset))
+        .route("/v1/workers/start", post(start_worker))
         .route("/v1/questions/{id}", get(get_question))
         .route("/v1/questions/{id}/wait", get(wait_question))
         .route("/v1/questions/{id}/answer", post(answer))
@@ -84,6 +87,38 @@ pub fn router(hub: SharedHub) -> Router {
         .route("/v1/ui/presence", post(presence))
         .route("/v1/ui/focus", post(focus))
         .with_state(hub)
+}
+
+/// The canonical project of a request that reached the sandbox listener with a valid token.
+#[derive(Clone, Debug)]
+struct SandboxOrigin(PathBuf);
+
+/// The router served on the hub's second socket, next to the unchanged host/default one. Every
+/// request must carry a valid launch token; a sandboxed process therefore cannot register an
+/// untagged session.
+pub fn sandbox_router(hub: SharedHub) -> Router {
+    router(hub.clone()).layer(axum::middleware::from_fn_with_state(hub, require_sandbox_token))
+}
+
+async fn require_sandbox_token(
+    State(hub): State<SharedHub>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let project = request
+        .headers()
+        .get(jgt_core::sandbox_token::HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|token| jgt_core::sandbox_token::project(hub.data_dir(), token));
+    let Some(project) = project else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse { error: "a valid sandbox token is required on this socket".into() }),
+        )
+            .into_response();
+    };
+    request.extensions_mut().insert(SandboxOrigin(project));
+    next.run(request).await
 }
 
 async fn health(State(hub): State<SharedHub>) -> ApiResult<HealthResponse> {
@@ -126,8 +161,16 @@ async fn list_sessions(State(hub): State<SharedHub>, Query(q): Query<ListQuery>)
     Ok(Json(SessionsResponse { sessions: hub.db.sessions(q.archived)? }))
 }
 
-async fn register(State(hub): State<SharedHub>, Json(req): Json<RegisterRequest>) -> ApiResult<jgt_core::Session> {
-    Ok(Json(hub.register(&req)?))
+async fn register(
+    State(hub): State<SharedHub>,
+    origin: Option<Extension<SandboxOrigin>>,
+    Json(req): Json<RegisterRequest>,
+) -> ApiResult<jgt_core::Session> {
+    let session = match origin {
+        Some(Extension(SandboxOrigin(project))) => hub.register_sandbox(&req, &project)?,
+        None => hub.register(&req)?,
+    };
+    Ok(Json(session))
 }
 
 async fn get_session(State(hub): State<SharedHub>, Path(id): Path<String>) -> ApiResult<jgt_core::Session> {
@@ -267,6 +310,21 @@ async fn reconnect(
     Json(req): Json<ReconnectRequest>,
 ) -> ApiResult<ReconnectTicket> {
     Ok(Json(hub.prepare_reconnect(&id, &req)?))
+}
+
+async fn reset(
+    State(hub): State<SharedHub>,
+    Path(id): Path<String>,
+    Json(req): Json<ResetRequest>,
+) -> ApiResult<ResetResponse> {
+    Ok(Json(hub.reset_sandboxed(&id, &req).await?))
+}
+
+async fn start_worker(
+    State(hub): State<SharedHub>,
+    Json(req): Json<WorkerStartRequest>,
+) -> ApiResult<WorkerStartResponse> {
+    Ok(Json(hub.start_worker(&req)?))
 }
 
 async fn get_question(State(hub): State<SharedHub>, Path(id): Path<String>) -> ApiResult<jgt_core::Question> {
@@ -474,7 +532,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&workspace);
         std::fs::create_dir_all(&workspace).unwrap();
         let workspace = workspace.to_string_lossy().into_owned();
-        let hub = Hub::new(Db::open(Path::new(":memory:")).unwrap(), Config::default());
+        let data_dir = std::env::temp_dir().join(format!("jgt-list-route-data-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let hub = Hub::with_data_dir(
+            Db::open(Path::new(":memory:")).unwrap(),
+            Config::default(),
+            data_dir.clone(),
+        );
         let coordinator = hub
             .register(&RegisterRequest {
                 harness: Harness::ClaudeCode,
@@ -486,6 +551,7 @@ mod tests {
                 source: Some("startup".into()),
                 role: Some(jgt_core::COORDINATOR.into()),
                 parent: None,
+                token: None,
             })
             .unwrap();
         assert!(coordinator.is_coordinator());
@@ -500,6 +566,7 @@ mod tests {
                 source: Some("startup".into()),
                 role: None,
                 parent: None,
+                token: None,
             })
             .unwrap();
         assert!(!plain_session.is_coordinator());
@@ -544,7 +611,7 @@ mod tests {
 
         Config::default()
             .team
-            .set_team_type(Path::new(&workspace), TeamType::Independent)
+            .set_team_type_in(&data_dir, Path::new(&workspace), TeamType::Independent)
             .unwrap();
         let user = list_tasks(
             State(hub.clone()),
@@ -566,5 +633,6 @@ mod tests {
             !matches!(task.status, TaskStatus::ToCommit | TaskStatus::ToPush | TaskStatus::ToOpenPr)
         }));
         let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

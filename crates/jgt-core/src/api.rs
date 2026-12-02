@@ -20,6 +20,10 @@ pub struct RegisterRequest {
     /// Hub id of the Coordinator that started this worker (`JGT_PARENT`).
     #[serde(default)]
     pub parent: Option<String>,
+    /// Per-launch sandbox origin token (`JGT_SANDBOX_TOKEN`). Present only inside a sandbox; the
+    /// hub tags the session with the project it was issued for and ignores the reported `cwd`.
+    #[serde(default)]
+    pub token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +141,64 @@ pub struct ReconnectTicket {
     /// The first prompt, when messages are waiting. The messages themselves are handed over
     /// by the agent's hooks/plugin once it is really running, so a crash cannot lose them.
     pub prompt: Option<String>,
+}
+
+/// A reset asked for by a Coordinator running inside a team sandbox. The hub checks `token`
+/// against the host-side launch record and takes the project from it; the reported `cwd` is never
+/// used to choose where the replacement starts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResetRequest {
+    pub token: String,
+    /// The summary file to hand over, relative to the project (or absolute inside it).
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResetResponse {
+    /// The project the replacement Coordinator was started for.
+    pub project: String,
+    /// What was started, for the CLI to print.
+    pub started: String,
+}
+
+/// A worker start asked for by a Coordinator running inside a team sandbox. The hub checks `token`
+/// against the host-side launch record, takes the project from it, and starts the same
+/// `worker-run` the host CLI would: the worker is wrapped with a host-issued token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerStartRequest {
+    pub token: String,
+    /// Hub id of the Coordinator that starts the worker.
+    pub parent: String,
+    /// Our id for the worker: its Claude Code session id, the hub's `external_id`.
+    pub session_id: String,
+    /// coder, reviewer or git-coder.
+    pub skill: String,
+    /// Short task title, as `worker-run --task`.
+    pub task: String,
+    /// The brief file, relative to the project (or absolute inside it).
+    pub brief_file: String,
+    /// Folder the worker works in (its worktree), relative to the project or absolute inside it.
+    pub cwd: String,
+    /// The run folder, relative to the project or absolute inside it.
+    pub run_dir: String,
+    /// Worktree name, for validation only: the folder in `cwd` is already prepared.
+    #[serde(default)]
+    pub worktree: Option<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerStartResponse {
+    /// The project the worker was started for.
+    pub project: String,
+    /// The standard "Started …" line, for the sandboxed CLI to print.
+    pub started: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -15,7 +15,7 @@ use jgt_core::{
     Harness, HubClient, Session, Task,
     api::{ActorRequest, PatchSessionRequest, PatchTaskRequest},
     client::encode_query,
-    now_ms,
+    confined, now_ms,
 };
 use serde_json::{Value, json};
 use std::{
@@ -141,19 +141,74 @@ fn slug(title: &str) -> String {
     if out.is_empty() { "run".into() } else { out }
 }
 
-fn append(dir: &Path, mut event: Value) -> Result<()> {
+/// The most `events.jsonl` the host reads back from a sandboxed project.
+const MAX_EVENTS_BYTES: u64 = 16 * 1024 * 1024;
+
+/// How the host reaches a run's files. `Beneath(project)` is for a worker the hub started for a
+/// sandbox: the sandbox can swap anything in its project for a symlink, so nothing under the
+/// project is followed through one (see `jgt_core::confined`).
+#[derive(Debug, Clone, Copy)]
+pub enum Files<'a> {
+    Direct,
+    Beneath(&'a Path),
+}
+
+impl Files<'_> {
+    /// Writes `path` (inside the run), creating its folder.
+    pub fn write(&self, path: &Path, bytes: &[u8], mode: confined::WriteMode) -> Result<()> {
+        match self {
+            Files::Direct => {
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .append(mode == confined::WriteMode::Append)
+                    .truncate(mode == confined::WriteMode::Replace)
+                    .open(path)?;
+                file.write_all(bytes)?;
+            }
+            Files::Beneath(root) => confined::write(root, &beneath(root, path)?, bytes, mode)
+                .with_context(|| format!("writing {} without following symlinks", path.display()))?,
+        }
+        Ok(())
+    }
+
+    fn read(&self, path: &Path) -> Option<String> {
+        match self {
+            Files::Direct => std::fs::read_to_string(path).ok(),
+            Files::Beneath(root) => confined::read(root, &beneath(root, path).ok()?, MAX_EVENTS_BYTES).ok(),
+        }
+    }
+}
+
+/// `path` relative to `root`; an error when it is not inside it.
+fn beneath(root: &Path, path: &Path) -> Result<PathBuf> {
+    path.strip_prefix(root)
+        .map(Path::to_path_buf)
+        .with_context(|| format!("{} is outside {}", path.display(), root.display()))
+}
+
+fn append(dir: &Path, event: Value) -> Result<()> {
+    append_in(Files::Direct, dir, event)
+}
+
+fn append_in(files: Files, dir: &Path, mut event: Value) -> Result<()> {
     event["at"] = json!(now_ms());
     let mut line = serde_json::to_string(&event)?;
     line.push('\n');
     // One write per line on an O_APPEND file: lines from concurrent workers never interleave.
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(EVENTS))?;
-    file.write_all(line.as_bytes())?;
-    Ok(())
+    files.write(&dir.join(EVENTS), line.as_bytes(), confined::WriteMode::Append)
 }
 
 /// Reads a run back from its folder; `None` when it holds no run.
 pub fn load(dir: &Path) -> Option<Run> {
-    let text = std::fs::read_to_string(dir.join(EVENTS)).ok()?;
+    load_in(Files::Direct, dir)
+}
+
+pub fn load_in(files: Files, dir: &Path) -> Option<Run> {
+    let text = files.read(&dir.join(EVENTS))?;
     let mut run = Run {
         id: dir.file_name()?.to_string_lossy().into_owned(),
         dir: dir.to_path_buf(),
@@ -259,13 +314,14 @@ pub struct Finished<'a> {
 }
 
 /// Saves a worker's result in `worker-results/` and records its end. Returns the result file.
-pub fn worker_finished(run: &Path, f: &Finished) -> Result<PathBuf> {
+pub fn worker_finished_in(files: Files, run: &Path, f: &Finished) -> Result<PathBuf> {
     let name = format!("{}-{}.md", f.skill, jgt_core::short_id(f.worker));
     let dir = run.join(RESULTS);
-    std::fs::create_dir_all(&dir)?;
     let state = if f.ok { "finished" } else { "failed" };
-    std::fs::write(dir.join(&name), format!("# {} · {} ({state})\n\n{}\n", f.skill, f.task.trim(), f.result.trim()))?;
-    append(
+    let text = format!("# {} · {} ({state})\n\n{}\n", f.skill, f.task.trim(), f.result.trim());
+    files.write(&dir.join(&name), text.as_bytes(), confined::WriteMode::Replace)?;
+    append_in(
+        files,
         run,
         json!({
             "event": "worker_finished", "worker": f.worker, "skill": f.skill, "ok": f.ok, "secs": f.secs,
@@ -487,9 +543,9 @@ mod tests {
             effort: "low",
             tokens: (Some(10), Some(2)),
         };
-        worker_finished(&run.dir, &finished("w-111111111", "coder", true, Some(0.5), "done", Harness::Opencode)).unwrap();
+        worker_finished_in(Files::Direct, &run.dir, &finished("w-111111111", "coder", true, Some(0.5), "done", Harness::Opencode)).unwrap();
         let path =
-            worker_finished(&run.dir, &finished("w-222222222", "reviewer", false, Some(0.25), "boom", Harness::ClaudeCode))
+            worker_finished_in(Files::Direct, &run.dir, &finished("w-222222222", "reviewer", false, Some(0.25), "boom", Harness::ClaudeCode))
                 .unwrap();
         assert_eq!(path, run.dir.join("worker-results/reviewer-w-222222.md"));
         let loaded = load(&run.dir).unwrap();
@@ -511,5 +567,77 @@ mod tests {
         assert_eq!(list(&dir).len(), 2);
         assert!(open(&dir, "../x").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn finished_coder(worker: &str) -> Finished<'_> {
+        Finished {
+            worker,
+            skill: "coder",
+            task: "fix",
+            ok: true,
+            secs: 1,
+            cost_usd: None,
+            result: "done",
+            harness: Harness::ClaudeCode,
+            model: "m",
+            effort: "low",
+            tokens: (None, None),
+        }
+    }
+
+    #[test]
+    fn records_beneath_a_sandboxed_project_are_written_without_symlinks() {
+        let dir = project("beneath").canonicalize().unwrap();
+        let run = create(&dir, "Fix navbar", "Make it blue", "coord-1").unwrap();
+        let files = Files::Beneath(&dir);
+        let path = worker_finished_in(files, &run.dir, &finished_coder("w-111111111")).unwrap();
+        assert!(std::fs::read_to_string(path).unwrap().starts_with("# coder · fix (finished)"));
+        let resume = run.dir.join("briefs/resume-coder-w-1.md");
+        files.write(&resume, b"resume", confined::WriteMode::Replace).unwrap();
+        assert_eq!(std::fs::read_to_string(&resume).unwrap(), "resume");
+        assert_eq!(load_in(files, &run.dir).unwrap().workers_done, 1);
+        assert!(files.write(Path::new("/elsewhere/x"), b"x", confined::WriteMode::Replace).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn records_swapped_for_symlinks_by_a_sandbox_are_refused() {
+        use std::os::unix::fs::symlink;
+
+        let dir = project("swapped").canonicalize().unwrap();
+        let host = project("swapped-host");
+        let rc = host.join("bashrc");
+        std::fs::write(&rc, "host\n").unwrap();
+        let run = create(&dir, "Fix navbar", "Make it blue", "coord-1").unwrap();
+        let files = Files::Beneath(&dir);
+
+        // events.jsonl -> a host file: nothing is appended there, and it is not read back.
+        std::fs::remove_file(run.dir.join(EVENTS)).unwrap();
+        symlink(&rc, run.dir.join(EVENTS)).unwrap();
+        std::fs::create_dir_all(run.dir.join(RESULTS)).unwrap();
+        assert!(worker_finished_in(files, &run.dir, &finished_coder("w-111111111")).is_err());
+        assert!(load_in(files, &run.dir).is_none());
+
+        // worker-results -> a host folder: no result lands in it.
+        std::fs::remove_dir_all(run.dir.join(RESULTS)).unwrap();
+        symlink(&host, run.dir.join(RESULTS)).unwrap();
+        assert!(worker_finished_in(files, &run.dir, &finished_coder("w-222222222")).is_err());
+
+        // briefs -> a host folder: the resume brief is not written in it.
+        symlink(&host, run.dir.join("briefs")).unwrap();
+        let resume = run.dir.join("briefs/resume-coder-w-1.md");
+        assert!(files.write(&resume, b"resume", confined::WriteMode::Replace).is_err());
+
+        // The whole run folder -> a host folder.
+        let runs = runs_root(&dir);
+        symlink(&host, runs.join("linked")).unwrap();
+        assert!(worker_finished_in(files, &runs.join("linked"), &finished_coder("w-333333333")).is_err());
+
+        assert_eq!(std::fs::read_to_string(&rc).unwrap(), "host\n", "the host file is untouched");
+        let mut left: Vec<_> = std::fs::read_dir(&host).unwrap().map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["bashrc"], "nothing was written in the host folder");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&host);
     }
 }

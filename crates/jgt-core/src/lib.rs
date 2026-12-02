@@ -5,12 +5,15 @@ pub mod api;
 pub mod board;
 pub mod client;
 pub mod config;
+pub mod confined;
 pub mod harness;
 pub mod launch;
 pub mod model;
 pub mod paths;
 pub mod procs;
+pub mod registry;
 pub mod sandbox;
+pub mod sandbox_token;
 pub mod team;
 
 pub use agents::{AgentSetting, AgentSettings, TeamAgents, agents_path};

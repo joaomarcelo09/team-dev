@@ -1,6 +1,6 @@
 //! Minimal HTTP/1.1 client for the hub's unix socket.
 
-use crate::{api::ErrorResponse, model::Event, paths};
+use crate::{api::ErrorResponse, model::Event, paths, sandbox_token};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -31,17 +31,26 @@ impl ClientError {
 pub struct HubClient {
     socket: PathBuf,
     timeout: Duration,
+    /// The launch token when this process runs inside a sandbox. Every request on the sandbox
+    /// socket carries it; host processes have none and keep talking to the original socket.
+    token: Option<String>,
 }
 
 impl Default for HubClient {
     fn default() -> Self {
-        Self::new(paths::socket_path())
+        Self::new(paths::socket_path()).with_token(sandbox_token::from_env())
     }
 }
 
 impl HubClient {
     pub fn new(socket: PathBuf) -> Self {
-        Self { socket, timeout: Duration::from_secs(10) }
+        Self { socket, timeout: Duration::from_secs(10), token: None }
+    }
+
+    /// Sends `token` on every request (tests, or a process whose environment has no token yet).
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.token = token;
+        self
     }
 
     /// The default timeout for requests that are not long-polls.
@@ -88,11 +97,15 @@ impl HubClient {
                 Some(b) => serde_json::to_vec(b).map_err(|e| ClientError::Other(e.to_string()))?,
                 None => Vec::new(),
             };
-            let req = Request::builder()
+            let mut builder = Request::builder()
                 .method(method)
                 .uri(path)
                 .header(http::header::HOST, "jg-team-dev")
-                .header(http::header::CONTENT_TYPE, "application/json")
+                .header(http::header::CONTENT_TYPE, "application/json");
+            if let Some(token) = &self.token {
+                builder = builder.header(sandbox_token::HEADER, token);
+            }
+            let req = builder
                 .body(Full::new(Bytes::from(payload)))
                 .map_err(|e| ClientError::Other(e.to_string()))?;
             let res = sender.send_request(req).await.map_err(|e| ClientError::Other(e.to_string()))?;
@@ -118,10 +131,14 @@ impl HubClient {
     /// Follows `GET /v1/events` and forwards every event to `on_event` until the stream ends.
     pub async fn follow_events(&self, mut on_event: impl FnMut(Event)) -> Result<(), ClientError> {
         let mut sender = self.connect().await?;
-        let req = Request::builder()
+        let mut builder = Request::builder()
             .method(Method::GET)
             .uri("/v1/events")
-            .header(http::header::HOST, "jg-team-dev")
+            .header(http::header::HOST, "jg-team-dev");
+        if let Some(token) = &self.token {
+            builder = builder.header(sandbox_token::HEADER, token);
+        }
+        let req = builder
             .body(Full::new(Bytes::new()))
             .map_err(|e| ClientError::Other(e.to_string()))?;
         let res = sender.send_request(req).await.map_err(|e| ClientError::Other(e.to_string()))?;

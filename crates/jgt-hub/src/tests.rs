@@ -10,6 +10,22 @@ use jgt_core::{
 };
 use std::time::Duration;
 
+/// The hub tests' registry folder: a per-process temp dir, emptied once per run, so tests never
+/// touch the user's data directory.
+fn test_data_dir() -> &'static std::path::Path {
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("jgt-hub-registry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    })
+}
+
+fn hub_with(db: Db, config: Config) -> SharedHub {
+    Hub::with_data_dir(db, config, test_data_dir().to_path_buf())
+}
+
 fn hub() -> SharedHub {
     let mut config = Config::default();
     config.notifications.enabled = false;
@@ -17,7 +33,7 @@ fn hub() -> SharedHub {
     config.git.auto_push = true;
     config.git.auto_open_pr = true;
     config.git.auto_merge_pr = true;
-    Hub::new(Db::open(std::path::Path::new(":memory:")).unwrap(), config)
+    hub_with(Db::open(std::path::Path::new(":memory:")).unwrap(), config)
 }
 
 fn register(hub: &Hub, harness: Harness, ext: &str, pid: Option<i64>) -> jgt_core::Session {
@@ -31,6 +47,7 @@ fn register(hub: &Hub, harness: Harness, ext: &str, pid: Option<i64>) -> jgt_cor
         source: Some("startup".into()),
         role: None,
         parent: None,
+        token: None,
     })
     .unwrap()
 }
@@ -48,6 +65,562 @@ fn register_is_idempotent_and_keeps_the_same_chat() {
     let other = register(&hub, Harness::Opencode, "abc", None);
     assert_ne!(a.id, other.id, "the same id in another harness is another session");
     assert_eq!(hub.db.sessions(true).unwrap().len(), 2);
+}
+
+fn token_test_hub(name: &str) -> (SharedHub, std::path::PathBuf) {
+    token_test_hub_with_cli(name, None)
+}
+
+fn token_test_hub_with_cli(
+    name: &str,
+    worker_cli: Option<std::path::PathBuf>,
+) -> (SharedHub, std::path::PathBuf) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let data_dir = std::env::temp_dir().join(format!(
+        "jgt-hub-{name}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let hub = Hub::with_data_dir_and_cli(
+        Db::open(std::path::Path::new(":memory:")).unwrap(),
+        Config::default(),
+        data_dir.clone(),
+        worker_cli,
+    );
+    (hub, data_dir)
+}
+
+fn register_req(
+    external_id: &str,
+    cwd: &std::path::Path,
+    role: Option<&str>,
+    token: Option<String>,
+) -> RegisterRequest {
+    RegisterRequest {
+        harness: Harness::ClaudeCode,
+        external_id: external_id.into(),
+        cwd: Some(cwd.to_string_lossy().into_owned()),
+        title: None,
+        pid: None,
+        transcript_path: None,
+        source: Some("startup".into()),
+        role: role.map(str::to_owned),
+        parent: None,
+        token,
+    }
+}
+
+#[test]
+fn a_sandbox_token_tags_the_session_with_its_project_and_not_the_reported_cwd() {
+    let (hub, data_dir) = token_test_hub("sandbox-tag");
+    let project = data_dir.join("team-project");
+    let worktree = project.join(".team/worktrees/jgt-1");
+    let foreign = data_dir.join("default-project");
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::create_dir_all(&foreign).unwrap();
+    let project = project.canonicalize().unwrap();
+    let token = jgt_core::sandbox_token::issue(&data_dir, &project).unwrap();
+
+    // A sandboxed agent reporting a folder inside another (default) project is tagged with its
+    // own project; the foreign cwd is not kept.
+    let session = hub.register(&register_req("sandbox-coord", &foreign, Some(jgt_core::COORDINATOR), Some(token.clone()))).unwrap();
+    assert_eq!(session.sandbox_project.as_deref(), Some(project.to_string_lossy().as_ref()));
+    assert_eq!(session.cwd.as_deref(), Some(project.to_string_lossy().as_ref()));
+
+    // A worktree inside the tagged project is kept, so a worker still resumes where it ran.
+    let worker = hub.register(&register_req("sandbox-worker", &worktree, Some("coder"), Some(token.clone()))).unwrap();
+    assert_eq!(worker.sandbox_project.as_deref(), Some(project.to_string_lossy().as_ref()));
+    assert_eq!(worker.cwd.as_deref(), Some(worktree.to_string_lossy().as_ref()));
+
+    // No list API output may carry the token (only the project tag, which is not secret).
+    let list = SessionsResponse { sessions: hub.db.sessions(true).unwrap() };
+    let json = serde_json::to_string(&list).unwrap();
+    assert!(!json.contains(&token), "{json}");
+    assert!(json.contains(session.sandbox_project.as_deref().unwrap()));
+    assert!(!jgt_core::sandbox_token::file(&data_dir, &token).starts_with(&project));
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn a_register_with_an_unknown_or_malformed_token_is_rejected() {
+    let (hub, data_dir) = token_test_hub("bad-token");
+    let project = data_dir.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let zero = "0".repeat(64);
+    for token in ["not-a-token", "", zero.as_str()] {
+        let error = hub.register(&register_req("sandbox-coord", &project, Some(jgt_core::COORDINATOR), Some(token.into()))).unwrap_err();
+        assert!(matches!(error, HubError::Forbidden(_)), "{token}: {error:?}");
+    }
+    assert!(hub.db.sessions(true).unwrap().is_empty(), "a rejected register creates no session");
+
+    // A request without a token is the unchanged default-team flow.
+    let untagged = hub.register(&register_req("plain", &project, None, None)).unwrap();
+    assert_eq!(untagged.sandbox_project, None);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+/// Serves `router` on `socket` until the handle is aborted.
+async fn serve_hub(router: axum::Router, socket: &std::path::Path) -> tokio::task::JoinHandle<()> {
+    let _ = std::fs::remove_file(socket);
+    let listener = tokio::net::UnixListener::bind(socket).unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    })
+}
+
+#[tokio::test]
+async fn the_sandbox_socket_rejects_untagged_registers_and_tags_token_registers() {
+    use crate::routes;
+    use axum::http::StatusCode;
+    use jgt_core::{ClientError, HubClient};
+
+    let (hub, data_dir) = token_test_hub("sandbox-socket");
+    let project = data_dir.join("team-project");
+    std::fs::create_dir_all(&project).unwrap();
+    let project = project.canonicalize().unwrap();
+    let token = jgt_core::sandbox_token::issue(&data_dir, &project).unwrap();
+    let host_socket = data_dir.join("host.sock");
+    let sandbox_socket = jgt_core::paths::sandbox_socket_path(&data_dir);
+    let host_server = serve_hub(routes::router(hub.clone()), &host_socket).await;
+    let sandbox_server = serve_hub(routes::sandbox_router(hub.clone()), &sandbox_socket).await;
+    let forbidden = |error: ClientError| matches!(error, ClientError::Status { status, .. } if status == StatusCode::FORBIDDEN);
+
+    // No launch token at all: rejected before any route runs.
+    let anonymous = HubClient::new(sandbox_socket.clone());
+    let error = anonymous
+        .get::<jgt_core::api::HealthResponse>("/v1/health")
+        .await
+        .unwrap_err();
+    let text = error.to_string();
+    assert!(forbidden(error), "{text}");
+
+    // A token in the body does not help without the header: every request needs it.
+    let body_token = register_req("sandbox-body-only", &project, None, Some(token.clone()));
+    let error = anonymous
+        .post::<_, jgt_core::Session>("/v1/sessions/register", &body_token)
+        .await
+        .unwrap_err();
+    let text = error.to_string();
+    assert!(forbidden(error), "{text}");
+
+    // A valid header but no register token is rejected, never stored as an untagged session.
+    let with_token = HubClient::new(sandbox_socket.clone()).with_token(Some(token.clone()));
+    let untagged = register_req("sandbox-untagged", &project, Some(jgt_core::COORDINATOR), None);
+    let error = with_token
+        .post::<_, jgt_core::Session>("/v1/sessions/register", &untagged)
+        .await
+        .unwrap_err();
+    let text = error.to_string();
+    assert!(forbidden(error), "{text}");
+    assert!(hub.db.sessions(true).unwrap().is_empty(), "rejected registers create no session");
+
+    // With its launch token the session is tagged with the token's project.
+    let tagged = register_req("sandbox-tagged", &project, Some(jgt_core::COORDINATOR), Some(token));
+    let session = with_token
+        .post::<_, jgt_core::Session>("/v1/sessions/register", &tagged)
+        .await
+        .unwrap();
+    assert_eq!(session.sandbox_project.as_deref(), Some(project.to_string_lossy().as_ref()));
+
+    // The original socket still accepts an untagged registration (the default-team flow).
+    let host = HubClient::new(host_socket.clone());
+    let untagged = register_req("default-team", &project, None, None);
+    let session = host
+        .post::<_, jgt_core::Session>("/v1/sessions/register", &untagged)
+        .await
+        .unwrap();
+    assert_eq!(session.sandbox_project, None);
+
+    host_server.abort();
+    sandbox_server.abort();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn a_sandboxed_reset_plans_the_replacement_in_the_tokens_project() {
+    let (hub, data_dir) = token_test_hub("sandbox-reset");
+    let project = data_dir.join("team-project");
+    let foreign = data_dir.join("default-project");
+    std::fs::create_dir_all(project.join(".team/tasks")).unwrap();
+    std::fs::create_dir_all(&foreign).unwrap();
+    std::fs::write(project.join(".team/tasks/task-1.md"), "the summary").unwrap();
+    let project = project.canonicalize().unwrap();
+
+    // Planning must not depend on a real harness installed on the test machine.
+    let claude = data_dir.join("claude");
+    std::fs::write(&claude, "").unwrap();
+    let mut config = hub.config();
+    config.commands.claude = Some(claude.to_string_lossy().into_owned());
+    *hub.config.write().unwrap() = config;
+
+    let token = jgt_core::sandbox_token::issue(&data_dir, &project).unwrap();
+    // The session reports another (default) project's cwd; only the token decides the project.
+    let session =
+        hub.register(&register_req("sandbox-coord", &foreign, Some(jgt_core::COORDINATOR), Some(token.clone()))).unwrap();
+    let prepared = hub
+        .reset_plan(
+            &session.id,
+            &ResetRequest { token: token.clone(), summary: Some(".team/tasks/task-1.md".into()) },
+        )
+        .unwrap();
+
+    assert_eq!(prepared.project, project);
+    assert_eq!(prepared.plan.cwd.as_deref(), Some(project.as_path()));
+    assert_eq!(prepared.plan.args.first().map(String::as_str), Some("-p"), "a sandboxed Coordinator runs in the foreground");
+    assert!(!prepared.plan.wait, "the replacement is detached from the hub");
+    assert!(prepared.plan.log.is_some(), "the replacement keeps the team's log");
+    let prompt = prepared.plan.args.get(1).unwrap();
+    assert!(prompt.starts_with("/jg-team-dev:coordinator "), "{prompt}");
+    assert!(prompt.contains(".team/tasks/task-1.md"), "{prompt}");
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn a_sandboxed_reset_rejects_a_missing_or_foreign_token() {
+    let (hub, data_dir) = token_test_hub("sandbox-reset-token");
+    let project = data_dir.join("project-a");
+    let other = data_dir.join("project-b");
+    std::fs::create_dir_all(project.join(".team/tasks")).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(project.join(".team/tasks/x.md"), "x").unwrap();
+    let project = project.canonicalize().unwrap();
+    let other = other.canonicalize().unwrap();
+    let token_a = jgt_core::sandbox_token::issue(&data_dir, &project).unwrap();
+    let token_b = jgt_core::sandbox_token::issue(&data_dir, &other).unwrap();
+
+    let session =
+        hub.register(&register_req("sandbox-coord", &project, Some(jgt_core::COORDINATOR), Some(token_b.clone()))).unwrap();
+    let unknown = "0".repeat(64);
+    for token in ["", "not-a-token", unknown.as_str()] {
+        let error = hub.reset_plan(&session.id, &ResetRequest { token: token.into(), summary: None }).unwrap_err();
+        assert!(matches!(error, HubError::Forbidden(_)), "{token}: {error:?}");
+    }
+    // A valid token for another project cannot reset this session.
+    let error = hub.reset_plan(&session.id, &ResetRequest { token: token_a, summary: None }).unwrap_err();
+    assert!(matches!(error, HubError::Forbidden(_)), "{error:?}");
+    // A summary outside the token's project is refused before anything starts.
+    let error = hub
+        .reset_plan(&session.id, &ResetRequest { token: token_b.clone(), summary: Some("/etc/passwd".into()) })
+        .unwrap_err();
+    assert!(matches!(error, HubError::BadRequest(_)), "{error:?}");
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn a_sandboxed_worker_start_plans_the_host_run_in_the_tokens_project() {
+    let (hub, data_dir) = token_test_hub_with_cli(
+        "sandbox-worker",
+        Some(std::path::PathBuf::from("/fake/jg-team-dev")),
+    );
+    let project = data_dir.join("team-project");
+    let foreign = data_dir.join("default-project");
+    std::fs::create_dir_all(project.join(".team/briefs")).unwrap();
+    std::fs::create_dir_all(project.join(".team/runs/r1")).unwrap();
+    std::fs::create_dir_all(&foreign).unwrap();
+    std::fs::write(project.join(".team/briefs/fix.md"), "fix it").unwrap();
+    let project = project.canonicalize().unwrap();
+    let token = jgt_core::sandbox_token::issue(&data_dir, &project).unwrap();
+    // The Coordinator reports another project's cwd; only the token decides the project.
+    let parent =
+        hub.register(&register_req("sandbox-coord", &foreign, Some(jgt_core::COORDINATOR), Some(token.clone()))).unwrap();
+    let req = WorkerStartRequest {
+        token: token.clone(),
+        parent: parent.id.clone(),
+        session_id: "worker-1".into(),
+        skill: "coder".into(),
+        task: "fix navbar".into(),
+        brief_file: ".team/briefs/fix.md".into(),
+        cwd: ".".into(),
+        run_dir: ".team/runs/r1".into(),
+        worktree: Some("jgt-12".into()),
+        task_id: Some("JGT-12".into()),
+        model: Some("opus".into()),
+        effort: Some("high".into()),
+    };
+
+    let prepared = hub.worker_start_plan(&req).unwrap();
+    assert_eq!(prepared.project, project);
+    assert_eq!(prepared.run, "r1");
+    assert_eq!(prepared.plan.program, std::path::PathBuf::from("/fake/jg-team-dev"));
+    assert_eq!(prepared.plan.cwd.as_deref(), Some(project.as_path()));
+    let brief = project.join(".team/briefs/fix.md");
+    let args = prepared.plan.args.join(" ");
+    assert!(args.starts_with("worker-run --skill coder --task fix navbar"), "{args}");
+    // `worker-run` reads the hub's private copy; the sandboxed worker is shown the project's file.
+    let copy = data_dir.join("briefs/worker-1.md");
+    assert!(args.contains(&format!("--brief-file {}", copy.display())), "{args}");
+    assert!(args.contains(&format!("--project-brief {}", brief.display())), "{args}");
+    assert_eq!(prepared.brief, "fix it");
+    assert_eq!(prepared.brief_copy, copy);
+    assert!(!copy.exists(), "planning writes nothing");
+    assert!(args.contains(&format!("--parent {}", parent.id)), "{args}");
+    assert!(args.contains(&format!("--cwd {}", project.display())), "{args}");
+    assert!(args.contains(&format!("--run-dir {}", project.join(".team/runs/r1").display())), "{args}");
+    assert!(args.contains("--task-id JGT-12"), "{args}");
+    assert!(args.contains("--model opus") && args.contains("--effort high"), "{args}");
+    assert!(!args.contains(&token), "the launch token never reaches the host command line");
+    let env = |name: &str| {
+        prepared
+            .plan
+            .env
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    assert_eq!(env(jgt_core::sandbox::FORCED_PROJECT_ENV), Some(project.to_string_lossy().as_ref()));
+    assert_eq!(env("JGT_DATA_DIR"), Some(data_dir.to_string_lossy().as_ref()));
+    assert!(prepared.plan.env_remove.iter().any(|name| name == jgt_core::sandbox_token::ENV));
+
+    // A folder, brief or run folder outside the token's project is refused before anything starts.
+    let outside = WorkerStartRequest { cwd: foreign.to_string_lossy().into_owned(), ..req.clone() };
+    assert!(matches!(hub.worker_start_plan(&outside).unwrap_err(), HubError::BadRequest(_)));
+    let outside = WorkerStartRequest { brief_file: "/etc/passwd".into(), ..req.clone() };
+    assert!(matches!(hub.worker_start_plan(&outside).unwrap_err(), HubError::BadRequest(_)));
+    let outside = WorkerStartRequest { run_dir: foreign.to_string_lossy().into_owned(), ..req.clone() };
+    assert!(matches!(hub.worker_start_plan(&outside).unwrap_err(), HubError::BadRequest(_)));
+    let outside = WorkerStartRequest { session_id: "../escape".into(), ..req };
+    assert!(matches!(hub.worker_start_plan(&outside).unwrap_err(), HubError::BadRequest(_)));
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn a_sandboxed_worker_start_rejects_a_missing_or_foreign_token() {
+    let (hub, data_dir) = token_test_hub("sandbox-worker-token");
+    let project = data_dir.join("project-a");
+    let other = data_dir.join("project-b");
+    std::fs::create_dir_all(project.join(".team/briefs")).unwrap();
+    std::fs::create_dir_all(project.join(".team/runs/r1")).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(project.join(".team/briefs/fix.md"), "fix it").unwrap();
+    let project = project.canonicalize().unwrap();
+    let other = other.canonicalize().unwrap();
+    let token_a = jgt_core::sandbox_token::issue(&data_dir, &project).unwrap();
+    let token_b = jgt_core::sandbox_token::issue(&data_dir, &other).unwrap();
+    let parent =
+        hub.register(&register_req("sandbox-coord", &project, Some(jgt_core::COORDINATOR), Some(token_b.clone()))).unwrap();
+    let req = WorkerStartRequest {
+        token: token_b,
+        parent: parent.id.clone(),
+        session_id: "worker-1".into(),
+        skill: "reviewer".into(),
+        task: "review".into(),
+        brief_file: ".team/briefs/fix.md".into(),
+        cwd: ".".into(),
+        run_dir: ".team/runs/r1".into(),
+        worktree: None,
+        task_id: None,
+        model: None,
+        effort: None,
+    };
+
+    let zero = "0".repeat(64);
+    for token in ["", "not-a-token", zero.as_str()] {
+        let error = hub.worker_start_plan(&WorkerStartRequest { token: token.into(), ..req.clone() }).unwrap_err();
+        assert!(matches!(error, HubError::Forbidden(_)), "{token}: {error:?}");
+    }
+    // A valid token for another project cannot start a worker for this Coordinator.
+    let error = hub.worker_start_plan(&WorkerStartRequest { token: token_a, ..req.clone() }).unwrap_err();
+    assert!(matches!(error, HubError::Forbidden(_)), "{error:?}");
+    // A worker cannot be the parent: only a Coordinator starts workers.
+    let worker = hub.register(&register_req("sandbox-worker", &project, Some("coder"), Some(req.token.clone()))).unwrap();
+    let error = hub.worker_start_plan(&WorkerStartRequest { parent: worker.id, ..req }).unwrap_err();
+    assert!(matches!(error, HubError::Forbidden(_)), "{error:?}");
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn a_sandboxed_worker_start_enforces_the_limits_on_the_host() {
+    let (hub, data_dir) = token_test_hub("sandbox-worker-limits");
+    let project = data_dir.join("project");
+    std::fs::create_dir_all(project.join(".team/briefs")).unwrap();
+    std::fs::create_dir_all(project.join(".team/runs/r1")).unwrap();
+    std::fs::write(project.join(".team/briefs/fix.md"), "fix it").unwrap();
+    let project = project.canonicalize().unwrap();
+    let token = jgt_core::sandbox_token::issue(&data_dir, &project).unwrap();
+    let parent =
+        hub.register(&register_req("sandbox-coord", &project, Some(jgt_core::COORDINATOR), Some(token.clone()))).unwrap();
+    let request = |skill: &str| WorkerStartRequest {
+        token: token.clone(),
+        parent: parent.id.clone(),
+        session_id: "worker-1".into(),
+        skill: skill.into(),
+        task: "work".into(),
+        brief_file: ".team/briefs/fix.md".into(),
+        cwd: ".".into(),
+        run_dir: ".team/runs/r1".into(),
+        worktree: None,
+        task_id: None,
+        model: None,
+        effort: None,
+    };
+    let worker = |id: &str, role: &str| {
+        let mut req = register_req(id, &project, Some(role), Some(token.clone()));
+        req.parent = Some(parent.id.clone());
+        hub.register(&req).unwrap()
+    };
+
+    // One coder at a time, as on the host.
+    worker("w1", "coder");
+    let error = hub.worker_start_plan(&request("coder")).unwrap_err();
+    assert!(matches!(error, HubError::Conflict(ref why) if why.contains("only one coder")), "{error:?}");
+
+    // At most three workers at a time, any roles.
+    worker("w2", "reviewer");
+    worker("w3", "git-coder");
+    let error = hub.worker_start_plan(&request("reviewer")).unwrap_err();
+    assert!(matches!(error, HubError::Conflict(ref why) if why.contains("at most 3 workers")), "{error:?}");
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn a_sandboxed_worker_start_runs_the_host_worker_in_the_tokens_project() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let data_dir = std::env::temp_dir().join(format!("jgt-hub-sandbox-worker-run-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let project = data_dir.join("project");
+    std::fs::create_dir_all(project.join(".team/briefs")).unwrap();
+    std::fs::create_dir_all(project.join(".team/runs/r1")).unwrap();
+    std::fs::write(project.join(".team/briefs/fix.md"), "fix it").unwrap();
+    let project = project.canonicalize().unwrap();
+    let marker = data_dir.join("seen.txt");
+    let cli = data_dir.join("jg-team-dev");
+    std::fs::write(
+        &cli,
+        format!(
+            "#!/bin/sh\n{{ pwd; printf '%s\\n' \"$@\"; printf 'token=%s\\n' \"${{JGT_SANDBOX_TOKEN-unset}}\"; \
+             printf 'project=%s\\n' \"${{JGT_SANDBOX_PROJECT-unset}}\"; printf 'data=%s\\n' \"${{JGT_DATA_DIR-unset}}\"; \
+             }} > '{}'\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let hub = Hub::with_data_dir_and_cli(
+        Db::open(std::path::Path::new(":memory:")).unwrap(),
+        Config::default(),
+        data_dir.clone(),
+        Some(cli),
+    );
+    let token = jgt_core::sandbox_token::issue(&data_dir, &project).unwrap();
+    let parent =
+        hub.register(&register_req("sandbox-coord", &project, Some(jgt_core::COORDINATOR), Some(token.clone()))).unwrap();
+    let req = WorkerStartRequest {
+        token,
+        parent: parent.id.clone(),
+        session_id: "abc-123".into(),
+        skill: "reviewer".into(),
+        task: "review".into(),
+        brief_file: ".team/briefs/fix.md".into(),
+        cwd: ".".into(),
+        run_dir: ".team/runs/r1".into(),
+        worktree: None,
+        task_id: None,
+        model: None,
+        effort: None,
+    };
+
+    let answer = hub.start_worker(&req).unwrap();
+    assert_eq!(answer.project, project.to_string_lossy());
+    assert_eq!(
+        answer.started,
+        jgt_core::team::worker_started_line("reviewer", "abc-123", "review", "r1")
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !marker.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let seen = std::fs::read_to_string(&marker).expect("the host worker-run started");
+    let project_text = project.to_string_lossy().into_owned();
+    let mut lines = seen.lines();
+    assert_eq!(lines.next(), Some(project_text.as_str()), "worker-run starts in the worktree");
+    let args: Vec<&str> = lines.collect();
+    assert!(args.windows(2).any(|w| w == ["worker-run", "--skill"]), "{seen}");
+    assert!(args.windows(2).any(|w| w == ["--skill", "reviewer"]), "{seen}");
+    let copy = data_dir.join("briefs/abc-123.md");
+    assert!(args.windows(2).any(|w| w == ["--brief-file", copy.to_string_lossy().as_ref()]), "{seen}");
+    assert!(
+        args.windows(2).any(|w| w[0] == "--project-brief" && w[1].ends_with(".team/briefs/fix.md")),
+        "{seen}"
+    );
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "fix it", "the hub hands over the brief it read");
+    let mode = std::fs::metadata(&copy).unwrap().permissions();
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600, "the copy is host-private");
+    assert!(args.windows(2).any(|w| w == ["--parent", parent.id.as_str()]), "{seen}");
+    assert!(args.windows(2).any(|w| w == ["--run-dir", ".team/runs/r1"] || w[1].ends_with(".team/runs/r1")), "{seen}");
+    assert!(seen.contains("token=unset"), "the sandbox token is not passed to the host worker: {seen}");
+    assert!(
+        seen.contains(&format!("project={}", project.display())),
+        "the hub tells the worker to stay wrapped in the token's project: {seen}"
+    );
+    assert!(
+        seen.contains(&format!("data={}", data_dir.display())),
+        "the host worker uses the host data directory: {seen}"
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn a_sandboxed_brief_swapped_for_a_symlink_after_the_check_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let (hub, data_dir) = token_test_hub("sandbox-worker-brief-swap");
+    let project = data_dir.join("project");
+    let host = data_dir.join("host");
+    std::fs::create_dir_all(project.join(".team/briefs")).unwrap();
+    std::fs::create_dir_all(project.join(".team/runs/r1")).unwrap();
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::write(project.join(".team/briefs/fix.md"), "fix it").unwrap();
+    std::fs::write(host.join("id_ed25519"), "host secret").unwrap();
+    let project = project.canonicalize().unwrap();
+    let token = jgt_core::sandbox_token::issue(&data_dir, &project).unwrap();
+    let parent =
+        hub.register(&register_req("sandbox-coord", &project, Some(jgt_core::COORDINATOR), Some(token.clone()))).unwrap();
+    let req = WorkerStartRequest {
+        token,
+        parent: parent.id.clone(),
+        session_id: "worker-1".into(),
+        skill: "reviewer".into(),
+        task: "review".into(),
+        brief_file: ".team/briefs/fix.md".into(),
+        cwd: ".".into(),
+        run_dir: ".team/runs/r1".into(),
+        worktree: None,
+        task_id: None,
+        model: None,
+        effort: None,
+    };
+    let brief = project.join(".team/briefs/fix.md");
+    assert_eq!(crate::state::read_sandbox_brief(&project, &brief).unwrap(), "fix it");
+
+    // The path was checked; now the sandbox swaps the brief for a link to a host file.
+    std::fs::remove_file(&brief).unwrap();
+    symlink(host.join("id_ed25519"), &brief).unwrap();
+    let error = crate::state::read_sandbox_brief(&project, &brief).unwrap_err();
+    assert!(matches!(error, HubError::BadRequest(_)), "{error:?}");
+    // Or swaps a folder on the way for a link to a host folder.
+    std::fs::remove_file(&brief).unwrap();
+    std::fs::remove_dir(project.join(".team/briefs")).unwrap();
+    symlink(&host, project.join(".team/briefs")).unwrap();
+    std::fs::write(host.join("fix.md"), "host file").unwrap();
+    let error = crate::state::read_sandbox_brief(&project, &brief).unwrap_err();
+    assert!(matches!(error, HubError::BadRequest(_)), "{error:?}");
+    let error = hub.worker_start_plan(&req).unwrap_err();
+    assert!(matches!(error, HubError::BadRequest(_)), "{error:?}");
+
+    // A brief over the size cap is refused too.
+    std::fs::remove_file(project.join(".team/briefs")).unwrap();
+    std::fs::create_dir_all(project.join(".team/briefs")).unwrap();
+    std::fs::write(&brief, "x".repeat(1024 * 1024 + 1)).unwrap();
+    let error = hub.worker_start_plan(&req).unwrap_err();
+    assert!(matches!(error, HubError::BadRequest(ref why) if why.contains("too large")), "{error:?}");
+    assert!(!data_dir.join("briefs").exists(), "nothing was handed to worker-run");
+    let _ = std::fs::remove_dir_all(&data_dir);
 }
 
 #[test]
@@ -329,6 +902,7 @@ fn coordinators_listen_from_the_start() {
         source: Some("startup".into()),
         role: role.map(str::to_owned),
         parent: None,
+        token: None,
     };
     let coordinator = hub.register(&req("coord", Some(jgt_core::COORDINATOR))).unwrap();
     assert!(coordinator.is_coordinator());
@@ -356,6 +930,7 @@ fn coordinators_listen_from_the_start() {
             source: Some("startup".into()),
             role,
             parent: None,
+            token: None,
         };
         let s = hub.register(&req(Some(jgt_core::COORDINATOR.into()))).unwrap();
         assert_eq!(s.role.as_deref(), Some(jgt_core::COORDINATOR));
@@ -379,6 +954,7 @@ fn coordinators_listen_from_the_start() {
                 source: Some("startup".into()),
                 role: role.map(str::to_owned),
                 parent: None,
+                token: None,
             })
             .unwrap()
         };
@@ -445,6 +1021,12 @@ fn schema_6() -> String {
     ["model           TEXT", "effort          TEXT", "tokens_in       INTEGER", "tokens_out      INTEGER"]
         .iter()
         .fold(crate::db::SCHEMA.to_string(), |s, col| s.replace(&format!("    {col},\n"), ""))
+        .replace("    sandbox_project TEXT,\n", "")
+}
+
+/// The sessions schema before version 11 added the sandbox origin tag.
+fn schema_before_11() -> String {
+    crate::db::SCHEMA.replace("    sandbox_project TEXT,\n", "")
 }
 
 #[test]
@@ -494,6 +1076,7 @@ fn workers_link_to_their_coordinator_and_relay_results() {
         source: Some("startup".into()),
         role: Some(role.into()),
         parent,
+        token: None,
     };
     let coordinator = hub.register(&req("coord", jgt_core::COORDINATOR, None)).unwrap();
     let worker = hub.register(&req("w1", "coder", Some(coordinator.id.clone()))).unwrap();
@@ -529,6 +1112,7 @@ fn a_reset_retires_the_old_coordinator() {
             source: Some("startup".into()),
             role: Some(jgt_core::COORDINATOR.into()),
             parent: None,
+            token: None,
         })
         .unwrap();
     assert!(!old.is_retired());
@@ -588,7 +1172,7 @@ fn schema_4_databases_are_upgraded_without_data_loss() {
     for _ in 0..2 {
         // The second open is a no-op.
         let db = Db::open(&path).unwrap();
-        let hub = Hub::new(db, Config::default());
+        let hub = hub_with(db, Config::default());
         let conn = rusqlite::Connection::open(&path).unwrap();
         assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), crate::db::SCHEMA_VERSION);
         assert_eq!(before(&conn), rows);
@@ -607,7 +1191,7 @@ fn schema_4_databases_are_upgraded_without_data_loss() {
             .unwrap();
         assert!(task.key.starts_with("JGT-"));
     }
-    let hub = Hub::new(Db::open(&path).unwrap(), Config::default());
+    let hub = hub_with(Db::open(&path).unwrap(), Config::default());
     assert_eq!(hub.tasks("/work/app", false).unwrap().len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -632,7 +1216,7 @@ fn round_limit_tasks_move_to_review_on_upgrade() {
         .unwrap();
         conn.pragma_update(None, "user_version", 5).unwrap();
     }
-    let hub = Hub::new(Db::open(&path).unwrap(), Config::default());
+    let hub = hub_with(Db::open(&path).unwrap(), Config::default());
     let stuck = hub.task("t1", None).unwrap();
     assert_eq!((stuck.status, stuck.waiting), (jgt_core::TaskStatus::Review, None));
     let asking = hub.task("t2", None).unwrap();
@@ -648,7 +1232,7 @@ fn schema_7_orchestrator_review_tasks_move_to_review_on_upgrade() {
     let path = dir.join("hub.db");
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute_batch(crate::db::SCHEMA).unwrap();
+        conn.execute_batch(&schema_before_11()).unwrap();
         conn.execute_batch(crate::db::TASKS_SCHEMA).unwrap();
         conn.execute(
             "INSERT INTO tasks (id, workspace, number, title, status, position, created_at, updated_at)
@@ -658,7 +1242,7 @@ fn schema_7_orchestrator_review_tasks_move_to_review_on_upgrade() {
         .unwrap();
         conn.pragma_update(None, "user_version", 7).unwrap();
     }
-    let hub = Hub::new(Db::open(&path).unwrap(), Config::default());
+    let hub = hub_with(Db::open(&path).unwrap(), Config::default());
     let task = hub.task("t1", None).unwrap();
     assert_eq!(task.status, jgt_core::TaskStatus::Review);
     let conn = rusqlite::Connection::open(&path).unwrap();
@@ -675,7 +1259,7 @@ fn schema_8_database_with_review_task_opens_at_the_current_version_with_task_unc
     let path = dir.join("hub.db");
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute_batch(crate::db::SCHEMA).unwrap();
+        conn.execute_batch(&schema_before_11()).unwrap();
         conn.execute_batch(crate::db::TASKS_SCHEMA).unwrap();
         conn.execute(
             "INSERT INTO tasks (id, workspace, number, title, status, position, created_at, updated_at)
@@ -685,7 +1269,7 @@ fn schema_8_database_with_review_task_opens_at_the_current_version_with_task_unc
         .unwrap();
         conn.pragma_update(None, "user_version", 8).unwrap();
     }
-    let hub = Hub::new(Db::open(&path).unwrap(), Config::default());
+    let hub = hub_with(Db::open(&path).unwrap(), Config::default());
     let task = hub.task("t1", None).unwrap();
     assert_eq!(task.status, jgt_core::TaskStatus::Review);
     assert_eq!(task.title, "in_review_task");
@@ -703,7 +1287,7 @@ fn schema_9_to_merge_tasks_move_to_to_push_on_upgrade() {
     let path = dir.join("hub.db");
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute_batch(crate::db::SCHEMA).unwrap();
+        conn.execute_batch(&schema_before_11()).unwrap();
         conn.execute_batch(crate::db::TASKS_SCHEMA).unwrap();
         conn.execute(
             "INSERT INTO tasks (id, workspace, number, title, status, position, created_at, updated_at)
@@ -715,19 +1299,19 @@ fn schema_9_to_merge_tasks_move_to_to_push_on_upgrade() {
         .unwrap();
         conn.pragma_update(None, "user_version", 9).unwrap();
     }
-    let hub = Hub::new(Db::open(&path).unwrap(), Config::default());
+    let hub = hub_with(Db::open(&path).unwrap(), Config::default());
     // The old To merge card was committed but not merged: its next step is now the push.
     assert_eq!(hub.task("t1", None).unwrap().status, jgt_core::TaskStatus::ToPush);
     assert_eq!(hub.task("t2", None).unwrap().status, jgt_core::TaskStatus::ToPush);
     assert_eq!(hub.task("t3", None).unwrap().status, jgt_core::TaskStatus::ToCommit);
     let conn = rusqlite::Connection::open(&path).unwrap();
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, crate::db::SCHEMA_VERSION);
     drop(conn);
     // Opening it again changes nothing: a card the user later puts in To merge stays there.
     hub.move_task("t1", None, &MoveTaskRequest { actor: ActorRequest::User, to: jgt_core::TaskStatus::ToMerge, position: None, reason: None }).unwrap();
     drop(hub);
-    let hub = Hub::new(Db::open(&path).unwrap(), Config::default());
+    let hub = hub_with(Db::open(&path).unwrap(), Config::default());
     assert_eq!(hub.task("t1", None).unwrap().status, jgt_core::TaskStatus::ToMerge);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -755,6 +1339,7 @@ mod board {
             source: Some("startup".into()),
             role: Some(role.into()),
             parent: parent.map(str::to_owned),
+            token: None,
         })
         .unwrap()
     }
@@ -810,7 +1395,10 @@ mod board {
     }
 
     fn set_team_type(team: &Team, team_type: TeamType) {
-        Config::default().team.set_team_type(std::path::Path::new(&team.ws), team_type).unwrap();
+        Config::default()
+            .team
+            .set_team_type_in(test_data_dir(), std::path::Path::new(&team.ws), team_type)
+            .unwrap();
     }
 
     fn finding(critical: Option<bool>, category: Option<FindingCategory>) -> FindingInput {
@@ -1253,6 +1841,7 @@ mod board {
                 source: Some("startup".into()),
                 role: None,
                 parent: None,
+                token: None,
             })
             .unwrap();
         let err = t.create(as_session(&no_role), "x", None).unwrap_err();
@@ -3723,6 +4312,7 @@ mod board {
                 source: Some("startup".into()),
                 role: Some(jgt_core::COORDINATOR.into()),
                 parent: None,
+                token: None,
             })
             .unwrap();
         assert_eq!(coord.cwd, None);
@@ -3739,6 +4329,7 @@ mod board {
                 source: Some("startup".into()),
                 role: Some(jgt_core::COORDINATOR.into()),
                 parent: None,
+                token: None,
             })
             .unwrap();
         assert_eq!(re_coord.id, coord.id);

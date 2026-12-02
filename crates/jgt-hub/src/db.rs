@@ -9,7 +9,7 @@ use jgt_core::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{path::Path, sync::Mutex};
 
-pub(crate) const SCHEMA_VERSION: i64 = 10;
+pub(crate) const SCHEMA_VERSION: i64 = 11;
 
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE sessions (
@@ -34,6 +34,7 @@ CREATE TABLE sessions (
     last_seen_at    INTEGER NOT NULL,
     role            TEXT,
     parent_id       TEXT,
+    sandbox_project TEXT,
     cost_usd        REAL,
     run_secs        INTEGER,
     model           TEXT,
@@ -141,6 +142,8 @@ const MIGRATIONS: &[(i64, &str)] = &[
     // JGT-31: the columns are To commit, To push, To open PR, To merge. A card in the old To merge
     // was committed but not merged, so in the new flow its next step is the push.
     (10, "UPDATE tasks SET status = 'to_push' WHERE status = 'to_merge';"),
+    // The canonical project a session's sandbox launch token bound it to (JGT-118).
+    (11, "ALTER TABLE sessions ADD COLUMN sandbox_project TEXT;"),
 ];
 
 /// Columns selected for a `Session`, including the computed counters.
@@ -155,7 +158,8 @@ const SESSION_COLUMNS: &str = r#"
     (SELECT m.body FROM messages m WHERE m.session_id = s.id AND m.kind != 'event'
         ORDER BY m.id DESC LIMIT 1) AS last_message,
     (SELECT m.created_at FROM messages m WHERE m.session_id = s.id ORDER BY m.id DESC LIMIT 1) AS last_message_at,
-    s.role, s.parent_id, s.cost_usd, s.run_secs, s.model, s.effort, s.tokens_in, s.tokens_out
+    s.role, s.parent_id, s.cost_usd, s.run_secs, s.model, s.effort, s.tokens_in, s.tokens_out,
+    s.sandbox_project
 "#;
 
 const MESSAGE_COLUMNS: &str =
@@ -194,6 +198,8 @@ pub struct Registration<'a> {
     pub status: SessionStatus,
     pub role: Option<&'a str>,
     pub parent_id: Option<&'a str>,
+    /// The canonical project this session's launch token was issued for, if it runs sandboxed.
+    pub sandbox_project: Option<&'a str>,
 }
 
 fn parse<T: std::str::FromStr<Err = String>>(idx: usize, value: String) -> rusqlite::Result<T> {
@@ -235,6 +241,7 @@ fn session_from_row(row: &Row) -> rusqlite::Result<Session> {
         effort: row.get(27)?,
         tokens_in: row.get(28)?,
         tokens_out: row.get(29)?,
+        sandbox_project: row.get(30)?,
     })
 }
 
@@ -533,6 +540,7 @@ impl Db {
                     c.execute(
                         "UPDATE sessions SET
                             cwd = CASE
+                                WHEN ?12 IS NOT NULL THEN ?2
                                 WHEN COALESCE(?9, role) = 'coordinator' THEN
                                     CASE
                                         WHEN cwd IS NULL
@@ -549,7 +557,8 @@ impl Db {
                             pid_start = CASE WHEN ?4 IS NOT NULL THEN ?5 ELSE pid_start END,
                             transcript_path = COALESCE(?6, transcript_path),
                             status = ?7, ended_reason = NULL, updated_at = ?8, last_seen_at = ?8,
-                            role = COALESCE(?9, role), parent_id = COALESCE(?10, parent_id)
+                            role = COALESCE(?9, role), parent_id = COALESCE(?10, parent_id),
+                            sandbox_project = COALESCE(?12, sandbox_project)
                          WHERE id = ?1",
                         params![
                             s.id,
@@ -563,6 +572,7 @@ impl Db {
                             r.role,
                             r.parent_id,
                             coord_cwd,
+                            r.sandbox_project,
                         ],
                     )
                 })?;
@@ -579,8 +589,9 @@ impl Db {
                 self.with(|c| {
                     c.execute(
                         "INSERT INTO sessions (id, harness, external_id, title, cwd, transcript_path, pid,
-                            pid_start, status, created_at, updated_at, last_seen_at, role, parent_id)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?10, ?11, ?12)",
+                            pid_start, status, created_at, updated_at, last_seen_at, role, parent_id,
+                            sandbox_project)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?10, ?11, ?12, ?13)",
                         params![
                             id,
                             r.harness.as_str(),
@@ -593,7 +604,8 @@ impl Db {
                             r.status.as_str(),
                             now,
                             r.role,
-                            r.parent_id
+                            r.parent_id,
+                            r.sandbox_project
                         ],
                     )
                 })?;
