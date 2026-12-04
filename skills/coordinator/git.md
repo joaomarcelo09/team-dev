@@ -26,8 +26,7 @@ unavailable, stale or mismatched PR information cannot authorize Done.
 
 For default teams, ask with `chat_ask` before a step whose switch is OFF; with all switches OFF,
 every step waits for the user. Independent Review-to-To-merge commit, push and open-PR steps do
-not require those per-step approvals. Any git action the policy does not cover (creating a branch outside a task,
-deleting branches, anything else) always needs the user's OK via `chat_ask`.
+not require those per-step approvals. Actions outside the task and its authorized cleanup need the user's OK via `chat_ask`. For independent tasks, cleanup of the task's own branch and worktree after a confirmed merge is authorized by the automatic merge policy.
 
 Before any commit, push, pull request or merge, run `jg-team-dev git-policy` first:
 
@@ -92,9 +91,7 @@ other Claude/model/tool attribution.
 
 Never commit, merge or push on the default branch, never force-push (`--force`,
 `--force-with-lease`, `+refspec`), never rewrite published history or delete branches the team did
-not create. When a step fails (the git-coder ends `blocked` or `failed`: no remote, push rejected,
-`gh` missing or not logged in, a check fails, merge conflict), stop, change nothing more, and ask
-the user with `chat_ask`, saying which steps did finish.
+not create. Treat `PR_LINK_REQUIRED` and bounded waiting as handoffs, not failed Git steps. For actual failures such as a rejected push, missing authentication or merge conflict, stop and report the completed steps and actionable blocker. Default-team approval requirements remain unchanged.
 
 The task worker opens an immutable snapshot boundary before a coder starts. A second coder in the
 same unfinished task cycle reuses that boundary. After each cycle's review and any team-mode test results are
@@ -170,18 +167,34 @@ check the actual live policy and tools.
        such as `pr_url` and `pipeline_status` never satisfy this check.
        Pass the task key and recorded PR to the Git-coder for its bounded pipeline gate after PR
        creation or update and again immediately before an authorized merge.
-       When a Git-coder returns `PR_LINK_REQUIRED` with a new PR URL, record it with `task_update`
-       `pr_url` and start a Git-coder to continue the authorized CI gate and merge. This handoff
-       is not a reviewer round or a CI failure.
+       Check the current `jg-team-dev git-policy` for merge authorization. When auto-merge is ON,
+       dispatch the remaining merge step without asking, including the policy line in the brief;
+       the worker must obtain a fresh passing or no-checks observation for the matching head just
+       before merging. The Review-to-To-merge `git_steps` alone do not authorize merge.
+       When a Git-coder returns `PR_LINK_REQUIRED` with a new PR URL, first validate the task and branch identity, record it with `task_update` `pr_url`, and read the card back before starting a Git-coder to continue the authorized CI gate and merge. Treat this structured handoff before generic blocked handling; do not ask for approval. Pass the completed steps, branch, reviewed boundary, recorded URL and merge policy to the resumed worker. Never query CI before the link is recorded. This handoff is not a reviewer round or a CI failure.
+       Use `jg-team-dev git-flow`, passing a JSON object on stdin, to decide each handoff and
+       completion action. For the handoff use `stage: "handoff"`, `independent`,
+       `link_required`, `identity_matches`, `url_present`, `recorded`, `read_back_matches`, and
+       `approved`. Set `read_back_matches` to null before reading the card, then to the actual
+       comparison result. Perform `register_pr` and `read_back_pr` in order and call again with
+       the resulting observations; only `continue_pipeline` permits dispatch of that gate.
+       A `block` result stops; `request_approval` follows the default-team approval policy.
+       For completion use `stage: "completion"`, `independent`, `merge_confirmed`, `cleanup`
+       (`complete`, `safe_deferred`, or `unsafe`), `hub_done` (null until the hub responds,
+       then its actual result), and `approved`. Perform `check_trusted_merge` by requesting Done
+       from the hub, and call again with its response. Report deferred cleanup only on
+       `done_report_deferred_cleanup`. These inputs are observations, not evidence: verify the
+       task, branch, merge and cleanup as instructed here and never invent a successful result.
        Preserve its structured
        check names, observed head and safe report path in the handoff. A timeout or pending
        result means waiting, not a CI failure or reviewer round; a Git-coder return and polling do
-       not count as reviewer rounds. Unavailable or stale evidence blocks merge. A failed pipeline
+       not count as reviewer rounds. Resume waiting at most twice after a timeout, with a fresh observation each time; after that report the pending checks and leave the card in To merge. The CLI retries transient unavailable observations at most twice. An observation with `status=blocked`, including one reported by the worker as `pipeline.status=unavailable` with its safe diagnostic in the summary, must not be retried: report the diagnostic and leave the card in To merge. Persistent unavailability blocks merge. A failed pipeline
        returns a safe report path; raw log excerpts may be unavailable. Move the task to Working
        with `reason: "ci failure: <reportPath>"`, start a fresh coder on the same task branch, run
        the fix and save its snapshot without local tests. Move Working to Done to route back to To merge, then run
        the returned commit/push steps and poll CI again. Do not start a reviewer to analyze the CI
        failure, and do not count it as a review round.
+       After a confirmed merge, accept a completed worker result that reports safely deferred local cleanup. Move to Done only through the hub trusted merge check; a refusal remains final. Report the remaining cleanup without asking for permission or forcing deletion. Unsafe or ambiguous cleanup remains an explicit blocker.
      - The hub also stops a card when the step cannot run: in To push when the repository has no
        git remote, in To open PR when `gh` is not installed. The card's log says why; tell the
        user what is missing.
@@ -191,10 +204,10 @@ check the actual live policy and tools.
      - When the user drags the card forward along the line, the hub tells you which steps were
        approved; run them with the `git-coder`.
      - When moving a card out of a git column whose switch is OFF yourself: with the user's OK, call `task_move done reason="<quote>"`; run the returned git_steps (they include the step just OK'd).
-     - **When a step fails** (the git-coder ends `blocked` or `failed`: push rejected, `gh` not
+     - **When a step fails** (other than the independent handoffs and deferred cleanup above; the git-coder ends `blocked` or `failed`: push rejected, `gh` not
        logged in, merge conflict, the branch name already exists), the card may sit
        further along than the repository. You cannot move it back: tell the user with `chat_ask`
-       what failed, where the card is and what is still not done. Never retry with force.
+       what failed, where the card is and what is still not done. For independent teams report the blocker without a routine approval question. Never retry with force.
      - **A legacy default-team To push card** (from before the pull-request flow) whose
        `jgt/<key>` branch no longer exists was already merged into the local default branch. The team does not push
        that branch: start no git-coder, and ask the user with `chat_ask` to push it themselves

@@ -132,7 +132,7 @@ pub(crate) enum MergeVerificationError {
 /// Implementations must not derive the expected repository or branch from Coordinator/user claims.
 pub(crate) trait MergeVerifier: Send + Sync {
     fn pipeline(&self, _expected: &ExpectedPullRequest, _head: &str) -> PipelineObservation {
-        PipelineObservation::Unavailable
+        PipelineObservation::Invalid
     }
 
     fn verify_tree(
@@ -283,8 +283,16 @@ enum ProviderCommandError {
     SpawnFailed,
     TimedOut,
     NonZeroExit,
+    TransientFailure,
     OutputTooLarge,
     InvalidOutput,
+}
+
+fn pipeline_command_error(error: ProviderCommandError) -> MergeVerificationError {
+    match error {
+        ProviderCommandError::TimedOut | ProviderCommandError::TransientFailure => MergeVerificationError::Unavailable,
+        _ => MergeVerificationError::ProviderError,
+    }
 }
 
 /// Executes a validated provider command. Tests inject a fixture runner and never launch CLIs.
@@ -305,7 +313,7 @@ impl ProviderCommandRunner for HostCliRunner {
             .args(&command.argv)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GH_PROMPT_DISABLED", "1")
             .env("GLAB_PROMPT_DISABLED", "1")
@@ -336,6 +344,15 @@ impl ProviderCommandRunner for HostCliRunner {
             let _ = child.wait();
             return Err(ProviderCommandError::SpawnFailed);
         };
+        let Some(stderr) = child.stderr.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ProviderCommandError::SpawnFailed);
+        };
+        let (error_tx, error_rx) = sync_channel(1);
+        let error_reader = thread::spawn(move || {
+            let _ = error_tx.send(read_bounded_output(stderr));
+        });
         let (output_tx, output_rx) = sync_channel(1);
         let reader = match thread::Builder::new()
             .name("merge-verifier-output".into())
@@ -359,9 +376,14 @@ impl ProviderCommandRunner for HostCliRunner {
                         .recv_timeout(remaining)
                         .map_err(|_| ProviderCommandError::TimedOut)?
                         .map_err(|_| ProviderCommandError::InvalidOutput)?;
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let stderr = error_rx.recv_timeout(remaining)
+                        .map_err(|_| ProviderCommandError::TimedOut)?
+                        .map_err(|_| ProviderCommandError::InvalidOutput)?;
                     drop(reader);
+                    drop(error_reader);
                     if !status.success() {
-                        return Err(ProviderCommandError::NonZeroExit);
+                        return Err(classify_provider_failure(&stderr));
                     }
                     if output.len() > MAX_PROVIDER_RESPONSE_BYTES {
                         return Err(ProviderCommandError::OutputTooLarge);
@@ -385,6 +407,34 @@ impl ProviderCommandRunner for HostCliRunner {
             }
         }
     }
+}
+
+fn classify_provider_failure(stderr: &[u8]) -> ProviderCommandError {
+    if stderr.len() > MAX_PROVIDER_RESPONSE_BYTES {
+        return ProviderCommandError::OutputTooLarge;
+    }
+    let Ok(message) = std::str::from_utf8(stderr) else {
+        return ProviderCommandError::InvalidOutput;
+    };
+    let message = message.to_ascii_lowercase();
+    if ["authentication", "unauthorized", "forbidden", "http 401", "http 403", "invalid token", "login required"]
+        .iter().any(|term| message.contains(term)) {
+        return ProviderCommandError::NonZeroExit;
+    }
+    if ["connection refused", "connection reset", "connection timed out", "i/o timeout", "no such host", "temporary failure in name resolution", "could not resolve host", "network is unreachable", "tls handshake timeout"]
+        .iter().any(|term| message.contains(term)) {
+        return ProviderCommandError::TransientFailure;
+    }
+    for prefix in ["http ", "status code: ", "status: "] {
+        if let Some(status) = message.split_once(prefix).map(|(_, suffix)| suffix) {
+            let bytes = status.as_bytes();
+            if bytes.len() >= 3 && bytes[0] == b'5' && bytes[1].is_ascii_digit()
+                && bytes[2].is_ascii_digit() && bytes.get(3).is_none_or(|b| !b.is_ascii_digit()) {
+                return ProviderCommandError::TransientFailure;
+            }
+        }
+    }
+    ProviderCommandError::NonZeroExit
 }
 
 const MAX_PROVIDER_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -687,7 +737,7 @@ impl CliMergeVerifier {
             let response = self
                 .runner
                 .run(&pr)
-                .map_err(|_| MergeVerificationError::Unavailable)?;
+                .map_err(pipeline_command_error)?;
             let value: serde_json::Value = serde_json::from_str(&response)
                 .map_err(|_| MergeVerificationError::ProviderError)?;
             let observed_head = required_object(&value, "head")?;
@@ -727,7 +777,7 @@ impl CliMergeVerifier {
                 let response = self
                     .runner
                     .run(&command)
-                    .map_err(|_| MergeVerificationError::Unavailable)?;
+                    .map_err(pipeline_command_error)?;
                 let (headers, body) = response
                     .split_once("\r\n\r\n")
                     .or_else(|| response.split_once("\n\n"))
@@ -805,7 +855,7 @@ impl CliMergeVerifier {
         }
         verify_head()?;
         if self.resolver.resolve(&expected.workspace)? != Some(repository.clone()) {
-            return Err(MergeVerificationError::Unavailable);
+            return Err(MergeVerificationError::ProviderError);
         }
         Ok(PipelineObservation::Checks(PipelineEvidence {
             identity: PipelineIdentity {
@@ -848,7 +898,7 @@ impl CliMergeVerifier {
             let response = self
                 .runner
                 .run(&command)
-                .map_err(|_| MergeVerificationError::Unavailable)?;
+                .map_err(pipeline_command_error)?;
             let value: serde_json::Value = serde_json::from_str(&response)
                 .map_err(|_| MergeVerificationError::ProviderError)?;
             let source = required_u64(&value, "source_project_id")?;
@@ -886,7 +936,7 @@ impl CliMergeVerifier {
                     }
                 }
             }
-            if has_pipelines && latest.is_none() { return Err(MergeVerificationError::Unavailable); }
+            if has_pipelines && latest.is_none() { return Err(MergeVerificationError::ProviderError); }
             Ok(latest)
         };
         let latest = find_latest()?;
@@ -924,10 +974,10 @@ impl CliMergeVerifier {
                 });
             }
         }
-        if find_latest()? != latest { return Err(MergeVerificationError::Unavailable); }
+        if find_latest()? != latest { return Err(MergeVerificationError::ProviderError); }
         verify_head()?;
         if self.resolver.resolve(&expected.workspace)? != Some(repository.clone()) {
-            return Err(MergeVerificationError::Unavailable);
+            return Err(MergeVerificationError::ProviderError);
         }
         Ok(PipelineObservation::Checks(PipelineEvidence {
             identity: PipelineIdentity {
@@ -1110,7 +1160,7 @@ fn gitlab_pages(
         };
         let response = runner
             .run(&command)
-            .map_err(|_| MergeVerificationError::Unavailable)?;
+            .map_err(pipeline_command_error)?;
         let (headers, body) = response
             .split_once("\r\n\r\n")
             .or_else(|| response.split_once("\n\n"))
@@ -1401,9 +1451,14 @@ where
 
 impl MergeVerifier for CliMergeVerifier {
     fn pipeline(&self, expected: &ExpectedPullRequest, head: &str) -> PipelineObservation {
-        match expected.provider {
-            HostingProvider::GitHub => self.github_pipeline(expected, head),
-            HostingProvider::GitLab => self.gitlab_pipeline(expected, head),
+        let result = match expected.provider {
+            HostingProvider::GitHub => self.github_pipeline_inner(expected, head),
+            HostingProvider::GitLab => self.gitlab_pipeline_inner(expected, head),
+        };
+        match result {
+            Ok(observation) => observation,
+            Err(MergeVerificationError::Unavailable) => PipelineObservation::Unavailable,
+            Err(MergeVerificationError::ProviderError) => PipelineObservation::Invalid,
         }
     }
 
@@ -1899,8 +1954,39 @@ mod adapter_tests {
     }
 
     #[test]
+    fn provider_failures_only_retry_recognized_transient_diagnostics() {
+        use super::{classify_provider_failure, pipeline_command_error, MergeVerificationError};
+        for message in [
+            "error connecting to api: connection reset by peer",
+            "dial tcp: lookup example.test: no such host",
+            "HTTP 500: internal server error",
+            "HTTP 502: bad gateway",
+            "HTTP 503: service unavailable",
+            "HTTP 504: gateway timeout",
+        ] {
+            let error = classify_provider_failure(message.as_bytes());
+            assert_eq!(error, ProviderCommandError::TransientFailure);
+            assert_eq!(pipeline_command_error(error), MergeVerificationError::Unavailable);
+        }
+        for message in [
+            "HTTP 401: authentication required",
+            "HTTP 403: forbidden",
+            "authentication failed: HTTP 503",
+            "HTTP 404: not found",
+            "unexpected provider error",
+            "",
+        ] {
+            let error = classify_provider_failure(message.as_bytes());
+            assert_eq!(error, ProviderCommandError::NonZeroExit);
+            assert_eq!(pipeline_command_error(error), MergeVerificationError::ProviderError);
+        }
+        assert_eq!(classify_provider_failure(&[0xff]), ProviderCommandError::InvalidOutput);
+        assert_eq!(classify_provider_failure(&vec![b'x'; super::MAX_PROVIDER_RESPONSE_BYTES + 1]), ProviderCommandError::OutputTooLarge);
+    }
+
+    #[test]
     fn github_pipeline_reads_both_sources_and_fails_closed() {
-        use jgt_core::pipeline::{PipelineIdentity, PipelineOutcome, aggregate};
+        use jgt_core::pipeline::{PipelineIdentity, PipelineObservation, PipelineOutcome, aggregate};
         use std::collections::VecDeque;
 
         struct SequenceRunner(Mutex<VecDeque<Result<String, ProviderCommandError>>>);
@@ -2007,6 +2093,20 @@ mod adapter_tests {
             ProviderCommandError::NonZeroExit,
         ] {
             assert_eq!(run(vec![Err(error)]), PipelineOutcome::Unavailable);
+        }
+        for (response, expected_observation) in [
+            (Err(ProviderCommandError::TimedOut), PipelineObservation::Unavailable),
+            (Err(ProviderCommandError::TransientFailure), PipelineObservation::Unavailable),
+            (Err(ProviderCommandError::NonZeroExit), PipelineObservation::Invalid),
+            (Ok(pr.replace(&head, &"b".repeat(40))), PipelineObservation::Invalid),
+        ] {
+            let resolver = StaticResolver {
+                workspace: "/trusted/workspace".into(),
+                repository: Ok(Some(trusted(HostingProvider::GitHub, "acme/project"))),
+                requests: Mutex::new(vec![]),
+            };
+            let cli = CliMergeVerifier::new(Arc::new(resolver), Arc::new(SequenceRunner(Mutex::new(vec![response].into()))));
+            assert_eq!(cli.pipeline(&expected("acme/project"), &head), expected_observation);
         }
     }
 
@@ -3506,40 +3606,47 @@ impl Hub {
         id: &str,
         workspace: Option<&str>,
     ) -> (PipelineOutcome, Option<String>) {
-        let observe = || -> Option<(PipelineOutcome, Option<String>)> {
-            let task = self.task(id, workspace).ok()?;
-            if self
-                .config()
-                .team
-                .team_type_in(&self.data_dir, Path::new(&task.workspace))
-                != jgt_core::config::TeamType::Independent
-            {
-                return None;
-            }
-            let binding = self.db.board(|b| b.task_merge_binding(&task.id)).ok()??;
-            let verifier = self
-                .merge_verifier
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let result = observe_bound_pipeline(verifier.as_ref(), &task, &binding, || {
-                self.db
-                    .board(|b| -> rusqlite::Result<_> {
-                        Ok((b.task(&task.id)?, b.task_merge_binding(&task.id)?))
-                    })
-                    .ok()
-            })?;
-            if self
-                .config()
-                .team
-                .team_type_in(&self.data_dir, Path::new(&task.workspace))
-                != jgt_core::config::TeamType::Independent
-            {
-                return None;
-            }
-            Some(result)
-        };
-        observe().unwrap_or((PipelineOutcome::Unavailable, None))
+        self.task_pipeline_diagnostic(id, workspace).unwrap_or((PipelineOutcome::Unavailable, None))
+    }
+
+    pub(crate) fn task_pipeline_diagnostic(
+        &self,
+        id: &str,
+        workspace: Option<&str>,
+    ) -> Result<(PipelineOutcome, Option<String>), &'static str> {
+        let task = self.task(id, workspace).map_err(|_| "task is unavailable; check the task and workspace")?;
+        if self
+            .config()
+            .team
+            .team_type_in(&self.data_dir, Path::new(&task.workspace))
+            != jgt_core::config::TeamType::Independent
+        {
+            return Err("pipeline observation requires an independent team");
+        }
+        let binding = self.db.board(|b| b.task_merge_binding(&task.id))
+            .map_err(|_| "task binding is unavailable")?
+            .ok_or("task has no merge binding; complete the review and routing gates")?;
+        let verifier = self
+            .merge_verifier
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let result = observe_bound_pipeline_diagnostic(verifier.as_ref(), &task, &binding, || {
+            self.db
+                .board(|b| -> rusqlite::Result<_> {
+                    Ok((b.task(&task.id)?, b.task_merge_binding(&task.id)?))
+                })
+                .ok()
+        })?;
+        if self
+            .config()
+            .team
+            .team_type_in(&self.data_dir, Path::new(&task.workspace))
+            != jgt_core::config::TeamType::Independent
+        {
+            return Err("team mode changed during pipeline observation");
+        }
+        Ok(result)
     }
 }
 
@@ -3603,22 +3710,33 @@ fn observe_bound_pipeline(
     binding: &TaskMergeBinding,
     current: impl FnOnce() -> Option<(Option<Task>, Option<TaskMergeBinding>)>,
 ) -> Option<(PipelineOutcome, Option<String>)> {
-    single_repository_workspace(task).ok()?;
+    observe_bound_pipeline_diagnostic(verifier, task, binding, current).ok()
+}
+
+fn observe_bound_pipeline_diagnostic(
+    verifier: &dyn MergeVerifier,
+    task: &Task,
+    binding: &TaskMergeBinding,
+    current: impl FnOnce() -> Option<(Option<Task>, Option<TaskMergeBinding>)>,
+) -> Result<(PipelineOutcome, Option<String>), &'static str> {
+    single_repository_workspace(task).map_err(|_| "task repository mapping is ambiguous")?;
     if !binding_matches_task(binding, task) {
-        return None;
+        return Err("task identity does not match its merge binding");
     }
-    let (branch, head) = task_worktree_head(task)?;
+    let (branch, head) = task_worktree_head(task).ok_or("task worktree branch or HEAD is unavailable")?;
     if branch != binding.branch {
-        return None;
+        return Err("task worktree branch does not match its merge binding");
     }
     // A passing pipeline for a different tree must not authorize a merge.
-    let tested_tree = binding.reviewed_tree.as_ref()?;
+    let tested_tree = binding.reviewed_tree.as_ref().ok_or("reviewed tree is missing from the merge binding")?;
     if task_worktree_head_tree(task).as_ref() != Some(tested_tree) {
-        return None;
+        return Err("task HEAD tree does not match the reviewed tree");
     }
-    let number = task.pr_url.as_deref().and_then(pr_number_from_url)?;
-    let repository = verifier.trusted_repository(&task.workspace).ok()??;
-    repository.validate_identity().ok()?;
+    let number = task.pr_url.as_deref().and_then(pr_number_from_url).ok_or("record a valid task PR link before observing the pipeline")?;
+    let repository = verifier.trusted_repository(&task.workspace)
+        .map_err(|_| "trusted repository identity is unavailable")?
+        .ok_or("trusted repository identity is missing")?;
+    repository.validate_identity().map_err(|_| "trusted repository identity is invalid")?;
     let expected = ExpectedPullRequest {
         task_id: task.id.clone(),
         task_updated_at: task.updated_at,
@@ -3641,20 +3759,30 @@ fn observe_bound_pipeline(
         head: head.clone(),
     };
     let observation = verifier.pipeline(&expected, &head);
-    let (current_task, current_binding) = current()?;
+    let (current_task, current_binding) = current().ok_or("task binding could not be rechecked")?;
     if current_task.as_ref() != Some(task)
         || current_binding.as_ref() != Some(binding)
         || task_worktree_head(task) != Some((expected.branch.clone(), head))
         || task_worktree_head_tree(task).as_ref() != Some(tested_tree)
-        || verifier.trusted_repository(&task.workspace).ok()? != Some(repository)
+        || verifier.trusted_repository(&task.workspace).map_err(|_| "trusted repository identity could not be rechecked")? != Some(repository)
         || single_repository_workspace(task).is_err()
     {
-        return None;
+        return Err("task, binding, worktree HEAD, reviewed tree, or repository changed during observation");
+    }
+    if matches!(observation, PipelineObservation::Invalid) {
+        return Err("provider observation is invalid or mismatched; check PR identity, head, provider access and authentication");
+    }
+    if let PipelineObservation::Checks(evidence) = &observation {
+        if evidence.identity != identity || !evidence.complete || !evidence.fresh
+            || evidence.checks.iter().any(|check| check.head != identity.head || check.name.trim().is_empty() || check.state == CheckState::Unknown)
+        {
+            return Err("provider pipeline evidence is stale, incomplete, or mismatched; check the PR and head");
+        }
     }
     let outcome = aggregate(&identity, observation);
     let observed_head = (!matches!(outcome, PipelineOutcome::Unavailable | PipelineOutcome::Timeout))
         .then_some(identity.head);
-    Some((outcome, observed_head))
+    Ok((outcome, observed_head))
 }
 
 #[cfg(test)]
@@ -3798,6 +3926,38 @@ mod task_pipeline_tests {
             unavailable: false,
             during: Mutex::new(None),
         }
+    }
+    #[test]
+    fn pipeline_handoff_requires_recorded_pr_before_observation() {
+        let (_dir, mut task, binding) = fixture();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = calls.clone();
+        let p = provider(Some(CheckState::Passed));
+        *p.during.lock().unwrap() = Some(Box::new(move || {
+            observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let url = task.pr_url.take().unwrap();
+        assert_eq!(observe_bound_pipeline(&p, &task, &binding, || Some((Some(task.clone()), Some(binding.clone())))), None);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        task.pr_url = Some(url);
+        assert_eq!(observe_bound_pipeline(&p, &task, &binding, || Some((Some(task.clone()), Some(binding.clone())))).unwrap().0, PipelineOutcome::Passed);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+    #[test]
+    fn pipeline_diagnostics_distinguish_stale_tree_and_transient_provider_failure() {
+        let (_dir, task, binding) = fixture();
+        let current = || Some((Some(task.clone()), Some(binding.clone())));
+        let mut unavailable = provider(None);
+        unavailable.unavailable = true;
+        assert_eq!(observe_bound_pipeline_diagnostic(&unavailable, &task, &binding, current).unwrap().0, PipelineOutcome::Unavailable);
+        let mut stale = binding.clone();
+        stale.reviewed_tree = Some("b".repeat(40));
+        let reason = observe_bound_pipeline_diagnostic(&provider(None), &task, &stale, current).unwrap_err();
+        assert!(reason.contains("reviewed tree"));
+        let mut wrong = binding.clone();
+        wrong.branch = "other".into();
+        let reason = observe_bound_pipeline_diagnostic(&provider(None), &task, &wrong, current).unwrap_err();
+        assert!(reason.contains("branch"));
     }
     #[test]
     fn task_pipeline_preserves_provider_outcomes() {

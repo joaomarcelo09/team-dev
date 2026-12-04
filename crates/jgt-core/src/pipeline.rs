@@ -59,6 +59,7 @@ pub enum PipelineObservation {
     Checks(PipelineEvidence),
     Unavailable,
     Timeout,
+    Invalid,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,7 +107,7 @@ pub fn aggregate(expected: &PipelineIdentity, observation: PipelineObservation) 
         return PipelineOutcome::Unavailable;
     }
     let evidence = match observation {
-        PipelineObservation::Unavailable => return PipelineOutcome::Unavailable,
+        PipelineObservation::Unavailable | PipelineObservation::Invalid => return PipelineOutcome::Unavailable,
         PipelineObservation::Timeout => return PipelineOutcome::Timeout,
         PipelineObservation::Checks(evidence) => evidence,
     };

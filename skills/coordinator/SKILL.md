@@ -215,8 +215,7 @@ Start a fresh coder on the same task and worktree with the report path. Do not s
 CI analysis. Once the coder completes the fix, save
 the fix snapshot with `jg-team-dev snapshot --task JGT-n`. Move to Done to route back to To merge;
 run the returned commit/push steps with the Git-coder, which polls CI again. Do not count a CI
-failure, Git-coder return, pending check or timeout as a reviewer round. On timeout keep waiting;
-on unavailable/stale evidence stop and report it. Never merge until the matching CI passes or no
+failure, Git-coder return, pending check or timeout as a reviewer round. Follow the bounded handoff, retry and diagnosis procedure in `git.md`; persistent unavailable or stale evidence blocks merge. Never merge until the matching CI passes or no
 checks are confirmed. The report may state that a raw log excerpt is unavailable.
 
 - **A queue message is the request**: `[jg-team-dev] Task JGT-n "…" is on the queue`. Take

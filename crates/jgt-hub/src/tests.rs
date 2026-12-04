@@ -7087,7 +7087,6 @@ mod board {
         git(&["update-ref", &format!("{prefix}/000001/rounds/000001-000001/end"), &initial_tree]);
         let mut patch = PatchTaskRequest::new(team.coordinator());
         patch.run_id = Some("ci-test-run".into());
-        patch.pr_url = Some(Some("https://example.test/org/project/pull/42".into()));
         team.hub.patch_task(&working.id, None, &patch).unwrap();
         let reviewed = team.pass(&working, ReviewDecision::Approved, vec![]);
         let mut task = team.mv_full(&reviewed, Done).unwrap().task;
@@ -7095,6 +7094,14 @@ mod board {
         let original_reviews = task.completed_review_rounds;
         let verifier = std::sync::Arc::new(FakeMergeVerifier::new(&team.ws, Ok(Some("org/project".into())), Ok(None)));
         team.hub.set_merge_verifier_for_test(verifier.clone());
+        let missing_link = team.hub.task_pipeline_diagnostic(&task.id, None).unwrap_err();
+        assert!(missing_link.contains("record a valid task PR link"), "{missing_link}");
+        assert!(team.mv_full(&task, Done).is_err());
+        assert_eq!(team.get(&task).status, ToMerge);
+        let mut patch = PatchTaskRequest::new(team.coordinator());
+        patch.pr_url = Some(Some("https://example.test/org/project/pull/42".into()));
+        task = team.hub.patch_task(&task.id, None, &patch).unwrap();
+        assert_eq!(team.get(&task).pr_url, task.pr_url);
         let first_head = git(&["rev-parse", "HEAD"]);
         let first_report = format!(".team/runs/ci-test-run/worker-results/ci-failure-{}-{first_head}-0.md", task.key);
         *verifier.pipeline_state.lock().unwrap() = Some(CheckState::Pending);
@@ -7129,6 +7136,10 @@ mod board {
             assert_eq!(&moved.git_steps[..2], &["commit", "push"]);
             assert_eq!(team.hub.db.board(|b| b.task_merge_binding(&task.id)).unwrap().unwrap().reviewed_tree.as_deref(), Some(updated_tree.as_str()));
             git(&["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", &format!("ci fix {fix}")]);
+            assert!(jgt_core::commit_plan::commit_plan(&worktree, &task.key).is_err());
+            let (_, verified) = jgt_core::commit_plan::verify_committed_plan(&worktree, &task.key).unwrap();
+            assert_eq!(verified.len(), 1);
+            assert_eq!(verified[0].tree, updated_tree);
             task = team.get(&task);
         }
         *verifier.pipeline_state.lock().unwrap() = Some(CheckState::Passed);
@@ -7151,7 +7162,38 @@ mod board {
         }).unwrap();
         assert!(matches!(team.hub.task_pipeline_observation(&task.id, None).0, PipelineOutcome::Unavailable));
         let response: TaskPipelineResponse = client.get(&path).await.unwrap();
-        assert_eq!(response, TaskPipelineResponse::Unavailable);
+        assert!(matches!(response, TaskPipelineResponse::Blocked { reason } if reason.contains("reviewed tree")));
+        let reviewed_tree = git(&["rev-parse", "HEAD^{tree}"]);
+        team.hub.db.board::<_, rusqlite::Error>(|b| {
+            b.c.execute("UPDATE task_merge_bindings SET reviewed_tree = ?2 WHERE task_id = ?1", rusqlite::params![task.id, reviewed_tree])?;
+            Ok(())
+        }).unwrap();
+        let response: TaskPipelineResponse = client.get(&path).await.unwrap();
+        assert_eq!(response, TaskPipelineResponse::Passed { head: Some(git(&["rev-parse", "HEAD"])) });
+        assert!(team.mv_full(&task, Done).is_err());
+        assert_eq!(team.get(&task).status, ToMerge);
+        let mut expected = expected_merge_identity(&team, &task);
+        expected.branch = "ci-task".into();
+        let merged = std::sync::Arc::new(FakeMergeVerifier::new(
+            &team.ws, Ok(Some(expected.repository.clone())),
+            Ok(Some(PullRequestVerification { verified_for: expected.clone(), pull_request: observed_merge(&expected) })),
+        ));
+        *merged.tree.lock().unwrap() = Some(ReviewedTree::new(&reviewed_tree).unwrap());
+        team.hub.set_merge_verifier_for_test(merged);
+        std::fs::write(worktree.join("unreviewed.txt"), "do not remove").unwrap();
+        let dirty_remove = Command::new("git").arg("-C").arg(&folder)
+            .args(["worktree", "remove"]).arg(&worktree).output().unwrap();
+        assert!(!dirty_remove.status.success());
+        assert!(worktree.join("unreviewed.txt").exists());
+        std::fs::remove_file(worktree.join("unreviewed.txt")).unwrap();
+        let branch_delete = Command::new("git").arg("-C").arg(&folder)
+            .args(["branch", "-d", "ci-task"]).output().unwrap();
+        assert!(!branch_delete.status.success());
+        assert!(worktree.exists());
+        assert_eq!(team.mv_full(&task, Done).unwrap().task.status, Done);
+        assert!(worktree.exists());
+        assert!(Command::new("git").arg("-C").arg(&folder)
+            .args(["show-ref", "--verify", "--quiet", "refs/heads/ci-task"]).status().unwrap().success());
         server.abort();
         let _ = std::fs::remove_dir_all(folder);
     }
@@ -7370,7 +7412,10 @@ mod board {
         t.hub.db.board(|b| b.remember_pr(&task.id, expected.number)).unwrap();
         assert!(conflict(t.mv_full(&task, Done)).contains("earlier task cycle"));
         t.hub.db.board(|b| b.c.execute("DELETE FROM task_used_prs WHERE task_id = ?1", [&task.id]).map(|_| ())).unwrap();
+        let deferred_worktree = folder.join(".team/worktrees").join(task.key.to_lowercase());
+        std::fs::create_dir_all(&deferred_worktree).unwrap();
         assert_eq!(t.mv_full(&task, Done).unwrap().task.status, Done);
+        assert!(deferred_worktree.exists());
         let _ = std::fs::remove_dir_all(folder);
     }
 
@@ -7467,6 +7512,26 @@ mod board {
             assert_eq!(t.events(task), events);
         }
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn default_team_requires_approval_at_each_disabled_git_step() {
+        let t = team();
+        t.set_git_switches(false, false, false, false);
+        let task = t.working("approval flow");
+        let reviewed = t.pass(&task, ReviewDecision::Approved, vec![]);
+        let routed = t.mv_full(&reviewed, Done).unwrap();
+        assert_eq!(routed.task.status, ToCommit);
+        assert!(routed.git_steps.is_empty());
+        let mut task = routed.task;
+        for (next, step) in [(ToPush, "commit"), (ToOpenPr, "push"), (ToMerge, "open_pr"), (Done, "merge_pr")] {
+            assert!(t.mv(&task, next).is_err());
+            assert_eq!(t.get(&task).status, task.status);
+            let approved = t.mv_with_reason(&task, Done, &format!("user approved {step}")).unwrap();
+            assert_eq!(approved.task.status, next);
+            assert_eq!(approved.git_steps, [step]);
+            task = approved.task;
+        }
     }
 
     #[test]
