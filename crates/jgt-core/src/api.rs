@@ -392,6 +392,24 @@ pub struct ReviewResultInput {
     pub worker: String,
     #[serde(default)]
     pub findings: Vec<FindingInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ReviewScope>,
+}
+
+/// A commit boundary reported by the Coordinator.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewBoundaryRequest {
+    pub actor: ActorRequest,
+    pub boundary: crate::ReviewBoundary,
+}
+
+/// The current cycle and its boundary for a requested round.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewBoundaryResponse {
+    pub task_id: String,
+    pub branch: String,
+    pub cycle: i64,
+    pub boundary: Option<crate::ReviewBoundary>,
 }
 
 /// Records the test or the review of the current pass.

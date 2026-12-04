@@ -90,6 +90,7 @@ fn shared_routes(hub: SharedHub) -> Router {
         .route("/v1/tasks/{id}", get(get_task).patch(patch_task).delete(delete_task))
         .route("/v1/tasks/{id}/move", post(move_task))
         .route("/v1/tasks/{id}/results", post(task_results))
+        .route("/v1/tasks/{id}/review-boundary", get(get_review_boundary).post(set_review_boundary))
         .route("/v1/tasks/{id}/events", get(task_events).post(task_event))
         .route("/v1/ui/presence", post(presence))
         .route("/v1/ui/focus", post(focus))
@@ -508,6 +509,40 @@ async fn move_task(
 ) -> ApiResult<MoveResponse> {
     check_actor(&hub, session, &req.actor)?;
     Ok(Json(hub.move_task(&id, q.workspace.as_deref(), &req)?))
+}
+
+#[derive(Deserialize)]
+struct BoundaryQuery {
+    workspace: Option<String>,
+    round: i64,
+}
+
+async fn get_review_boundary(
+    State(hub): State<SharedHub>, Path(id): Path<String>, Query(q): Query<BoundaryQuery>,
+) -> ApiResult<ReviewBoundaryResponse> {
+    if q.round < 1 {
+        return Err(HubError::BadRequest("round must be positive".into()));
+    }
+    let task = hub.task(&id, q.workspace.as_deref())?;
+    let branch = hub.config().git.branch_name(&task.key, &task.title);
+    let (cycle, boundary) = hub.review_boundary(&id, q.workspace.as_deref(), q.round)?;
+    Ok(Json(ReviewBoundaryResponse { task_id: task.id, branch, cycle, boundary }))
+}
+
+async fn set_review_boundary(
+    State(hub): State<SharedHub>, session: RequestSession, Path(id): Path<String>,
+    Query(q): Query<TaskQuery>, Json(req): Json<ReviewBoundaryRequest>,
+) -> ApiResult<ReviewBoundaryResponse> {
+    let task = hub.task(&id, q.workspace.as_deref())?;
+    if jgt_core::sandbox::is_independent_in(hub.data_dir(), std::path::Path::new(&task.workspace))
+        && !session.as_ref().is_some_and(|Extension(s)| s.is_coordinator()) {
+        return Err(denied());
+    }
+    check_actor(&hub, session, &req.actor)?;
+    hub.record_review_boundary(&id, q.workspace.as_deref(), &req.actor, &req.boundary)?;
+    let (cycle, boundary) = hub.review_boundary(&id, q.workspace.as_deref(), req.boundary.round)?;
+    let branch = hub.config().git.branch_name(&task.key, &task.title);
+    Ok(Json(ReviewBoundaryResponse { task_id: task.id, branch, cycle, boundary }))
 }
 
 async fn task_results(

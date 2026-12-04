@@ -600,6 +600,16 @@ pub fn review_skip_reason(reason: Option<&str>) -> Option<&str> {
     Some(reason[REVIEW_SKIPPED.len()..].trim()).filter(|why| !why.is_empty())
 }
 
+/// A completed review's task-branch commit, scoped to one task cycle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewBoundary {
+    pub task_id: String,
+    pub cycle: i64,
+    pub round: i64,
+    pub branch: String,
+    pub commit_id: String,
+}
+
 /// A card on a workspace's Board.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepositoryPrMetadata {
@@ -632,6 +642,9 @@ pub struct Task {
     pub waiting: Option<Waiting>,
     /// Fix rounds so far: Review → Working and Testing → Working returns.
     pub review_rounds: i64,
+    /// Distinct accepted reviews in the current task cycle, excluding test returns.
+    #[serde(default)]
+    pub completed_review_rounds: i64,
     /// Verifications allowed before moving to Done (2).
     pub round_limit: i64,
     /// The test of the current pass (cleared when the task enters Testing).
@@ -640,6 +653,9 @@ pub struct Task {
     /// The review of the current pass (cleared when the task enters Review).
     #[serde(default)]
     pub review_result: Option<ReviewResult>,
+    /// Up to the three most recent completed reviews in the current task cycle.
+    #[serde(default)]
+    pub review_history: Vec<ReviewResult>,
     /// Untrusted PR link shown on the card; it does not verify merge state.
     #[serde(default)]
     pub pr_url: Option<String>,
@@ -703,9 +719,11 @@ impl Task {
             priority: TaskPriority::Normal,
             waiting: None,
             review_rounds: 0,
+            completed_review_rounds: 0,
             round_limit: ROUND_LIMIT,
             test_result: None,
             review_result: None,
+            review_history: Vec::new(),
             pr_url: None,
             pipeline_status: PipelineStatus::Unknown,
             repository_prs: Default::default(),
@@ -748,6 +766,23 @@ pub struct TestResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewScopeKind {
+    Full,
+    Limited,
+    FixOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewScope {
+    pub kind: ReviewScopeKind,
+    #[serde(default)]
+    pub reviewed: String,
+    #[serde(default)]
+    pub limitations: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReviewResult {
     pub decision: ReviewDecision,
     /// Which review this is (1 = the first), set by the hub.
@@ -756,6 +791,8 @@ pub struct ReviewResult {
     pub worker: String,
     #[serde(default)]
     pub findings: Vec<Finding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ReviewScope>,
     pub at: i64,
 }
 
@@ -1041,6 +1078,7 @@ mod tests {
         assert_eq!(f(true, "other").level(), Severity::Critical);
         assert_eq!(f(false, "high").level(), Severity::High);
         let review = |findings| ReviewResult {
+            scope: None,
             decision: ReviewDecision::Approved,
             round: 1,
             worker: "w".into(),
@@ -1049,6 +1087,31 @@ mod tests {
         };
         assert!(!review(vec![f(false, "low")]).has_blocking());
         assert!(review(vec![f(false, "low"), f(false, "high")]).has_blocking());
+    }
+
+    #[test]
+    fn review_scope_reads_legacy_and_full_results() {
+        let legacy = r#"{"decision":"approved","round":1,"worker":"w","findings":[],"at":1}"#;
+        let result: ReviewResult = serde_json::from_str(legacy).unwrap();
+        assert_eq!(result.scope, None);
+        assert!(serde_json::to_value(&result).unwrap().get("scope").is_none());
+        let full = ReviewScope {
+            kind: ReviewScopeKind::Full,
+            reviewed: "entire diff".into(),
+            limitations: "".into(),
+        };
+        let mut result = result;
+        result.scope = Some(full);
+        assert_eq!(
+            serde_json::from_str::<ReviewResult>(&serde_json::to_string(&result).unwrap()).unwrap(),
+            result
+        );
+    }
+
+    #[test]
+    fn review_boundary_round_trips() {
+        let boundary = ReviewBoundary { task_id: "t1".into(), cycle: 1, round: 2, branch: "task/jgt-1".into(), commit_id: "a".repeat(40) };
+        assert_eq!(serde_json::from_str::<ReviewBoundary>(&serde_json::to_string(&boundary).unwrap()).unwrap(), boundary);
     }
 
     #[test]

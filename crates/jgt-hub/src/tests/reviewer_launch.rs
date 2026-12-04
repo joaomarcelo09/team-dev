@@ -292,6 +292,7 @@ async fn launch_flow(host: bool) {
         },
         test: None,
         review: Some(ReviewResultInput {
+            scope: None,
             decision: jgt_core::ReviewDecision::Approved,
             worker: worker.id.clone(),
             findings: vec![],
@@ -353,7 +354,7 @@ async fn launch_flow(host: bool) {
         coord_client
             .post::<_, Task>(&results, &report)
             .await
-            .is_err()
+            .is_ok()
     );
     hub.end(
         &worker.id,

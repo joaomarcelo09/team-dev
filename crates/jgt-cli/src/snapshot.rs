@@ -29,6 +29,9 @@ pub struct SnapshotArgs {
     /// Print the diff of the worktree since the newest snapshot instead of saving one.
     #[arg(long)]
     pub diff: bool,
+    /// With --diff: compare against this full task-branch commit ID.
+    #[arg(long, requires = "diff")]
+    pub base_commit: Option<String>,
     /// Start or resume the current coding round's immutable boundary.
     #[arg(long, conflicts_with_all = ["diff", "plan"])]
     pub begin: bool,
@@ -411,6 +414,66 @@ pub(crate) fn diff(dir: &Path, key: &str, stat: bool) -> Result<String> {
     git(dir, None, &args)
 }
 
+fn commit_diff(dir: &Path, base: &str, stat: bool) -> Result<String> {
+    let format = git(dir, None, &["rev-parse", "--show-object-format"])?;
+    let length = match format.as_str() {
+        "sha1" => 40,
+        "sha256" => 64,
+        _ => bail!("unsupported Git object format {format}"),
+    };
+    if base.len() != length || !base.bytes().all(|c| c.is_ascii_hexdigit()) {
+        bail!("review boundary must be a full {length}-character commit ID");
+    }
+    let kind = git(dir, None, &["cat-file", "-t", base])
+        .context("review boundary does not exist in this repository")?;
+    if kind != "commit" {
+        bail!("review boundary is not a commit");
+    }
+    git(dir, None, &["merge-base", "--is-ancestor", base, "HEAD"])
+        .context("review boundary is not reachable from the current task branch")?;
+    let now = tree(dir)?;
+    let mut args = vec!["diff"];
+    if stat {
+        args.push("--stat");
+    }
+    args.extend([base, now.as_str()]);
+    git(dir, None, &args)
+}
+
+fn review_repository(workspace: &Path, task_dir: &Path, dir: &Path) -> Result<PathBuf> {
+    let expected = repositories(workspace, task_dir)?;
+    let dir = dir
+        .canonicalize()
+        .context("review worktree does not exist")?;
+    if !expected.contains(&dir) {
+        bail!(
+            "review worktree does not match the task and repository; select one task repository explicitly"
+        );
+    }
+    if let Some(source) = crate::worktree::repo_root(workspace) {
+        let common = |path: &Path| -> Result<PathBuf> {
+            Ok(PathBuf::from(git(
+                path,
+                None,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )?)
+            .canonicalize()?)
+        };
+        if common(&source)? != common(&dir)? {
+            bail!("review worktree belongs to a different repository");
+        }
+    }
+    let name = task_dir
+        .file_name()
+        .context("task worktree name")?
+        .to_string_lossy();
+    let branch = git(&dir, None, &["branch", "--show-current"])?;
+    if branch != format!("{}{name}", crate::worktree::BRANCH_PREFIX) {
+        bail!("review worktree is not on the expected task branch");
+    }
+    Ok(dir)
+}
+
 /// The task cycle used to correlate an immutable boundary with the Board.
 pub(crate) fn checked_round(task: &Task) -> i64 {
     task.round().0
@@ -493,6 +556,20 @@ pub async fn run(args: SnapshotArgs) -> Result<()> {
     if !dir.is_dir() {
         bail!("{} does not exist; pass --worktree", dir.display());
     }
+    if let Some(base) = &args.base_commit {
+        let task_dir = task_worktree(Path::new(&board.workspace), task.as_ref(), &key);
+        let repo = review_repository(Path::new(&board.workspace), &task_dir, &dir)?;
+        let text = commit_diff(&repo, base, args.stat)?;
+        println!(
+            "{}",
+            if text.is_empty() {
+                "No changes since the review boundary."
+            } else {
+                &text
+            }
+        );
+        return Ok(());
+    }
     let repos = repositories(Path::new(&board.workspace), &dir)?;
     let multi = repos.len() > 1 || repos.first() != Some(&dir.canonicalize()?);
     for repo in &repos {
@@ -560,7 +637,7 @@ fn run_repo(
         save(dir, key, round)?
     };
     println!(
-        "Saved {name}. The next round reviews only `jg-team-dev snapshot --task {key} --diff`."
+        "Saved {name}. Record the reviewed commit boundary before the next fix-only review."
     );
     Ok(())
 }
@@ -595,6 +672,82 @@ mod tests {
     }
 
     #[test]
+    fn review_commit_diff_includes_untracked_and_rejects_bad_boundaries() {
+        let dir = repo("review-diff");
+        std::fs::write(dir.join("tracked"), "base\n").unwrap();
+        commit(&dir, "base");
+        let base = git(&dir, None, &["rev-parse", "HEAD"]).unwrap();
+        assert!(commit_diff(&dir, &base, false).unwrap().is_empty());
+        sh(&dir, &["checkout", "-qb", "other"]);
+        std::fs::write(dir.join("tracked"), "other\n").unwrap();
+        commit(&dir, "other");
+        let other = git(&dir, None, &["rev-parse", "HEAD"]).unwrap();
+        sh(&dir, &["checkout", "-q", "task"]);
+        std::fs::write(dir.join("tracked"), "fix\n").unwrap();
+        std::fs::write(dir.join("new"), "new fix\n").unwrap();
+        let status = git(&dir, None, &["status", "--short"]).unwrap();
+        let diff = commit_diff(&dir, &base, false).unwrap();
+        assert!(diff.contains("+fix") && diff.contains("+new fix"));
+        let stat = commit_diff(&dir, &base, true).unwrap();
+        assert!(stat.contains("tracked") && stat.contains("new"));
+        assert_eq!(status, git(&dir, None, &["status", "--short"]).unwrap());
+        assert!(commit_diff(&dir, &base[..12], false).is_err());
+        assert!(commit_diff(&dir, &"0".repeat(base.len()), false).is_err());
+        assert!(commit_diff(&dir, &other, false).is_err());
+        let tree_id = git(&dir, None, &["rev-parse", "HEAD^{tree}"]).unwrap();
+        assert!(commit_diff(&dir, &tree_id, false).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reviewed_commit_boundary_starts_fix_only_epoch() {
+        let dir = repo("review-workflow");
+        std::fs::write(dir.join("file"), "base\n").unwrap();
+        commit(&dir, "base");
+        begin_round(&dir, "JGT-7", 1).unwrap();
+        std::fs::write(dir.join("file"), "base\ninitial task\n").unwrap();
+        save(&dir, "JGT-7", 1).unwrap();
+        // The first review has completed, but no commit boundary has been recorded yet.
+        let mut boundary: Option<jgt_core::ReviewBoundary> = None;
+        assert!(boundary.as_ref().is_none());
+        commit(&dir, "initial task");
+        let commit_id = git(&dir, None, &["rev-parse", "HEAD"]).unwrap();
+        boundary = Some(jgt_core::ReviewBoundary {
+            task_id: "task-id".into(), cycle: 1, round: 1,
+            branch: "task".into(), commit_id,
+        });
+        let recorded = serde_json::to_string(&boundary).unwrap();
+        let restored: Option<jgt_core::ReviewBoundary> = serde_json::from_str(&recorded).unwrap();
+        let recorded = restored.as_ref().unwrap();
+        assert_eq!(begin_round(&dir, "JGT-7", 2).unwrap(), 2);
+        std::fs::write(dir.join("file"), "base\ninitial task\nreview fix\n").unwrap();
+        let diff = commit_diff(&dir, &recorded.commit_id, false).unwrap();
+        assert!(diff.contains("+review fix"));
+        assert!(!diff.contains("+initial task"));
+        assert!(commit_diff(&dir, &"0".repeat(recorded.commit_id.len()), false).is_err());
+        save(&dir, "JGT-7", 2).unwrap();
+        let plan = commit_plan(&dir, "JGT-7").unwrap();
+        assert_eq!(plan.base_commit, recorded.commit_id);
+        assert_eq!(plan.rounds.len(), 1);
+        assert_eq!(plan.rounds[0].number, 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn review_repository_requires_matching_task_and_repository() {
+        let workspace = repo("review-workspace");
+        std::fs::write(workspace.join("file"), "base").unwrap();
+        commit(&workspace, "base");
+        let task = crate::worktree::ensure(&workspace, "jgt-7").unwrap();
+        let other = crate::worktree::ensure(&workspace, "jgt-8").unwrap();
+        assert!(review_repository(&workspace, &task, &task).is_ok());
+        assert!(review_repository(&workspace, &task, &other).is_err());
+        sh(&task, &["checkout", "-qb", "wrong"]);
+        assert!(review_repository(&workspace, &task, &task).is_err());
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[test]
     fn multi_repo_rounds_are_separate_and_missing_worktrees_fail_closed() {
         let workspace =
             std::env::temp_dir().join(format!("jgt-snapshot-multi-{}", std::process::id()));
@@ -610,6 +763,9 @@ mod tests {
         let container = crate::worktree::ensure(&workspace, "jgt-7").unwrap();
         let repos = repositories(&workspace, &container).unwrap();
         assert_eq!(repos.len(), 2);
+        assert!(review_repository(&workspace, &container, &container).is_err());
+        assert!(review_repository(&workspace, &container, &repos[0]).is_ok());
+        assert!(review_repository(&workspace, &container, &workspace.join("api")).is_err());
         for repo in &repos {
             begin_round(repo, "JGT-7", 1).unwrap();
         }

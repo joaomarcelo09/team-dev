@@ -10,7 +10,7 @@ use super::merge_verification::{
 use super::{Hub, HubError, HubResult};
 use crate::db::{Board, NewTask};
 use jgt_core::{
-    Actor, Finding, REVIEW_SKIPPED, ROUND_LIMIT, ReviewDecision, ReviewResult, Session, Severity,
+    Actor, Finding, REVIEW_SKIPPED, ROUND_LIMIT, ReviewBoundary, ReviewDecision, ReviewResult, Session, Severity,
     Task, TaskEvent, TaskEventKind, TaskPriority, TaskStatus, TestResult, TestStatus, WaitingKind,
     api::*, config::TeamType, follow_up_priority, now_ms, parse_task_key, review_skip_reason,
 };
@@ -393,17 +393,58 @@ impl Hub {
 
     /// A task by id, or by key (`JGT-12`) within `workspace`.
     pub fn task(&self, id: &str, workspace: Option<&str>) -> HubResult<Task> {
-        let found = match parse_task_key(id) {
-            Some(number) => {
-                let workspace = workspace.map(normalize_workspace).ok_or_else(|| {
-                    HubError::BadRequest(format!("pass the workspace to find {id}"))
-                })?;
-                self.db
-                    .board::<_, rusqlite::Error>(|b| b.task_by_key(&workspace, number))?
-            }
-            None => self.db.board::<_, rusqlite::Error>(|b| b.task(id))?,
+        let key = parse_task_key(id);
+        let workspace = if key.is_some() {
+            Some(workspace.map(normalize_workspace).ok_or_else(|| {
+                HubError::BadRequest(format!("pass the workspace to find {id}"))
+            })?)
+        } else {
+            None
         };
-        found.ok_or(HubError::NotFound("task"))
+        self.db.board(|b| {
+            let found = match key {
+                Some(number) => b.task_by_key(workspace.as_deref().unwrap(), number)?,
+                None => b.task(id)?,
+            };
+            found.ok_or(HubError::NotFound("task"))
+        })
+    }
+
+    /// Returns the current task cycle and a boundary recorded in that cycle, if any.
+    pub fn review_boundary(&self, id: &str, workspace: Option<&str>, round: i64) -> HubResult<(i64, Option<ReviewBoundary>)> {
+        let task = self.task(id, workspace)?;
+        self.db.board(|b| {
+            let cycle = b.review_cycle(&task.id)?;
+            Ok((cycle, b.review_boundary(&task.id, cycle, round)?))
+        })
+    }
+
+    /// Records a commit reported by the Coordinator for the latest completed review.
+    pub fn record_review_boundary(&self, id: &str, workspace: Option<&str>, actor: &ActorRequest, boundary: &ReviewBoundary) -> HubResult<()> {
+        let task = self.task(id, workspace)?;
+        if !matches!(self.writer(actor, &task.workspace)?, Actor::Coordinator { .. }) {
+            return Err(HubError::Forbidden("only the Coordinator can record a review boundary".into()));
+        }
+        if !matches!(boundary.commit_id.len(), 40 | 64) || !boundary.commit_id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+            return Err(HubError::BadRequest("commit ID must be a full lowercase hexadecimal object ID".into()));
+        }
+        self.db.board(|b| {
+            let task = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
+            let cycle = b.review_cycle(&task.id)?;
+            let branch = self.config().git.branch_name(&task.key, &task.title);
+            if boundary.task_id != task.id || boundary.cycle != cycle || boundary.branch != branch || boundary.round < 1 {
+                return Err(HubError::Conflict("boundary does not match the task, cycle, branch or review round".into()));
+            }
+            if let Some(existing) = b.review_boundary(&task.id, cycle, boundary.round)? {
+                return if existing == *boundary { Ok(()) } else { Err(HubError::Conflict("a different boundary is already recorded for this round".into())) };
+            }
+            if task.review_history.last().map(|review| review.round) != Some(boundary.round) {
+                return Err(HubError::Conflict("boundary requires the latest completed review round".into()));
+            }
+            b.c.execute("INSERT INTO task_review_boundaries (task_id, cycle, round, branch, commit_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![boundary.task_id, cycle, boundary.round, boundary.branch, boundary.commit_id])?;
+            Ok(())
+        })
     }
 
     pub fn tasks(&self, workspace: &str, include_archived: bool) -> HubResult<Vec<Task>> {
@@ -757,7 +798,7 @@ impl Hub {
         let Some(review) = &task.review_result else {
             return Err(format!("{} needs a review of this pass (K6)", to.label()));
         };
-        if review.decision == ReviewDecision::Changes {
+        if review.decision == ReviewDecision::Changes && task.completed_review_rounds < 3 {
             return Err(
                 "the reviewer requested changes: the card stays in Review until the user decides"
                     .into(),
@@ -1054,7 +1095,7 @@ impl Hub {
             .filter(|r| !r.is_empty());
         let mut changes = Changes::default();
         let mut queued = false;
-        let mut follow_up_task = None;
+        let mut follow_up_tasks = Vec::new();
         let mut git_steps = Vec::new();
         let mut bound_branch = None;
         let mut from_status = task.status;
@@ -1250,6 +1291,15 @@ impl Hub {
             if let Some(why) = &gate_skipped {
                 meta["gate_skipped"] = json!(why);
             }
+            if from == TaskStatus::Review && to.is_past_review()
+                && task.completed_review_rounds >= 3
+                && task.review_result.as_ref().is_some_and(|r| r.decision == ReviewDecision::Changes)
+                && gate_skipped.is_none()
+            {
+                meta["review_pass_rule"] = json!("three_completed_reviews");
+                meta["original_review_decision"] = json!(ReviewDecision::Changes);
+                meta["completed_review_rounds"] = json!(task.completed_review_rounds);
+            }
             // The review is skipped by the move itself (Testing past Review), whatever an earlier
             // review left on the card; a later move past Review inherits it from the entering move.
             review_skipped = if from == TaskStatus::Testing && to.is_past_review() {
@@ -1267,7 +1317,7 @@ impl Hub {
             }
             changes.log(b, &task.id, TaskEventKind::Moved, &actor, &body, meta)?;
             if !from.is_past_review() && to.is_past_review() {
-                follow_up_task = self.follow_up(b, &task, &mut changes)?;
+                follow_up_tasks = self.follow_up(b, &task, &mut changes)?;
             }
             Ok(())
         });
@@ -1285,12 +1335,13 @@ impl Hub {
             .map(|b| format!(" Branch: {b}."))
             .unwrap_or_default();
         if task.status == TaskStatus::Done && before != TaskStatus::Done && actor != Actor::User {
-            let extra = match &follow_up_task {
-                Some(f) => format!(
+            let extra = match follow_up_tasks.as_slice() {
+                [f] => format!(
                     " A {}-priority follow-up {} is in Backlog.",
                     f.priority, f.key
                 ),
-                None => String::new(),
+                [] => String::new(),
+                tasks => format!(" {} follow-ups are in Backlog.", tasks.len()),
             };
             let steps = if git_steps.is_empty() {
                 "no git steps".to_string()
@@ -1551,6 +1602,9 @@ impl Hub {
         if from == Done || (from.is_git_stage() && !to.is_past_review()) {
             // Reopened: a fresh start (decision 3).
             task.review_rounds = 0;
+            b.c.execute("DELETE FROM task_completed_reviews WHERE task_id = ?1", [&task.id])?;
+            b.c.execute("INSERT INTO task_review_cycles (task_id, cycle) VALUES (?1, 2)
+                ON CONFLICT(task_id) DO UPDATE SET cycle = cycle + 1", [&task.id])?;
             task.round_limit = ROUND_LIMIT;
             task.test_result = None;
             task.review_result = None;
@@ -1613,55 +1667,71 @@ impl Hub {
 
     /// On Done with review findings left (an approved review with findings that are neither
     /// critical nor high, or a user move): a follow-up task in Backlog that carries them (K8, E4).
-    fn follow_up(&self, b: &Board, task: &Task, changes: &mut Changes) -> HubResult<Option<Task>> {
+    fn follow_up(&self, b: &Board, task: &Task, changes: &mut Changes) -> HubResult<Vec<Task>> {
         let Some(review) = &task.review_result else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         if review.findings.is_empty() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
-        let description = format!(
-            "Findings left by review round {} of {} \"{}\":\n\n{}\n",
-            review.round,
-            task.key,
-            task.title,
-            render_findings(&review.findings)
-        );
-        let priority = follow_up_priority(&review.findings);
-        let follow = b.insert_task(&NewTask {
-            workspace: &task.workspace,
-            title: &format!("Follow-up: {}", task.title),
-            description: &description,
-            priority,
-            status: TaskStatus::Backlog,
-            parent_id: Some(&task.id),
-        })?;
-        let meta = json!({ "status": TaskStatus::Backlog, "parent_id": task.id });
-        changes.log(b, &follow.id, TaskEventKind::Created, &Actor::Hub, "", meta)?;
-        let body = format!("follow-up of {}", task.key);
-        changes.log(
-            b,
-            &follow.id,
-            TaskEventKind::FollowUp,
-            &Actor::Hub,
-            &body,
-            json!({ "task": task.id }),
-        )?;
-        let body = format!(
-            "{} findings moved to {} (priority {})",
-            review.findings.len(),
-            follow.key,
-            priority
-        );
-        changes.log(
-            b,
-            &task.id,
-            TaskEventKind::FollowUp,
-            &Actor::Hub,
-            &body,
-            json!({ "follow_up": follow.id }),
-        )?;
-        Ok(Some(follow))
+        let three_round_rule = task.completed_review_rounds >= 3 && review.decision == ReviewDecision::Changes;
+        let groups: Vec<_> = if three_round_rule {
+            review.findings.chunks(1).collect()
+        } else {
+            vec![review.findings.as_slice()]
+        };
+        let mut follow_ups = Vec::new();
+        for findings in groups {
+            let mut description = format!(
+                "Findings left by review round {} of {} \"{}\":\n\n{}\n",
+                review.round,
+                task.key,
+                task.title,
+                render_findings(findings)
+            );
+            if three_round_rule {
+                description.push_str(&format!(
+                    "\nPassed under the three-completed-review rule; the original reviewer decision was changes.\n\nComplete findings:\n```json\n{}\n```\n",
+                    serde_json::to_string_pretty(findings).map_err(|e| HubError::BadRequest(e.to_string()))?
+                ));
+            }
+            let priority = follow_up_priority(findings);
+            let follow = b.insert_task(&NewTask {
+                workspace: &task.workspace,
+                title: &format!("Follow-up: {}", task.title),
+                description: &description,
+                priority,
+                status: TaskStatus::Backlog,
+                parent_id: Some(&task.id),
+            })?;
+            let meta = json!({ "status": TaskStatus::Backlog, "parent_id": task.id });
+            changes.log(b, &follow.id, TaskEventKind::Created, &Actor::Hub, "", meta)?;
+            let body = format!("follow-up of {}", task.key);
+            changes.log(
+                b,
+                &follow.id,
+                TaskEventKind::FollowUp,
+                &Actor::Hub,
+                &body,
+                json!({ "task": task.id }),
+            )?;
+            let body = format!(
+                "{} findings moved to {} (priority {})",
+                findings.len(),
+                follow.key,
+                priority
+            );
+            changes.log(
+                b,
+                &task.id,
+                TaskEventKind::FollowUp,
+                &Actor::Hub,
+                &body,
+                json!({ "follow_up": follow.id }),
+            )?;
+            follow_ups.push(follow);
+        }
+        Ok(follow_ups)
     }
 
     /// Checks that `worker` is a session with one of `roles`, started by the acting Coordinator.
@@ -1754,6 +1824,17 @@ impl Hub {
                 })?;
             }
             (None, Some(review)) => {
+                if review.decision == ReviewDecision::Approved
+                    && review.scope.as_ref().is_some_and(|scope| {
+                        scope.kind != jgt_core::ReviewScopeKind::Full
+                            && (scope.reviewed.trim().is_empty()
+                                || scope.limitations.trim().is_empty())
+                    })
+                {
+                    return Err(HubError::BadRequest(
+                        "a limited approval needs a reviewed scope and limitations".into(),
+                    ));
+                }
                 let findings = validate_findings(&review.findings)?;
                 let count = |l: Severity| findings.iter().filter(|f| f.level() == l).count();
                 let (critical, high) = (count(Severity::Critical), count(Severity::High));
@@ -1789,18 +1870,43 @@ impl Hub {
                         if !matches!(&actor, Actor::Coordinator { session } if Some(session) == worker.parent_id.as_ref()) {
                             return Err(HubError::Forbidden("only its Coordinator can report the review".into()));
                         }
+                        if task.archived || !b.current_parent(worker.parent_id.as_deref(), Some(&task.workspace))? {
+                            return Err(HubError::Conflict("review round closed or Coordinator replaced".into()));
+                        }
+                    }
+                    if let Some(existing) = b.review_at_round(&task.id, round)? {
+                        if existing.decision != review.decision || existing.worker != worker.id
+                            || existing.findings != findings || existing.scope != review.scope {
+                            return Err(HubError::Conflict("a different review result is already recorded for this round".into()));
+                        }
+                        if task.review_result.as_ref() != Some(&existing) {
+                            task.review_result = Some(existing);
+                            b.save(&task)?;
+                        }
+                        return Ok(());
+                    }
+                    if independent {
                         b.record_review_launch(&task, &worker)?;
                     }
+                    b.c.execute(
+                        "INSERT OR IGNORE INTO task_completed_reviews (task_id, round) VALUES (?1, ?2)",
+                        rusqlite::params![task.id, round],
+                    )?;
                     let result = ReviewResult {
                         decision: review.decision,
                         round,
                         worker: worker.id.clone(),
                         findings,
+                        scope: review.scope.clone(),
                         at: now_ms(),
                     };
+                    b.c.execute("INSERT INTO task_review_history (task_id, cycle, round, result)
+                        VALUES (?1, COALESCE((SELECT cycle FROM task_review_cycles WHERE task_id = ?1), 1), ?2, ?3)",
+                        rusqlite::params![task.id, round, serde_json::to_string(&result).expect("review result serializes")])?;
                     let meta = json!({
                         "decision": review.decision, "round": round, "worker": worker.id,
                         "findings": result.findings.len(), "critical": critical, "high": high, "role": worker.role,
+                        "scope": result.scope,
                     });
                     task.review_result = Some(result);
                     b.save(&task)?;
