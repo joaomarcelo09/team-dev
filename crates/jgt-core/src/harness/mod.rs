@@ -399,22 +399,34 @@ mod tests {
         assert_eq!(res.unwrap_err(), "something broke");
     }
 
+    #[cfg(unix)]
     #[test]
     fn models_antigravity_returns_models_when_installed() {
-        let config = Config::default();
-        if Antigravity.find(&config).is_ok() {
-            let list = models(Harness::Antigravity, &config).unwrap();
-            assert_eq!(
-                list,
-                [
-                    "gemini-3.8-flash-high",
-                    "gemini-3.8-flash-medium",
-                    "gemini-3.8-flash-low",
-                    "claude-sonnet-4-6",
-                    "claude-opus-4-6-thinking",
-                    "gpt-oss-120b-medium",
-                ]
-            );
-        }
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("jgt-agy-models-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("agy");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\n[ \"$#\" -eq 1 ] && [ \"$1\" = models ] || exit 1\nprintf 'Fetching available models...\\ngemini-3.8-flash-high\\tGemini high\\ngemini-3.8-flash-medium\\tGemini medium\\ngemini-3.8-flash-low\\tGemini low\\nclaude-sonnet-4-6\\tSonnet\\nclaude-opus-4-6-thinking\\tOpus\\ngpt-oss-120b-medium\\tGPT\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = Config::default();
+        config.commands.antigravity = Some(program.to_string_lossy().into_owned());
+        let result = models(Harness::Antigravity, &config);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            result.unwrap(),
+            [
+                "gemini-3.8-flash-high",
+                "gemini-3.8-flash-medium",
+                "gemini-3.8-flash-low",
+                "claude-sonnet-4-6",
+                "claude-opus-4-6-thinking",
+                "gpt-oss-120b-medium",
+            ]
+        );
     }
 }

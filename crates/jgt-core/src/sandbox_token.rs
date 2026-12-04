@@ -1,14 +1,6 @@
-//! Per-launch sandbox origin tokens.
-//!
-//! Every launch inside the sandbox gets a random token, passed to the process in its environment
-//! and bound here to the canonical project of the launch. Every request from the sandbox carries
-//! it to the hub's sandbox socket (see [`HEADER`]); the hub rejects requests without a valid token
-//! and tags the sessions registered through that socket with the token's project, never deciding
-//! where to reconnect them from the `cwd` the sandbox reports.
-//!
-//! Tokens live in `<data dir>/sandbox-tokens/`, one file per token (mode 0600, folder 0700),
-//! outside the sandbox's mounts. They are never stored on a session, so no hub list API returns
-//! them.
+//! Host-issued session launch credentials. Only the host can create the private records.
+//! The hub stores a separate launch identifier for registration and replay checks.
+//! Bubblewrap mounts a single bearer read-only inside each sandbox.
 
 use std::{
     fs,
@@ -20,8 +12,28 @@ use std::{
 /// Environment variable carrying the token to the process inside the sandbox.
 pub const ENV: &str = "JGT_SANDBOX_TOKEN";
 
+/// Coordinator credential on the host listener. It never selects the sandbox socket.
+pub const HOST_ENV: &str = "JGT_HOST_COORDINATOR";
+pub const RESUME_ENV: &str = "JGT_RESUME_EXTERNAL";
+
+pub fn coordinator_credential() -> Option<String> {
+    from_env().or_else(|| std::env::var(HOST_ENV).ok())
+}
+
+/// Private handoff from the hub to the host worker runner. Never passed into the sandbox.
+pub const WORKER_ENV: &str = "JGT_WORKER_LAUNCH";
+
+/// A single private file is mounted at this fixed location in a new sandbox.
+pub const MOUNT: &str = "/run/jgt-session";
+pub const MOUNT_ENV: &str = "JGT_SESSION_MOUNTED";
+
 /// HTTP header every request on the sandbox hub socket must carry.
 pub const HEADER: &str = "x-jgt-sandbox-token";
+pub const REQUEST_HEADER: &str = "x-jgt-launch-request";
+
+pub fn request_id() -> Result<String, String> {
+    Ok(format!("{}.{}", crate::now_ms(), random_token()?))
+}
 
 /// How long a token stays valid. A sandbox uses its token for every request it makes, so the age
 /// only bounds abandoned entries: old files are pruned instead of growing the folder forever.
@@ -39,51 +51,152 @@ pub fn file(data_dir: &Path, token: &str) -> PathBuf {
 
 /// The token in this process's environment, if this process runs inside a sandbox.
 pub fn from_env() -> Option<String> {
+    if std::env::var_os(MOUNT_ENV).is_some() {
+        return fs::read_to_string(MOUNT)
+            .ok()
+            .filter(|value| valid_token(value));
+    }
     std::env::var(ENV)
         .ok()
         .map(|token| token.trim().to_string())
         .filter(|token| !token.is_empty())
 }
 
-/// Issues a random token for a launch in `project` and records it host-side. Returns the token.
-pub fn issue(data_dir: &Path, project: &Path) -> Result<String, String> {
+/// Whether the current process carries a sandbox capability, without exposing the token value.
+pub fn is_present() -> bool {
+    std::env::var_os(ENV).is_some() || std::env::var_os(MOUNT_ENV).is_some()
+}
+
+/// Host-only launch metadata. The identifier can be persisted without storing the bearer.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct Launch {
+    pub id: String,
+    pub project: PathBuf,
+    pub role: Option<String>,
+    pub parent: Option<String>,
+    pub external_id: Option<String>,
+    pub resume: bool,
+    pub host: bool,
+    pub harness: Option<crate::Harness>,
+}
+
+pub fn issue_launch(
+    data_dir: &Path,
+    project: &Path,
+    role: Option<&str>,
+    parent: Option<&str>,
+    external_id: Option<&str>,
+    resume: bool,
+) -> Result<(String, Launch), String> {
+    let launch = Launch {
+        id: random_token()?,
+        project: project
+            .canonicalize()
+            .map_err(|_| "unknown launch project")?,
+        role: role.map(str::to_owned),
+        parent: parent.map(str::to_owned),
+        external_id: external_id.map(str::to_owned),
+        resume,
+        host: false,
+        harness: (role == Some(crate::COORDINATOR)).then_some(crate::Harness::ClaudeCode),
+    };
+    store_launch(data_dir, launch)
+}
+
+pub fn issue_host_coordinator(
+    data_dir: &Path,
+    project: &Path,
+    resume: Option<&str>,
+) -> Result<String, String> {
+    let launch = Launch {
+        id: random_token()?,
+        project: project
+            .canonicalize()
+            .map_err(|_| "unknown coordinator project")?,
+        role: Some(crate::COORDINATOR.into()),
+        parent: None,
+        external_id: resume.map(str::to_owned),
+        resume: resume.is_some(),
+        host: true,
+        harness: Some(crate::Harness::ClaudeCode),
+    };
+    Ok(store_launch(data_dir, launch)?.0)
+}
+
+/// The trusted runner has selected the actual harness. Consume its private handoff before
+/// issuing the credential that the harness and its hooks use.
+pub fn worker_credential(
+    data_dir: &Path,
+    grant: &str,
+    harness: crate::Harness,
+) -> Result<String, String> {
+    let mut launch = launch(data_dir, grant).ok_or("invalid worker handoff")?;
+    if launch.host
+        || launch.parent.is_none()
+        || launch.external_id.is_none()
+        || launch.harness.is_some()
+    {
+        return Err("invalid worker handoff".into());
+    }
+    fs::remove_file(file(data_dir, grant)).map_err(|_| "worker handoff already consumed")?;
+    launch.harness = Some(harness.session_harness());
+    Ok(store_launch(data_dir, launch)?.0)
+}
+
+fn store_launch(data_dir: &Path, launch: Launch) -> Result<(String, Launch), String> {
     let token = random_token()?;
-    let project = project.canonicalize().unwrap_or_else(|_| project.to_path_buf());
     let directory = dir(data_dir);
     create_private_dir(&directory)?;
     prune(&directory);
-    let path = directory.join(&token);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(directory.join(&token))
+        .map_err(|_| "could not create sandbox launch record")?;
+    let bytes = serde_json::to_vec(&launch).map_err(|_| "could not encode sandbox launch")?;
+    file.write_all(&bytes)
+        .map_err(|_| "could not write sandbox launch record")?;
+    Ok((token, launch))
+}
+
+pub fn launch(data_dir: &Path, token: &str) -> Option<Launch> {
+    if !valid_token(token) {
+        return None;
+    }
+    let path = file(data_dir, token);
+    let age = fs::metadata(&path).ok()?.modified().ok()?.elapsed().ok()?;
+    if age.as_millis() > MAX_AGE_MS as u128 {
+        return None;
+    }
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+pub fn project(data_dir: &Path, token: &str) -> Option<PathBuf> {
+    let launch = launch(data_dir, token)?;
+    (!launch.host).then_some(launch.project)
+}
+
+/// Only this launch's credential is visible in its mount namespace. Neither the host
+/// filename nor bubblewrap's command line contains the bearer.
+pub fn mount_source(data_dir: &Path, token: &str) -> Result<PathBuf, String> {
+    let launch = launch(data_dir, token).ok_or("invalid sandbox launch")?;
+    if launch.host {
+        return Err("host credential cannot be mounted".into());
+    }
+    let directory = data_dir.join("sandbox-bearers");
+    create_private_dir(&directory)?;
+    prune(&directory);
+    let path = directory.join(launch.id);
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&path)
-        .map_err(|error| format!("could not write the sandbox token file {}: {error}", path.display()))?;
-    file.write_all(project.to_string_lossy().as_bytes())
-        .map_err(|error| format!("could not write the sandbox token file {}: {error}", path.display()))?;
-    Ok(token)
-}
-
-/// The canonical project a token was issued for, or `None` when the token is unknown, malformed
-/// or expired.
-pub fn project(data_dir: &Path, token: &str) -> Option<PathBuf> {
-    if !valid_token(token) {
-        return None;
-    }
-    let path = file(data_dir, token);
-    let metadata = fs::metadata(&path).ok()?;
-    let age = metadata
-        .modified()
-        .ok()
-        .and_then(|modified| modified.elapsed().ok())
-        .map(|elapsed| elapsed.as_millis() as i64)
-        .unwrap_or(0);
-    if age > MAX_AGE_MS {
-        return None;
-    }
-    let project = fs::read_to_string(&path).ok()?;
-    let project = project.trim();
-    (!project.is_empty()).then(|| PathBuf::from(project))
+        .map_err(|_| "could not prepare sandbox credential mount")?;
+    file.write_all(token.as_bytes())
+        .map_err(|_| "could not write sandbox credential mount")?;
+    Ok(path)
 }
 
 fn create_private_dir(directory: &Path) -> Result<(), String> {
@@ -91,13 +204,24 @@ fn create_private_dir(directory: &Path) -> Result<(), String> {
         .recursive(true)
         .mode(0o700)
         .create(directory)
-        .map_err(|error| format!("could not create the sandbox token folder {}: {error}", directory.display()))?;
-    fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
-        .map_err(|error| format!("could not restrict the sandbox token folder {}: {error}", directory.display()))
+        .map_err(|error| {
+            format!(
+                "could not create the sandbox token folder {}: {error}",
+                directory.display()
+            )
+        })?;
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).map_err(|error| {
+        format!(
+            "could not restrict the sandbox token folder {}: {error}",
+            directory.display()
+        )
+    })
 }
 
 fn prune(directory: &Path) {
-    let Ok(entries) = fs::read_dir(directory) else { return };
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
     for entry in entries.flatten() {
         let old = entry
             .metadata()
@@ -113,7 +237,10 @@ fn prune(directory: &Path) {
 
 /// A token is 32 random bytes as lowercase hex; anything else is not a token we issued.
 fn valid_token(token: &str) -> bool {
-    token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    token.len() == 64
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 fn random_token() -> Result<String, String> {
@@ -168,16 +295,30 @@ mod tests {
         let project = temp.0.join("project");
         fs::create_dir_all(&project).unwrap();
 
-        let a = issue(&data_dir, &project).unwrap();
-        let b = issue(&data_dir, &project).unwrap();
+        let a = issue_launch(&data_dir, &project, None, None, None, false)
+            .unwrap()
+            .0;
+        let b = issue_launch(&data_dir, &project, None, None, None, false)
+            .unwrap()
+            .0;
         assert_ne!(a, b, "every launch gets its own token");
-        assert_eq!(project_for(&data_dir, &a), Some(project.canonicalize().unwrap()));
-        assert_eq!(project_for(&data_dir, &b), Some(project.canonicalize().unwrap()));
+        assert_eq!(
+            project_for(&data_dir, &a),
+            Some(project.canonicalize().unwrap())
+        );
+        assert_eq!(
+            project_for(&data_dir, &b),
+            Some(project.canonicalize().unwrap())
+        );
         assert_eq!(project_for(&data_dir, "not-a-token"), None);
         assert_eq!(project_for(&data_dir, ""), None);
         assert_eq!(project_for(&data_dir, "../../teams.toml"), None);
 
-        let mode = fs::metadata(file(&data_dir, &a)).unwrap().permissions().mode() & 0o777;
+        let mode = fs::metadata(file(&data_dir, &a))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600, "the token file is private to the host user");
         let mode = fs::metadata(dir(&data_dir)).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "the token folder is private to the host user");
@@ -189,7 +330,9 @@ mod tests {
         let data_dir = temp.0.join("data");
         let project = temp.0.join("project");
         fs::create_dir_all(&project).unwrap();
-        let token = issue(&data_dir, &project).unwrap();
+        let token = issue_launch(&data_dir, &project, None, None, None, false)
+            .unwrap()
+            .0;
 
         let old = SystemTime::now() - Duration::from_millis(MAX_AGE_MS as u64 + 1);
         fs::File::options()

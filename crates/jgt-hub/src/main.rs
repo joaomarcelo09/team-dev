@@ -85,7 +85,7 @@ async fn main() -> Result<()> {
     };
     let server = axum::serve(listener, routes::router(hub.clone()))
         .with_graceful_shutdown(wait_stop(stopped.clone()));
-    let sandbox_server = axum::serve(sandbox_listener, routes::sandbox_router(hub))
+    let sandbox_server = axum::serve(sandbox_listener, routes::sandbox_router(hub).into_make_service_with_connect_info::<routes::SandboxPeer>())
         .with_graceful_shutdown(wait_stop(stopped.clone()));
     let mut stopped = stopped;
     // Long-polls (parked agents, the app's event stream) never finish on their own: give

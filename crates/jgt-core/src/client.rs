@@ -27,18 +27,24 @@ impl ClientError {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HubClient {
     socket: PathBuf,
     timeout: Duration,
-    /// The launch token when this process runs inside a sandbox. Every request on the sandbox
-    /// socket carries it; host processes have none and keep talking to the original socket.
+    /// Launch proof for an agent or its host supervisor. Desktop clients use the host socket.
     token: Option<String>,
+}
+
+impl std::fmt::Debug for HubClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HubClient").field("socket", &self.socket)
+            .field("timeout", &self.timeout).finish_non_exhaustive()
+    }
 }
 
 impl Default for HubClient {
     fn default() -> Self {
-        Self::new(paths::socket_path()).with_token(sandbox_token::from_env())
+        Self::new(paths::socket_path()).with_token(sandbox_token::coordinator_credential())
     }
 }
 
@@ -103,7 +109,8 @@ impl HubClient {
                 .header(http::header::HOST, "jg-team-dev")
                 .header(http::header::CONTENT_TYPE, "application/json");
             if let Some(token) = &self.token {
-                builder = builder.header(sandbox_token::HEADER, token);
+                builder = builder.header(sandbox_token::HEADER, token)
+                    .header(sandbox_token::REQUEST_HEADER, sandbox_token::request_id().map_err(ClientError::Other)?);
             }
             let req = builder
                 .body(Full::new(Bytes::from(payload)))

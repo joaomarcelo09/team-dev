@@ -1,18 +1,21 @@
 //! HTTP API (see PLAN.md §7).
 
+mod launch_auth;
+pub(crate) use launch_auth::SandboxPeer;
+use launch_auth::{RequestSession, SandboxOrigin, authorize_host, check_actor, denied, require_sandbox_token};
+
 use crate::state::{HubError, SharedHub};
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{Extension, Path, Query, Request, State},
+    extract::{Extension, Path, Query, State},
     http::StatusCode,
-    middleware::Next,
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
 use jgt_core::{Actor, Event, Harness, api::*};
 use serde::Deserialize;
-use std::{convert::Infallible, path::PathBuf, sync::atomic::Ordering, time::Duration};
+use std::{convert::Infallible, sync::atomic::Ordering, time::Duration};
 use tokio::sync::broadcast::error::RecvError;
 
 impl IntoResponse for HubError {
@@ -51,6 +54,10 @@ impl WaitQuery {
 }
 
 pub fn router(hub: SharedHub) -> Router {
+    shared_routes(hub.clone()).layer(axum::middleware::from_fn_with_state(hub, authorize_host))
+}
+
+fn shared_routes(hub: SharedHub) -> Router {
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/config", get(config))
@@ -89,36 +96,8 @@ pub fn router(hub: SharedHub) -> Router {
         .with_state(hub)
 }
 
-/// The canonical project of a request that reached the sandbox listener with a valid token.
-#[derive(Clone, Debug)]
-struct SandboxOrigin(PathBuf);
-
-/// The router served on the hub's second socket, next to the unchanged host/default one. Every
-/// request must carry a valid launch token; a sandboxed process therefore cannot register an
-/// untagged session.
 pub fn sandbox_router(hub: SharedHub) -> Router {
-    router(hub.clone()).layer(axum::middleware::from_fn_with_state(hub, require_sandbox_token))
-}
-
-async fn require_sandbox_token(
-    State(hub): State<SharedHub>,
-    mut request: Request,
-    next: Next,
-) -> Response {
-    let project = request
-        .headers()
-        .get(jgt_core::sandbox_token::HEADER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|token| jgt_core::sandbox_token::project(hub.data_dir(), token));
-    let Some(project) = project else {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(ErrorResponse { error: "a valid sandbox token is required on this socket".into() }),
-        )
-            .into_response();
-    };
-    request.extensions_mut().insert(SandboxOrigin(project));
-    next.run(request).await
+    shared_routes(hub.clone()).layer(axum::middleware::from_fn_with_state(hub, require_sandbox_token))
 }
 
 async fn health(State(hub): State<SharedHub>) -> ApiResult<HealthResponse> {
@@ -142,13 +121,34 @@ struct ResolveQuery {
     external_id: Option<String>,
 }
 
-async fn resolve(State(hub): State<SharedHub>, Query(q): Query<ResolveQuery>) -> ApiResult<jgt_core::Session> {
+async fn resolve(
+    State(hub): State<SharedHub>,
+    session: RequestSession,
+    Query(q): Query<ResolveQuery>,
+) -> ApiResult<jgt_core::Session> {
+    if let Some(Extension(session)) = &session
+        && q.external_id.is_none()
+        && q.pid.is_some()
+    {
+        return Ok(Json(session.clone()));
+    }
     let found = match (q.harness, q.external_id.as_deref(), q.pid) {
         (Some(h), Some(ext), _) => hub.db.session_by_external(h, ext)?,
         (_, _, Some(pid)) => hub.db.session_by_pid(pid)?,
-        _ => return Err(HubError::BadRequest("pass pid, or harness and external_id".into())),
+        _ => {
+            return Err(HubError::BadRequest(
+                "pass pid, or harness and external_id".into(),
+            ));
+        }
     };
-    found.map(Json).ok_or(HubError::NotFound("session"))
+    let found = found.ok_or(HubError::NotFound("session"))?;
+    if let Some(Extension(s)) = session
+        && s.id != found.id
+        && !(s.is_coordinator() && found.parent_id.as_deref() == Some(&s.id))
+    {
+        return Err(denied());
+    }
+    Ok(Json(found))
 }
 
 #[derive(Deserialize)]
@@ -164,10 +164,29 @@ async fn list_sessions(State(hub): State<SharedHub>, Query(q): Query<ListQuery>)
 async fn register(
     State(hub): State<SharedHub>,
     origin: Option<Extension<SandboxOrigin>>,
-    Json(req): Json<RegisterRequest>,
+    peer: Option<Extension<axum::extract::ConnectInfo<SandboxPeer>>>,
+    Json(mut req): Json<RegisterRequest>,
 ) -> ApiResult<jgt_core::Session> {
     let session = match origin {
-        Some(Extension(SandboxOrigin(project))) => hub.register_sandbox(&req, &project)?,
+        Some(Extension(SandboxOrigin(launch, sandbox))) => {
+            if req
+                .token
+                .as_deref()
+                .and_then(|t| jgt_core::sandbox_token::launch(hub.data_dir(), t))
+                .is_none_or(|other| other.id != launch.id)
+            {
+                return Err(denied());
+            }
+            if sandbox {
+                req.pid = req
+                    .pid
+                    .and_then(|pid| peer.and_then(|Extension(info)| info.0.host_ancestor(pid)));
+                hub.register_sandbox(&req, &launch.project)?
+            } else {
+                hub.register(&req)?
+            }
+        }
+        None if req.token.is_some() => return Err(denied()),
         None => hub.register(&req)?,
     };
     Ok(Json(session))
@@ -185,11 +204,32 @@ struct PatchQuery {
 
 async fn patch_session(
     State(hub): State<SharedHub>,
+    session: RequestSession,
     Path(id): Path<String>,
     Query(q): Query<PatchQuery>,
     Json(req): Json<PatchSessionRequest>,
 ) -> ApiResult<jgt_core::Session> {
-    let from_user = q.source.as_deref() != Some("agent");
+    if let Some(Extension(session)) = &session
+        && session.id != id
+    {
+        let child = hub.session(&id)?;
+        let archive = PatchSessionRequest {
+            archived: Some(true),
+            ..Default::default()
+        };
+        if child.parent_id.as_deref() != Some(&session.id)
+            || child.status.is_connected()
+            || req != archive
+        {
+            return Err(denied());
+        }
+    }
+    if session.is_none() && (req.run_secs.is_some() || req.cost_usd.is_some() || req.model.is_some()
+        || req.effort.is_some() || req.tokens_in.is_some() || req.tokens_out.is_some())
+        && launch_auth::requires_credential(&hub, &hub.session(&id)?) {
+        return Err(denied());
+    }
+    let from_user = session.is_none() && q.source.as_deref() != Some("agent");
     Ok(Json(hub.patch(&id, &req, from_user)?))
 }
 
@@ -266,9 +306,21 @@ async fn send(
 
 async fn relay(
     State(hub): State<SharedHub>,
+    session: RequestSession,
     Path(id): Path<String>,
     Json(req): Json<RelayRequest>,
 ) -> ApiResult<jgt_core::Message> {
+    if session.is_none()
+        && let Some(sender) = &req.from_session
+        && hub.session(sender)?.sandbox_project.is_some()
+    {
+        return Err(denied());
+    }
+    if let Some(Extension(session)) = session
+        && req.from_session.as_deref() != Some(&session.id)
+    {
+        return Err(denied());
+    }
     Ok(Json(hub.relay(&id, &req)?))
 }
 
@@ -278,11 +330,19 @@ async fn take(State(hub): State<SharedHub>, Path(id): Path<String>) -> ApiResult
 
 async fn wait(
     State(hub): State<SharedHub>,
+    origin: Option<Extension<SandboxOrigin>>,
     Path(id): Path<String>,
     Query(q): Query<WaitQuery>,
 ) -> ApiResult<MessagesResponse> {
     let timeout = q.duration(300);
-    let messages = if q.ack { hub.wait_messages_unacked(&id, timeout).await? } else { hub.wait_messages(&id, timeout).await? };
+    let messages = if let Some(Extension(SandboxOrigin(launch, _))) = origin {
+        hub.wait_messages_with(&id, timeout, q.ack, Some(&launch))
+            .await?
+    } else if q.ack {
+        hub.wait_messages_unacked(&id, timeout).await?
+    } else {
+        hub.wait_messages(&id, timeout).await?
+    };
     Ok(Json(MessagesResponse { messages }))
 }
 
@@ -314,16 +374,27 @@ async fn reconnect(
 
 async fn reset(
     State(hub): State<SharedHub>,
+    session: RequestSession,
     Path(id): Path<String>,
     Json(req): Json<ResetRequest>,
 ) -> ApiResult<ResetResponse> {
+    if session.is_none_or(|Extension(s)| s.id != id) {
+        return Err(denied());
+    }
     Ok(Json(hub.reset_sandboxed(&id, &req).await?))
 }
 
 async fn start_worker(
     State(hub): State<SharedHub>,
+    session: RequestSession,
     Json(req): Json<WorkerStartRequest>,
 ) -> ApiResult<WorkerStartResponse> {
+    let Some(Extension(session)) = session else {
+        return Err(denied());
+    };
+    if session.id != req.parent {
+        return Err(denied());
+    }
     Ok(Json(hub.start_worker(&req)?))
 }
 
@@ -374,7 +445,12 @@ async fn list_tasks(State(hub): State<SharedHub>, Query(q): Query<TasksQuery>) -
     Ok(Json(TasksResponse { tasks: hub.tasks_for_actor(&q.workspace, q.archived, &actor)? }))
 }
 
-async fn create_task(State(hub): State<SharedHub>, Json(req): Json<CreateTaskRequest>) -> ApiResult<jgt_core::Task> {
+async fn create_task(
+    State(hub): State<SharedHub>,
+    session: RequestSession,
+    Json(req): Json<CreateTaskRequest>,
+) -> ApiResult<jgt_core::Task> {
+    check_actor(&hub, session, &req.actor)?;
     Ok(Json(hub.create_task(&req)?))
 }
 
@@ -393,11 +469,12 @@ async fn get_task(
 }
 
 async fn patch_task(
-    State(hub): State<SharedHub>,
+    State(hub): State<SharedHub>, session: RequestSession,
     Path(id): Path<String>,
     Query(q): Query<TaskQuery>,
     Json(req): Json<PatchTaskRequest>,
 ) -> ApiResult<jgt_core::Task> {
+    check_actor(&hub, session, &req.actor)?;
     Ok(Json(hub.patch_task(&id, q.workspace.as_deref(), &req)?))
 }
 
@@ -424,21 +501,40 @@ async fn delete_task(
 }
 
 async fn move_task(
-    State(hub): State<SharedHub>,
+    State(hub): State<SharedHub>, session: RequestSession,
     Path(id): Path<String>,
     Query(q): Query<TaskQuery>,
     Json(req): Json<MoveTaskRequest>,
 ) -> ApiResult<MoveResponse> {
+    check_actor(&hub, session, &req.actor)?;
     Ok(Json(hub.move_task(&id, q.workspace.as_deref(), &req)?))
 }
 
 async fn task_results(
     State(hub): State<SharedHub>,
+    session: RequestSession,
     Path(id): Path<String>,
     Query(q): Query<TaskQuery>,
     Json(req): Json<ResultRequest>,
 ) -> ApiResult<jgt_core::Task> {
-    Ok(Json(hub.record_results(&id, q.workspace.as_deref(), &req)?))
+    if req.review.is_some() {
+        let task = hub.task(&id, q.workspace.as_deref())?;
+        if jgt_core::sandbox::is_independent_in(
+            hub.data_dir(),
+            std::path::Path::new(&task.workspace),
+        ) && !session
+            .as_ref()
+            .is_some_and(|Extension(s)| s.is_coordinator())
+        {
+            return Err(denied());
+        }
+    }
+    check_actor(&hub, session, &req.actor)?;
+    Ok(Json(hub.record_results(
+        &id,
+        q.workspace.as_deref(),
+        &req,
+    )?))
 }
 
 async fn task_events(
@@ -451,11 +547,24 @@ async fn task_events(
 
 async fn task_event(
     State(hub): State<SharedHub>,
+    session: RequestSession,
     Path(id): Path<String>,
     Query(q): Query<TaskQuery>,
     Json(req): Json<TaskEventRequest>,
 ) -> ApiResult<jgt_core::TaskEvent> {
-    Ok(Json(hub.add_task_event(&id, q.workspace.as_deref(), &req)?))
+    if let Some(Extension(s)) = &session
+        && s.is_worker()
+        && (req.meta.get("worker").and_then(|v| v.as_str()) != Some(&s.external_id)
+            || req.meta.get("skill").and_then(|v| v.as_str()) != s.role.as_deref())
+    {
+        return Err(denied());
+    }
+    check_actor(&hub, session, &req.actor)?;
+    Ok(Json(hub.add_task_event(
+        &id,
+        q.workspace.as_deref(),
+        &req,
+    )?))
 }
 
 async fn presence(State(hub): State<SharedHub>, Json(req): Json<PresenceRequest>) -> StatusCode {
