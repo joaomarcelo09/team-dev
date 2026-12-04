@@ -614,6 +614,19 @@ pub struct ReviewBoundary {
     pub commit_id: String,
 }
 
+/// A recorded pipeline failure for one task cycle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipelineFailureRound {
+    pub task_id: String,
+    pub cycle: i64,
+    pub ordinal: i64,
+    pub head: String,
+    pub report_ref: Option<i64>,
+    #[serde(default)]
+    pub report_path: Option<String>,
+    pub created_at: i64,
+}
+
 /// A card on a workspace's Board.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepositoryPrMetadata {
@@ -649,6 +662,12 @@ pub struct Task {
     /// Distinct accepted reviews in the current task cycle, excluding test returns.
     #[serde(default)]
     pub completed_review_rounds: i64,
+    /// Number of CI failure rounds in this task cycle, separate from review rounds.
+    #[serde(default)]
+    pub pipeline_fix_rounds: i64,
+    /// An independent CI fix is currently in progress.
+    #[serde(default)]
+    pub pipeline_fix_active: bool,
     /// Verifications allowed before moving to Done (2).
     pub round_limit: i64,
     /// The test of the current pass (cleared when the task enters Testing).
@@ -697,6 +716,11 @@ impl Task {
         (self.review_rounds + 1, self.round_limit)
     }
 
+    /// Snapshot sequence includes CI fixes without changing the reviewer-round count.
+    pub fn snapshot_round(&self) -> i64 {
+        self.review_rounds + 1 + self.pipeline_fix_rounds
+    }
+
     /// Whether the round is worth showing: only when a user sent it back.
     pub fn shows_round(&self) -> bool {
         self.review_rounds > 0
@@ -724,6 +748,8 @@ impl Task {
             waiting: None,
             review_rounds: 0,
             completed_review_rounds: 0,
+            pipeline_fix_rounds: 0,
+            pipeline_fix_active: false,
             round_limit: ROUND_LIMIT,
             test_result: None,
             review_result: None,

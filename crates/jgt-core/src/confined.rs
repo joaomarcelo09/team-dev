@@ -19,6 +19,7 @@ use std::path::{Component, Path};
 pub enum WriteMode {
     Replace,
     Append,
+    CreateNew,
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -38,6 +39,11 @@ fn names(rel: &Path) -> io::Result<Vec<CString>> {
         }
     }
     Ok(out)
+}
+
+/// Validate a relative file path without accessing the filesystem.
+pub fn validate_file_path(rel: &Path) -> io::Result<()> {
+    split(rel).map(|_| ())
 }
 
 /// `openat` that never follows a symlink in the last component.
@@ -115,6 +121,9 @@ pub fn write(root: &Path, rel: &Path, bytes: &[u8], mode: WriteMode) -> io::Resu
     let (dirs, name) = split(rel)?;
     let dir = open_dir(root, &dirs, true)?;
     let mut flags = libc::O_WRONLY | libc::O_CREAT | libc::O_NONBLOCK;
+    if mode == WriteMode::CreateNew {
+        flags |= libc::O_EXCL;
+    }
     if mode == WriteMode::Append {
         flags |= libc::O_APPEND;
     }
@@ -169,6 +178,9 @@ mod tests {
         assert!(read(&root, Path::new("a/b/c.md"), 2).is_err(), "over the size cap");
         assert!(read(&root, Path::new("a/../a/b/c.md"), 100).is_err());
         assert!(write(&root, &root.join("x"), b"x", WriteMode::Replace).is_err());
+        assert_eq!(write(&root, Path::new("a/b/c.md"), b"overwrite", WriteMode::CreateNew).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(read(&root, Path::new("a/b/c.md"), 100).unwrap(), "new");
+        assert!(write(&root, Path::new("../escape"), b"x", WriteMode::CreateNew).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -186,6 +198,8 @@ mod tests {
         assert!(write(&root, Path::new("dir/file"), b"x", WriteMode::Append).is_err());
         assert!(write(&root, Path::new("dir/file"), b"x", WriteMode::Replace).is_err());
         assert!(write(&root, Path::new("linked/new"), b"x", WriteMode::Replace).is_err());
+        assert!(write(&root, Path::new("dir/file"), b"x", WriteMode::CreateNew).is_err());
+        assert!(write(&root, Path::new("linked/new"), b"x", WriteMode::CreateNew).is_err());
         assert_eq!(std::fs::read_to_string(host.join("secret")).unwrap(), "secret");
         assert!(!host.join("new").exists());
 

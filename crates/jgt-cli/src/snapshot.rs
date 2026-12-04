@@ -476,7 +476,7 @@ fn review_repository(workspace: &Path, task_dir: &Path, dir: &Path) -> Result<Pa
 
 /// The task cycle used to correlate an immutable boundary with the Board.
 pub(crate) fn checked_round(task: &Task) -> i64 {
-    task.round().0
+    task.snapshot_round()
 }
 
 /// The worktree of a task in `workspace`: the one on the card, else `.team/worktrees/<key>`.
@@ -730,6 +730,31 @@ mod tests {
         assert_eq!(plan.base_commit, recorded.commit_id);
         assert_eq!(plan.rounds.len(), 1);
         assert_eq!(plan.rounds[0].number, 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn consecutive_ci_fixes_use_new_epochs_without_review_rounds() {
+        let dir = repo("ci-fix-epochs");
+        std::fs::write(dir.join("file"), "base\n").unwrap();
+        commit(&dir, "base");
+        let mut task = Task::new("/w", 7, "x", TaskStatus::Working);
+        begin_round(&dir, &task.key, task.snapshot_round()).unwrap();
+        std::fs::write(dir.join("file"), "feature\n").unwrap();
+        save(&dir, &task.key, task.snapshot_round()).unwrap();
+        commit(&dir, "feature");
+        for fix in 1..=2 {
+            task.pipeline_fix_rounds = fix;
+            task.pipeline_fix_active = true;
+            assert_eq!(task.round().0, 1, "CI fixes do not consume reviewer rounds");
+            assert_eq!(begin_round(&dir, &task.key, task.snapshot_round()).unwrap(), fix + 1);
+            std::fs::write(dir.join("file"), format!("feature\nCI fix {fix}\n")).unwrap();
+            save(&dir, &task.key, task.snapshot_round()).unwrap();
+            let plan = commit_plan(&dir, &task.key).unwrap();
+            assert_eq!(plan.rounds.len(), 1);
+            assert_eq!(plan.rounds[0].source_round, fix + 1);
+            commit(&dir, &format!("CI fix {fix}"));
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1003,6 +1028,27 @@ mod tests {
             )
         );
         assert!(primary.contains("GIT_INDEX_FILE"));
+    }
+
+    #[test]
+    fn git_coder_independent_pipeline_gate_covers_outcomes() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let guide = std::fs::read_to_string(root.join("skills/git-coder/SKILL.md")).unwrap();
+        let normalized = guide.split_whitespace().collect::<Vec<_>>().join(" ");
+        for requirement in [
+            "jg-team-dev task pipeline JGT-n --wait",
+            "after opening or updating the PR",
+            "again immediately before merge",
+            "accept only `passed` or `no_checks` for merge",
+            "return the `checks`, `head` and the generated `report_path`",
+            "For `pending` or `timeout`, stop and report waiting",
+            "For `unavailable`, command errors, stale evidence, unknown or unparseable output",
+            "After every push or provider rerun, obtain a new observation",
+            "never bypass them",
+            "raw log excerpt",
+        ] {
+            assert!(normalized.contains(requirement), "missing guide requirement: {requirement}");
+        }
     }
 
     #[test]

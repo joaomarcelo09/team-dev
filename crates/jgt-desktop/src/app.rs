@@ -3763,6 +3763,21 @@ allowed_tools = ["Bash"]
 
     #[test]
     fn test_toggle_settings_populates_agents() {
+        const CHILD: &str = "JGT_TEST_TOGGLE_SETTINGS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("jgt-toggle-settings-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "app::tests::test_toggle_settings_populates_agents"])
+                .env(CHILD, "1")
+                .env("JGT_CONFIG_DIR", &dir)
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(status.success());
+            return;
+        }
         let (mut app, _) = App::new(None);
         assert!(!app.show_settings);
         assert!(app.agents.is_empty());
@@ -3772,7 +3787,7 @@ allowed_tools = ["Bash"]
         assert_eq!(app.agents.len(), 4);
         let roles: Vec<&str> = app.agents.iter().map(|a| a.role.as_str()).collect();
         assert_eq!(roles, vec!["coordinator", "coder", "reviewer", "git-coder"]);
-        // Coordinator harness is always Claude Code
+        // The default coordinator harness is Claude Code.
         assert_eq!(app.agents[0].harness, Harness::ClaudeCode);
 
         // Toggle closed

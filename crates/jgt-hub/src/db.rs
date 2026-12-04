@@ -12,7 +12,22 @@ use jgt_core::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{path::Path, sync::Mutex};
 
-pub(crate) const SCHEMA_VERSION: i64 = 19;
+pub(crate) const SCHEMA_VERSION: i64 = 23;
+
+const PIPELINE_ROUNDS_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS task_pipeline_rounds (
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    cycle INTEGER NOT NULL CHECK (cycle > 0),
+    ordinal INTEGER NOT NULL CHECK (ordinal > 0),
+    head TEXT NOT NULL CHECK (length(head) IN (40, 64) AND head NOT GLOB '*[^0-9a-f]*'),
+    report_ref INTEGER CHECK (report_ref IS NULL OR report_ref > 0),
+    created_at INTEGER NOT NULL,
+    report_path TEXT,
+    active INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (task_id, cycle, ordinal),
+    UNIQUE (task_id, cycle, head)
+);
+"#;
 
 const REVIEW_BOUNDARY_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS task_review_boundaries (
@@ -240,6 +255,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (17, REVIEW_ROUNDS_SCHEMA),
     (18, REVIEW_HISTORY_SCHEMA),
     (19, REVIEW_BOUNDARY_SCHEMA),
+    (20, PIPELINE_ROUNDS_SCHEMA),
+    (21, "SELECT 1;"),
+    (22, "SELECT 1;"),
+    (23, "ALTER TABLE task_pipeline_rounds ADD COLUMN active INTEGER NOT NULL DEFAULT 0;"),
 ];
 
 /// Columns selected for a `Session`, including the computed counters.
@@ -274,7 +293,9 @@ const TASK_COLUMNS: &str = r#"
             AND json_extract(f.meta, '$.worker') = json_extract(e.meta, '$.worker'))
         ORDER BY e.id DESC LIMIT 1) AS current_worker,
     t.pr_url, t.pipeline_status, t.repository_prs,
-    (SELECT count(*) FROM task_completed_reviews r WHERE r.task_id = t.id)
+    (SELECT count(*) FROM task_completed_reviews r WHERE r.task_id = t.id),
+    (SELECT count(*) FROM task_pipeline_rounds p WHERE p.task_id = t.id AND p.cycle = COALESCE((SELECT cycle FROM task_review_cycles WHERE task_id = t.id), 1)),
+    EXISTS(SELECT 1 FROM task_pipeline_rounds p WHERE p.task_id = t.id AND p.cycle = COALESCE((SELECT cycle FROM task_review_cycles WHERE task_id = t.id), 1) AND p.active = 1)
 "#;
 
 const TASK_EVENT_COLUMNS: &str = "id, task_id, kind, actor, body, meta, created_at";
@@ -397,6 +418,8 @@ fn task_from_row(row: &Row) -> rusqlite::Result<Task> {
         pipeline_status: parse(23, row.get(23)?)?,
         repository_prs: json(24, row.get(24)?)?.unwrap_or_default(),
         completed_review_rounds: row.get(25)?,
+        pipeline_fix_rounds: row.get(26)?,
+        pipeline_fix_active: row.get(27)?,
     })
 }
 
@@ -485,11 +508,31 @@ impl Db {
             conn.execute_batch(REVIEW_ROUNDS_SCHEMA)?;
             conn.execute_batch(REVIEW_HISTORY_SCHEMA)?;
             conn.execute_batch(REVIEW_BOUNDARY_SCHEMA)?;
+            conn.execute_batch(PIPELINE_ROUNDS_SCHEMA)?;
             ensure_task_display_metadata(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         } else if version < SCHEMA_VERSION {
             for (to, sql) in MIGRATIONS.iter().filter(|(to, _)| *to > version) {
-                if *to == 18 {
+                if *to == 21 {
+                    let tx = conn.unchecked_transaction()?;
+                    tx.execute_batch("ALTER TABLE task_pipeline_rounds RENAME TO task_pipeline_rounds_old;")?;
+                    tx.execute_batch(PIPELINE_ROUNDS_SCHEMA)?;
+                    tx.execute_batch("INSERT INTO task_pipeline_rounds (task_id, cycle, ordinal, head, report_ref, created_at) SELECT task_id, cycle, ordinal, head, report_ref, created_at FROM task_pipeline_rounds_old;
+                        DROP TABLE task_pipeline_rounds_old;")?;
+                    tx.pragma_update(None, "user_version", to)?;
+                    tx.commit()?;
+                    continue;
+                } else if *to == 23 {
+                    let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_pipeline_rounds') WHERE name = 'active')", [], |row| row.get(0))?;
+                    if !exists {
+                        conn.execute_batch("ALTER TABLE task_pipeline_rounds ADD COLUMN active INTEGER NOT NULL DEFAULT 0;")?;
+                    }
+                } else if *to == 22 {
+                    let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_pipeline_rounds') WHERE name = 'report_path')", [], |row| row.get(0))?;
+                    if !exists {
+                        conn.execute_batch("ALTER TABLE task_pipeline_rounds ADD COLUMN report_path TEXT;")?;
+                    }
+                } else if *to == 18 {
                     let tx = conn.unchecked_transaction()?;
                     tx.execute_batch(REVIEW_HISTORY_SCHEMA)?;
                     tx.execute_batch("INSERT OR IGNORE INTO task_review_history (task_id, cycle, round, result)
@@ -1274,6 +1317,151 @@ pub struct Board<'a> {
     pub(crate) c: &'a Connection,
 }
 
+#[cfg(test)]
+mod pipeline_round_tests {
+    use super::*;
+
+    #[test]
+    fn report_paths_are_confined_idempotent_and_persisted() {
+        let dir = std::env::temp_dir().join(format!("jgt-pipeline-path-{}", ulid::Ulid::generate()));
+        let path = dir.join("hub.db");
+        let head = "a".repeat(40);
+        let db = Db::open(&path).unwrap();
+        let mut task = db.board::<_, rusqlite::Error>(|b| b.insert_task(&NewTask {
+            workspace: "/synthetic", title: "task", description: "", priority: TaskPriority::Normal,
+            status: TaskStatus::Backlog, parent_id: None,
+        })).unwrap();
+        task.run_id = Some("run-1".into());
+        let report = format!(".team/runs/run-1/worker-results/ci-failure-{}-{head}-0.md", task.key);
+        db.board::<_, rusqlite::Error>(|b| {
+            b.save(&task)?;
+            b.insert_pipeline_round(&task.id, &head, None, 100)?;
+            for bad in [format!("/{report}"), format!("../{report}"), report.replace("run-1", "run-2"), report.replace(&task.key, "JGT-999"), report.replace(&head, &"b".repeat(40))] {
+                assert!(b.attach_pipeline_report_path(&task.id, 1, &head, &bad).is_err());
+            }
+            let attached = b.attach_pipeline_report_path(&task.id, 1, &head, &report)?;
+            assert_eq!(b.attach_pipeline_report_path(&task.id, 1, &head, &report)?, attached);
+            assert!(b.attach_pipeline_report_path(&task.id, 1, &head, &report.replace("-0.md", "-1.md")).is_err());
+            Ok(())
+        }).unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        db.board::<_, rusqlite::Error>(|b| {
+            assert_eq!(b.pipeline_round(&task.id, 1, &head)?.unwrap().report_path.as_deref(), Some(report.as_str()));
+            Ok(())
+        }).unwrap();
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pipeline_report_attachment_is_idempotent_and_cycle_scoped() {
+        let dir = std::env::temp_dir().join(format!("jgt-pipeline-attach-{}", ulid::Ulid::generate()));
+        let path = dir.join("hub.db");
+        let head = "c".repeat(40);
+        let db = Db::open(&path).unwrap();
+        let task = db.board::<_, rusqlite::Error>(|b| b.insert_task(&NewTask {
+            workspace: "/synthetic", title: "task", description: "", priority: TaskPriority::Normal,
+            status: TaskStatus::Backlog, parent_id: None,
+        })).unwrap();
+        db.board::<_, rusqlite::Error>(|b| {
+            let round = b.insert_pipeline_round(&task.id, &head, None, 100)?;
+            assert_eq!(round.report_ref, None);
+            assert_eq!(b.insert_pipeline_round(&task.id, &head, None, 101)?, round);
+            assert!(b.attach_pipeline_report(&task.id, 1, &head, 0).is_err());
+            assert!(b.attach_pipeline_report(&task.id, 1, &"d".repeat(40), 7).is_err());
+            Ok(())
+        }).unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        db.board::<_, rusqlite::Error>(|b| {
+            assert_eq!(b.pipeline_round(&task.id, 1, &head)?.unwrap().report_ref, None);
+            let attached = b.attach_pipeline_report(&task.id, 1, &head, 7)?;
+            assert_eq!((attached.ordinal, attached.created_at, attached.report_ref), (1, 100, Some(7)));
+            assert_eq!(b.attach_pipeline_report(&task.id, 1, &head, 7)?, attached);
+            assert!(b.attach_pipeline_report(&task.id, 1, &head, 8).is_err());
+            b.c.execute("INSERT INTO task_review_cycles (task_id, cycle) VALUES (?1, 2)", [&task.id])?;
+            assert!(b.attach_pipeline_report(&task.id, 1, &head, 7).is_err());
+            assert_eq!(b.insert_pipeline_round(&task.id, &head, None, 200)?.ordinal, 1);
+            assert_eq!(b.attach_pipeline_report(&task.id, 2, &head, 9)?.report_ref, Some(9));
+            Ok(())
+        }).unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        db.board::<_, rusqlite::Error>(|b| {
+            assert_eq!(b.pipeline_round(&task.id, 1, &head)?.unwrap().report_ref, Some(7));
+            assert_eq!(b.pipeline_round(&task.id, 2, &head)?.unwrap().report_ref, Some(9));
+            Ok(())
+        }).unwrap();
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pipeline_rounds_survive_restart_and_legacy_migration() {
+        let dir = std::env::temp_dir().join(format!("jgt-pipeline-test-{}", ulid::Ulid::generate()));
+        let path = dir.join("hub.db");
+        let head = "a".repeat(40);
+        let next_head = "b".repeat(64);
+        let db = Db::open(&path).unwrap();
+        let task = db.board::<_, rusqlite::Error>(|b| b.insert_task(&NewTask {
+            workspace: "/synthetic", title: "task", description: "", priority: TaskPriority::Normal,
+            status: TaskStatus::Backlog, parent_id: None,
+        })).unwrap();
+        db.board::<_, rusqlite::Error>(|b| {
+            let first = b.insert_pipeline_round(&task.id, &head, Some(10), 100)?;
+            assert_eq!((first.cycle, first.ordinal), (1, 1));
+            assert_eq!(b.insert_pipeline_round(&task.id, &head, Some(11), 101)?, first);
+            assert_eq!(b.insert_pipeline_round(&task.id, &next_head, Some(12), 102)?.ordinal, 2);
+            assert!(b.insert_pipeline_round(&task.id, "short", Some(1), 1).is_err());
+            b.c.execute("INSERT INTO task_review_cycles (task_id, cycle) VALUES (?1, 2)", [&task.id])?;
+            let reopened = b.insert_pipeline_round(&task.id, &head, Some(13), 103)?;
+            assert_eq!((reopened.cycle, reopened.ordinal), (2, 1));
+            Ok(())
+        }).unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        db.board::<_, rusqlite::Error>(|b| {
+            assert_eq!(b.pipeline_round(&task.id, 1, &head)?.unwrap().report_ref, Some(10));
+            assert_eq!(b.pipeline_round(&task.id, 1, &head)?.unwrap().report_path, None);
+            assert_eq!(b.pipeline_round(&task.id, 2, &head)?.unwrap().report_ref, Some(13));
+            Ok(())
+        }).unwrap();
+        drop(db);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("ALTER TABLE task_pipeline_rounds RENAME TO current_rounds;
+            CREATE TABLE task_pipeline_rounds (
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                cycle INTEGER NOT NULL CHECK (cycle > 0), ordinal INTEGER NOT NULL CHECK (ordinal > 0),
+                head TEXT NOT NULL CHECK (length(head) IN (40, 64) AND head NOT GLOB '*[^0-9a-f]*'),
+                report_ref INTEGER NOT NULL CHECK (report_ref > 0), created_at INTEGER NOT NULL,
+                PRIMARY KEY (task_id, cycle, ordinal), UNIQUE (task_id, cycle, head));
+            INSERT INTO task_pipeline_rounds SELECT task_id, cycle, ordinal, head, report_ref, created_at FROM current_rounds;
+            DROP TABLE current_rounds; PRAGMA user_version = 20;").unwrap();
+        drop(conn);
+        let db = Db::open(&path).unwrap();
+        db.board::<_, rusqlite::Error>(|b| {
+            assert_eq!(b.pipeline_round(&task.id, 1, &head)?.unwrap().report_ref, Some(10));
+            assert_eq!(b.pipeline_round(&task.id, 2, &head)?.unwrap().report_ref, Some(13));
+            assert_eq!(b.pipeline_round(&task.id, 1, &head)?.unwrap().report_path, None);
+            assert_eq!(b.insert_pipeline_round(&task.id, &"e".repeat(40), None, 105)?.ordinal, 2);
+            Ok(())
+        }).unwrap();
+        drop(db);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TABLE task_pipeline_rounds; PRAGMA user_version = 19;").unwrap();
+        drop(conn);
+        let db = Db::open(&path).unwrap();
+        db.board::<_, rusqlite::Error>(|b| {
+            assert!(b.task(&task.id)?.is_some());
+            assert_eq!(b.insert_pipeline_round(&task.id, &head, Some(14), 104)?.cycle, 2);
+            Ok(())
+        }).unwrap();
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TaskMergeBinding {
     pub binding_id: String,
@@ -1287,6 +1475,62 @@ pub(crate) struct TaskMergeBinding {
 }
 
 impl Board<'_> {
+    /// Record one failure per head in the current cycle; a retry returns the original record.
+    pub fn insert_pipeline_round(&self, task_id: &str, head: &str, report_ref: Option<i64>, created_at: i64) -> rusqlite::Result<jgt_core::PipelineFailureRound> {
+        let cycle = self.review_cycle(task_id)?;
+        self.c.execute("INSERT INTO task_pipeline_rounds (task_id, cycle, ordinal, head, report_ref, created_at)
+            VALUES (?1, ?2, (SELECT COALESCE(MAX(ordinal), 0) + 1 FROM task_pipeline_rounds WHERE task_id = ?1 AND cycle = ?2), ?3, ?4, ?5)
+            ON CONFLICT (task_id, cycle, head) DO NOTHING", params![task_id, cycle, head, report_ref, created_at])?;
+        self.pipeline_round(task_id, cycle, head)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+    }
+
+    /// Attach a report once, scoped to the current cycle; retries with the same ID succeed.
+    pub fn attach_pipeline_report(&self, task_id: &str, cycle: i64, head: &str, report_ref: i64) -> rusqlite::Result<jgt_core::PipelineFailureRound> {
+        if report_ref <= 0 || self.review_cycle(task_id)? != cycle {
+            return Err(rusqlite::Error::InvalidParameterName("invalid report reference or cycle".into()));
+        }
+        self.c.execute("UPDATE task_pipeline_rounds SET report_ref = ?4
+            WHERE task_id = ?1 AND cycle = ?2 AND head = ?3 AND report_ref IS NULL",
+            params![task_id, cycle, head, report_ref])?;
+        let round = self.pipeline_round(task_id, cycle, head)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        if round.report_ref != Some(report_ref) {
+            return Err(rusqlite::Error::InvalidParameterName("conflicting report reference".into()));
+        }
+        Ok(round)
+    }
+
+    /// Attach the task's confined CI report path once.
+    pub fn attach_pipeline_report_path(&self, task_id: &str, cycle: i64, head: &str, report_path: &str) -> rusqlite::Result<jgt_core::PipelineFailureRound> {
+        let task = self.task(task_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let invalid = || rusqlite::Error::InvalidParameterName("invalid report path or cycle".into());
+        let run = task.run_id.as_deref().ok_or_else(invalid)?;
+        if run.is_empty() || !run.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') || self.review_cycle(task_id)? != cycle {
+            return Err(invalid());
+        }
+        let path = Path::new(report_path);
+        jgt_core::confined::validate_file_path(path).map_err(|_| invalid())?;
+        let prefix = format!(".team/runs/{run}/worker-results/ci-failure-{}-{head}-", task.key);
+        let suffix = report_path.strip_prefix(&prefix).and_then(|s| s.strip_suffix(".md")).ok_or_else(invalid)?;
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        self.c.execute("UPDATE task_pipeline_rounds SET report_path = ?4
+            WHERE task_id = ?1 AND cycle = ?2 AND head = ?3 AND report_path IS NULL",
+            params![task_id, cycle, head, report_path])?;
+        let round = self.pipeline_round(task_id, cycle, head)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        if round.report_path.as_deref() != Some(report_path) {
+            return Err(rusqlite::Error::InvalidParameterName("conflicting report path".into()));
+        }
+        Ok(round)
+    }
+
+    pub fn pipeline_round(&self, task_id: &str, cycle: i64, head: &str) -> rusqlite::Result<Option<jgt_core::PipelineFailureRound>> {
+        self.c.query_row("SELECT ordinal, report_ref, created_at, report_path FROM task_pipeline_rounds WHERE task_id = ?1 AND cycle = ?2 AND head = ?3",
+            params![task_id, cycle, head], |row| Ok(jgt_core::PipelineFailureRound {
+                task_id: task_id.into(), cycle, ordinal: row.get(0)?, head: head.into(), report_ref: row.get(1)?, created_at: row.get(2)?, report_path: row.get(3)?,
+            })).optional()
+    }
+
     pub(crate) fn review_cycle(&self, task_id: &str) -> rusqlite::Result<i64> {
         self.c.query_row("SELECT COALESCE((SELECT cycle FROM task_review_cycles WHERE task_id = ?1), 1)", [task_id], |row| row.get(0))
     }
@@ -1701,10 +1945,10 @@ impl Board<'_> {
     /// Tasks in Working, Testing or Review across all workspaces with each task's last activity timestamp.
     pub fn in_progress_tasks(&self) -> rusqlite::Result<Vec<(Task, i64)>> {
         let mut stmt = self.c.prepare(&format!(
-            "SELECT {TASK_COLUMNS}, MAX(t.updated_at, COALESCE((SELECT MAX(e.created_at) FROM task_events e WHERE e.task_id = t.id), 0))
+            "SELECT {TASK_COLUMNS}, MAX(t.updated_at, COALESCE((SELECT MAX(e.created_at) FROM task_events e WHERE e.task_id = t.id), 0)) AS last_activity
              FROM tasks t WHERE t.status IN ('working', 'testing', 'review') AND t.archived = 0"
         ))?;
-        stmt.query_map([], |row| Ok((task_from_row(row)?, row.get(26)?)))?
+        stmt.query_map([], |row| Ok((task_from_row(row)?, row.get("last_activity")?)))?
             .collect()
     }
 

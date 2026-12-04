@@ -163,6 +163,7 @@ impl Files<'_> {
                 }
                 let mut file = std::fs::OpenOptions::new()
                     .create(true)
+                    .create_new(mode == confined::WriteMode::CreateNew)
                     .write(true)
                     .append(mode == confined::WriteMode::Append)
                     .truncate(mode == confined::WriteMode::Replace)

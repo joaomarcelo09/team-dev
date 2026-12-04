@@ -2134,6 +2134,7 @@ mod board {
         requests: std::sync::Mutex<Vec<ExpectedPullRequest>>,
         on_verify: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
         tree: std::sync::Mutex<Option<ReviewedTree>>,
+        pipeline_state: std::sync::Mutex<Option<jgt_core::pipeline::CheckState>>,
     }
 
     struct FakeRepositoryResolver {
@@ -2167,11 +2168,25 @@ mod board {
                 requests: std::sync::Mutex::new(Vec::new()),
                 on_verify: std::sync::Mutex::new(None),
                 tree: std::sync::Mutex::new(None),
+                pipeline_state: std::sync::Mutex::new(None),
             }
         }
     }
 
     impl MergeVerifier for FakeMergeVerifier {
+        fn pipeline(&self, expected: &ExpectedPullRequest, head: &str) -> jgt_core::pipeline::PipelineObservation {
+            use jgt_core::pipeline::{PipelineCheck, PipelineEvidence, PipelineIdentity, PipelineObservation};
+            let state = *self.pipeline_state.lock().unwrap();
+            let Some(state) = state else { return PipelineObservation::Unavailable; };
+            PipelineObservation::Checks(PipelineEvidence {
+                identity: PipelineIdentity {
+                    provider: "github".into(), host: expected.hostname.clone(),
+                    repository: expected.repository.clone(), pull_request: expected.number, head: head.into(),
+                },
+                complete: true, fresh: true,
+                checks: vec![PipelineCheck { name: "build".into(), head: head.into(), state, log_excerpt: None }],
+            })
+        }
         fn verify_tree(&self, _expected: &ExpectedPullRequest, tree: &ReviewedTree) -> Result<(), MergeVerificationError> {
             if self.tree.lock().unwrap().as_ref() == Some(tree) { Ok(()) } else { Err(MergeVerificationError::ProviderError) }
         }
@@ -6453,6 +6468,91 @@ mod board {
             "{why}"
         );
         assert_eq!(t.get(&task).status, ToMerge);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn independent_ci_fixes_preserve_review_and_use_distinct_snapshots() {
+        use jgt_core::pipeline::{CheckState, PipelineOutcome};
+        use std::process::Command;
+
+        let folder = temp_project("ci-direct-fixes");
+        let team = team_in(folder.to_str().unwrap());
+        set_team_type(&team, TeamType::Independent);
+        team.set_git_switches(true, true, true, true);
+        let working = team.working("CI fix");
+        let worktree = folder.join(".team/worktrees").join(working.key.to_lowercase());
+        std::fs::create_dir_all(&worktree).unwrap();
+        let git = |args: &[&str]| -> String {
+            let output = Command::new("git").arg("-C").arg(&worktree).args(args).output().unwrap();
+            assert!(output.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q", "-b", "ci-task"]);
+        git(&["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "initial"]);
+        let key = working.key.to_lowercase();
+        let prefix = format!("refs/jgt/{key}/commit-plan/epochs");
+        let initial_head = git(&["rev-parse", "HEAD"]);
+        let initial_tree = git(&["rev-parse", "HEAD^{tree}"]);
+        git(&["update-ref", &format!("{prefix}/000001/base"), &initial_head]);
+        git(&["update-ref", &format!("{prefix}/000001/rounds/000001-000001/start"), &initial_tree]);
+        git(&["update-ref", &format!("{prefix}/000001/rounds/000001-000001/end"), &initial_tree]);
+        let mut patch = PatchTaskRequest::new(team.coordinator());
+        patch.run_id = Some("ci-test-run".into());
+        patch.pr_url = Some(Some("https://example.test/org/project/pull/42".into()));
+        team.hub.patch_task(&working.id, None, &patch).unwrap();
+        let reviewed = team.pass(&working, ReviewDecision::Approved, vec![]);
+        let mut task = team.mv_full(&reviewed, Done).unwrap().task;
+        assert_eq!(task.status, ToMerge);
+        let original_reviews = task.completed_review_rounds;
+        let verifier = std::sync::Arc::new(FakeMergeVerifier::new(&team.ws, Ok(Some("org/project".into())), Ok(None)));
+        team.hub.set_merge_verifier_for_test(verifier.clone());
+        let first_head = git(&["rev-parse", "HEAD"]);
+        let first_report = format!(".team/runs/ci-test-run/worker-results/ci-failure-{}-{first_head}-0.md", task.key);
+        *verifier.pipeline_state.lock().unwrap() = Some(CheckState::Pending);
+        assert!(team.mv_with_reason(&task, Working, &format!("ci failure: {first_report}")).is_err());
+        assert_eq!(team.get(&task).pipeline_fix_rounds, 0);
+        *verifier.pipeline_state.lock().unwrap() = Some(CheckState::Failed);
+        assert!(team.mv_with_reason(&task, Working, "ci failure: ../outside").is_err());
+        assert_eq!(team.get(&task).pipeline_fix_rounds, 0);
+
+        for fix in 1..=2 {
+            let failed_head = git(&["rev-parse", "HEAD"]);
+            let report = format!(".team/runs/ci-test-run/worker-results/ci-failure-{}-{failed_head}-0.md", task.key);
+            task = team.mv_with_reason(&task, Working, &format!("ci failure: {report}")).unwrap().task;
+            assert!(task.pipeline_fix_active);
+            assert_eq!(task.pipeline_fix_rounds, fix);
+            assert_eq!(task.completed_review_rounds, original_reviews);
+            assert_eq!(task.review_result.as_ref().unwrap().decision, ReviewDecision::Approved);
+            std::fs::write(worktree.join("fix.txt"), format!("fix {fix}\n")).unwrap();
+            git(&["add", "fix.txt"]);
+            team.mv(&task, Testing).unwrap();
+            assert!(team.mv_full(&task, Done).is_err(), "a CI fix must have passing tests");
+            team.test(&task, TestStatus::Pass).unwrap();
+            assert!(team.mv_full(&task, Done).is_err(), "a CI fix must have its own tested snapshot");
+            let updated_tree = git(&["write-tree"]);
+            let base_tree = git(&["rev-parse", "HEAD^{tree}"]);
+            let epoch = fix + 1;
+            let round = fix + 1;
+            git(&["update-ref", &format!("{prefix}/{epoch:06}/base"), &failed_head]);
+            git(&["update-ref", &format!("{prefix}/{epoch:06}/rounds/{round:06}-{round:06}/start"), &base_tree]);
+            git(&["update-ref", &format!("{prefix}/{epoch:06}/rounds/{round:06}-{round:06}/end"), &updated_tree]);
+            let moved = team.mv_full(&task, Done).unwrap();
+            assert_eq!(moved.task.status, ToMerge);
+            assert!(!moved.task.pipeline_fix_active);
+            assert_eq!(moved.task.completed_review_rounds, original_reviews);
+            assert_eq!(&moved.git_steps[..2], &["commit", "push"]);
+            assert_eq!(team.hub.db.board(|b| b.task_merge_binding(&task.id)).unwrap().unwrap().reviewed_tree.as_deref(), Some(updated_tree.as_str()));
+            git(&["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", &format!("ci fix {fix}")]);
+            task = team.get(&task);
+        }
+        *verifier.pipeline_state.lock().unwrap() = Some(CheckState::Passed);
+        assert!(matches!(team.hub.task_pipeline_observation(&task.id, None).0, PipelineOutcome::Passed));
+        team.hub.db.board::<_, rusqlite::Error>(|b| {
+            b.c.execute("UPDATE task_merge_bindings SET reviewed_tree = ?2 WHERE task_id = ?1", rusqlite::params![task.id, initial_tree])?;
+            Ok(())
+        }).unwrap();
+        assert!(matches!(team.hub.task_pipeline_observation(&task.id, None).0, PipelineOutcome::Unavailable));
         let _ = std::fs::remove_dir_all(folder);
     }
 

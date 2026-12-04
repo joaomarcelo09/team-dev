@@ -442,3 +442,15 @@ pub struct TasksResponse {
 pub struct TaskEventsResponse {
     pub events: Vec<TaskEvent>,
 }
+
+/// Safe, task-bound CI observation.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TaskPipelineResponse {
+    Passed { #[serde(default, skip_serializing_if = "Option::is_none")] head: Option<String> },
+    Failed { checks: Vec<String>, #[serde(default, skip_serializing_if = "Option::is_none")] head: Option<String> },
+    Pending { #[serde(default, skip_serializing_if = "Option::is_none")] head: Option<String> },
+    NoChecks { #[serde(default, skip_serializing_if = "Option::is_none")] head: Option<String> },
+    Unavailable,
+    Timeout { #[serde(default, skip_serializing_if = "Option::is_none")] head: Option<String> },
+}

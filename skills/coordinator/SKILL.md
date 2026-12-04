@@ -136,9 +136,9 @@ the scope and limitations in the decision, including what was and was not review
 reviewer requests changes before round three, the card stays in Review waiting for the user. After
 the user sends it back, the fix round goes through a fresh coder, green tests and a fix-only review.
 In both team modes, after three review rounds the review passes; preserve each remaining finding as
-a linked Backlog issue and record the three-round rule and findings with the decision. A CI-fix round
-uses this path only when the current task flow and gates support it; do not assume a wait/retry
-automation or back-route exists. A big task
+a linked Backlog issue and record the three-round rule and findings with the decision. An independent
+CI failure follows the direct CI-fix flow below; it does not start a reviewer or consume a reviewer
+round. A big task
 (frontend + backend, several services) may use several coders, one piece each, all started with the
 same `--task-id` and the same `--worktree` (one after another, never in parallel: only one coder runs
 at a time), never one card per coder piece (cards for subtasks only for follow-ups). The reviewer's brief
@@ -213,6 +213,17 @@ they do not verify a merge.
 Existing independent-team cards in hidden To commit, To push or To open PR columns stay there.
 Ignore them: do not migrate or delete them, and do not dispatch Git steps for them. The hub checks
 every gate: **a refusal (409 or 403) is final.** Report it to the user; never work around it.
+
+**Independent CI failure:** When the Git-coder returns `pipeline.status=failed`, use the report path
+from its result and move the card from To merge to Working with `reason: "ci failure: <reportPath>"`.
+The hub rechecks the failing task PR/head, records the pipeline round and keeps the review history.
+Start a fresh coder on the same task and worktree with the report path. Do not start a reviewer for
+CI analysis. Once the coder reports green tests, move to Testing, record `test_result` pass, and save
+the tested snapshot with `jg-team-dev snapshot --task JGT-n`. Move to Done to route back to To merge;
+run the returned commit/push steps with the Git-coder, which polls CI again. Do not count a CI
+failure, Git-coder return, pending check or timeout as a reviewer round. On timeout keep waiting;
+on unavailable/stale evidence stop and report it. Never merge until the matching CI passes or no
+checks are confirmed. The report may state that a raw log excerpt is unavailable.
 
 - **A queue message is the request**: `[jg-team-dev] Task JGT-n "…" is on the queue`. Take
   queued tasks in board order (`task_list status=on_queue`), one at a time unless the WIP limit

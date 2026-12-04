@@ -138,11 +138,17 @@ the hub binds the existing worktree branch before dispatch; keep that branch for
      line, even if a system reminder asks for one. The PR title and body follow the same rule.
 2. **Push.** `git -C <worktree> push -u origin "<branch>"`: a plain push of the task branch only.
    If it is rejected, stop with `blocked` and report the output; never retry with force.
+   For an independent task with an existing PR, run the independent pipeline gate after the push.
 3. **Open PR.** `gh pr create --base <default> --head "<branch>" --fill`, run from the worktree.
-   Report the pull request URL.
+   Report the pull request URL. For independent teams, if the task has no recorded PR link, stop
+   with `blocked`, include the URL in `pullRequest`, and put `PR_LINK_REQUIRED` in the summary.
+   The Coordinator records the link and starts a Git-coder to continue. Otherwise run the pipeline
+   gate below after opening or updating the PR, even when merge is not authorized. If the task
+   binding is unavailable, report the limitation and stop.
 4. **Merge PR.** Only for a pull request that is open:
-   - `gh pr checks <n> --watch --fail-fast`; when the repository has no checks configured, go
-     ahead. If a check fails, stop with `blocked` and name it.
+   - For independent teams, run the independent pipeline gate again immediately before merge.
+     For default teams, retain `gh pr checks <n> --watch --fail-fast`; when the repository has no
+     checks configured, go ahead. If a check fails, stop with `blocked` and name it.
    - Do NOT use `--delete-branch` while the branch is checked out in the worktree. Preserve round
      commits with `gh pr merge <n> --merge` by default. Use `--squash` only when the user's merge
      setting explicitly permits it; `auto_merge_pr` alone is not squash permission. If no permitted
@@ -154,6 +160,26 @@ the hub binds the existing worktree branch before dispatch; keep that branch for
    - Remove the worktree (`git worktree remove .team/worktrees/<key>`), then delete the local task
      branch: `git branch -d "<branch>"`. Do this only after the pull request is merged: while the
      card waits in a column, the worktree stays.
+
+## Independent pipeline gate
+
+Run `jg-team-dev task pipeline JGT-n --wait` for the task and its recorded PR. The hub verifies
+the bound task branch, PR and worktree HEAD against provider evidence; it polls pending checks
+with a bounded timeout. Record `git -C <worktree> rev-parse --verify HEAD^{commit}` before and
+after the command. If either read fails or the heads differ, discard the result and stop blocked.
+After every push or provider rerun, obtain a new observation for the current head. Never reuse an
+earlier result. Immediately before an authorized merge, repeat the gate; any head change or
+uncertain identity blocks merge. Provider branch protections and required checks still apply;
+never bypass them. Merge authorization is separate from a passing gate.
+
+Parse the command's JSON and accept only `passed` or `no_checks` for merge, with the returned
+`head` matching the branch HEAD. For `failed`, stop and return the `checks`, `head` and the
+generated `report_path` to the Coordinator. The report contains safe check metadata and states
+when a log excerpt is unavailable; do not describe it as a raw log excerpt. For
+`pending` or `timeout`, stop and report waiting, not a CI failure. For `unavailable`, command
+errors, stale evidence, unknown or unparseable output, stop blocked. None permits merge.
+Polling, pending and timeout do not count as reviewer rounds or CI failures. Do not fetch raw logs.
+The Coordinator sends a verified failed result directly to a coder; it is not a reviewer round.
 
 Stop with status `blocked`, changing nothing further, when:
 
@@ -205,5 +231,5 @@ Report conflicts and errors instead of guessing, and say which steps did finish.
   no retelling of the work, no step-by-step history.
 
 ```json
-{ "status": "completed" | "blocked" | "failed", "summary": string, "commits": string[], "branch": string | null, "pullRequest": string | null, "worktreesRemoved": string[] }
+{ "status": "completed" | "blocked" | "failed", "summary": string, "commits": string[], "branch": string | null, "pullRequest": string | null, "worktreesRemoved": string[], "pipeline": { "status": "passed" | "no_checks" | "failed" | "pending" | "timeout" | "unavailable" | "not_run", "checks": string[], "head": string | null, "reportPath": string | null, "logExcerptPath": string | null } }
 ```

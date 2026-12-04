@@ -11,6 +11,7 @@ pub mod harness;
 pub mod launch;
 pub mod model;
 pub mod paths;
+pub mod pipeline;
 pub mod procs;
 pub mod registry;
 pub mod repository_identity;

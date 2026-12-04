@@ -142,6 +142,7 @@ mod tests {
     #[test]
     fn test_agents_set_coordinator() {
         let dir = temp_dir("coord");
+        TeamAgents::resolve(&Config::default().team, &dir).write(&dir).unwrap();
 
         let set_cmd = AgentsCommand::Set {
             role: "coordinator".into(),

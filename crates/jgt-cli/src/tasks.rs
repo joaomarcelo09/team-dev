@@ -33,6 +33,19 @@ pub enum TaskCommand {
     },
     /// Show a task.
     Show { task: String },
+    /// Observe the task pull request CI status.
+    Pipeline {
+        task: String,
+        /// Poll pending checks until they finish or the timeout expires.
+        #[arg(long)]
+        wait: bool,
+        /// Seconds between observations (requires --wait).
+        #[arg(long, default_value_t = 15, requires = "wait", value_parser = clap::value_parser!(u64).range(1..))]
+        interval_seconds: u64,
+        /// Maximum wait in seconds (requires --wait).
+        #[arg(long, default_value_t = 1800, requires = "wait", value_parser = clap::value_parser!(u64).range(1..))]
+        timeout_seconds: u64,
+    },
     /// Create a task (in Backlog, or On Queue with --queue).
     Create {
         #[arg(long)]
@@ -222,9 +235,110 @@ impl Board {
     }
 }
 
+async fn poll_pipeline<Observe, Observation, Now, Sleep, Sleeping>(
+    mut observe: Observe,
+    now: Now,
+    mut sleep: Sleep,
+    interval: std::time::Duration,
+    timeout: std::time::Duration,
+) -> TaskPipelineResponse
+where
+    Observe: FnMut() -> Observation,
+    Observation: std::future::Future<Output = TaskPipelineResponse>,
+    Now: Fn() -> std::time::Duration,
+    Sleep: FnMut(std::time::Duration) -> Sleeping,
+    Sleeping: std::future::Future<Output = ()>,
+{
+    let start = now();
+    let mut last_head = None;
+    loop {
+        let remaining = timeout.saturating_sub(now().saturating_sub(start));
+        let result = match tokio::time::timeout(remaining, observe()).await {
+            Ok(result) => result,
+            Err(_) => return TaskPipelineResponse::Timeout { head: last_head },
+        };
+        if let TaskPipelineResponse::Pending { head } = &result {
+            last_head = head.clone();
+        }
+        if now().saturating_sub(start) >= timeout {
+            return TaskPipelineResponse::Timeout { head: last_head };
+        }
+        if !matches!(result, TaskPipelineResponse::Pending { .. }) {
+            return result;
+        }
+        let remaining = timeout.saturating_sub(now().saturating_sub(start));
+        sleep(interval.min(remaining)).await;
+        if now().saturating_sub(start) >= timeout {
+            return TaskPipelineResponse::Timeout { head: last_head };
+        }
+    }
+}
+
+fn pipeline_output(workspace: &std::path::Path, task: &Task, result: TaskPipelineResponse) -> Result<serde_json::Value> {
+    let TaskPipelineResponse::Failed { checks, head } = result else {
+        return Ok(serde_json::to_value(result)?);
+    };
+    let checks: Vec<_> = checks.iter().map(|s| jgt_core::pipeline::safe_check_label(s).to_owned()).collect();
+    let head = head.filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        .context("failed pipeline has no valid head")?;
+    let (prefix, number) = task.key.split_once('-').context("invalid task key")?;
+    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_uppercase()) || number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("invalid task key");
+    }
+    let run = task.run_id.as_deref().context("failed pipeline has no task run")?;
+    if run.is_empty() || !run.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        bail!("invalid task run id");
+    }
+    let mut report = format!("# CI failure\n\nTask: {}\nHead: {}\n\nFailed checks:\n", task.key, head);
+    for check in &checks {
+        report.push_str(&format!("- {check}\n"));
+    }
+    report.push_str("\nLog excerpt unavailable.\n");
+    let base = std::path::Path::new(".team").join("runs").join(run).join("worker-results");
+    for n in 0..1000 {
+        let rel = base.join(format!("ci-failure-{}-{}-{n}.md", task.key, head));
+        match jgt_core::confined::write(workspace, &rel, report.as_bytes(), jgt_core::confined::WriteMode::CreateNew) {
+            Ok(()) => {
+                let mut output = serde_json::to_value(TaskPipelineResponse::Failed { checks, head: Some(head) })?;
+                output["report_path"] = serde_json::json!(workspace.join(rel));
+                return Ok(output);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    bail!("could not create CI failure report")
+}
+
 pub async fn command(args: TaskArgs) -> Result<()> {
     let cx = Board::new(args.workspace).await?;
     match args.command {
+        TaskCommand::Pipeline { task, wait, interval_seconds, timeout_seconds } => {
+            let session = match &cx.actor {
+                ActorRequest::Session { session } => session,
+                ActorRequest::User => bail!("a Coordinator or git-coder session is required"),
+            };
+            let path = format!("{}&session={}", cx.path(&task, "/pipeline"), encode_query(session));
+            let result: TaskPipelineResponse = if wait {
+                let timeout = std::time::Duration::from_secs(timeout_seconds);
+                let start = std::time::Instant::now();
+                poll_pipeline(
+                    || async { cx.client.get(&path).await.unwrap_or(TaskPipelineResponse::Unavailable) },
+                    || start.elapsed(),
+                    tokio::time::sleep,
+                    std::time::Duration::from_secs(interval_seconds),
+                    timeout,
+                ).await
+            } else {
+                cx.client.get(&path).await?
+            };
+            if matches!(result, TaskPipelineResponse::Failed { .. }) {
+                let task: Task = cx.client.get(&cx.path(&task, "")).await?;
+                println!("{}", pipeline_output(std::path::Path::new(&cx.workspace), &task, result)?);
+            } else {
+                println!("{}", serde_json::to_string(&result)?);
+            }
+        }
         TaskCommand::List { all } => {
             let r: TasksResponse = cx.client.get(&cx.list_path(all)).await?;
             if r.tasks.is_empty() {
@@ -494,6 +608,114 @@ pub(crate) fn show(t: &Task) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_report_is_confined_and_omits_unclassified_labels() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("jgt-pipeline-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut task = Task::new("/w", 1, "test", TaskStatus::Working);
+        task.run_id = Some("run-1".into());
+        let failed = TaskPipelineResponse::Failed { checks: vec!["build".into(), "secret-token-123".into(), "x".repeat(100)], head: Some("a".repeat(40)) };
+        let output = pipeline_output(&root, &task, failed.clone()).unwrap();
+        assert_eq!(output["checks"], serde_json::json!(["build", "[omitted label]", "[omitted label]"]));
+        let path = PathBuf::from(output["report_path"].as_str().unwrap());
+        let report = std::fs::read_to_string(&path).unwrap();
+        assert!(report.contains("- build\n") && report.contains("Log excerpt unavailable."));
+        assert!(!report.contains("secret-token-123"));
+        let next = pipeline_output(&root, &task, failed.clone()).unwrap();
+        assert_ne!(output["report_path"], next["report_path"]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), report);
+        assert_eq!(pipeline_output(&root, &task, TaskPipelineResponse::Passed { head: None }).unwrap(), serde_json::json!({"status": "passed"}));
+        task.run_id = Some("../escape".into());
+        assert!(pipeline_output(&root, &task, failed.clone()).is_err());
+        task.run_id = Some("linked".into());
+        symlink(&root, root.join(".team/runs/linked")).unwrap();
+        assert!(pipeline_output(&root, &task, failed).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pipeline_cli_parses_and_decodes_results() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli { #[command(flatten)] task: TaskArgs }
+        let cli = Cli::try_parse_from(["task", "pipeline", "JGT-1"]).unwrap();
+        assert!(matches!(cli.task.command, TaskCommand::Pipeline { task, wait: false, .. } if task == "JGT-1"));
+        let wait = Cli::try_parse_from(["task", "pipeline", "JGT-1", "--wait", "--interval-seconds", "2", "--timeout-seconds", "10"]).unwrap();
+        assert!(matches!(wait.task.command, TaskCommand::Pipeline { wait: true, interval_seconds: 2, timeout_seconds: 10, .. }));
+        assert!(Cli::try_parse_from(["task", "pipeline", "JGT-1", "--wait", "--interval-seconds", "0"]).is_err());
+        assert!(Cli::try_parse_from(["task", "pipeline", "JGT-1", "--timeout-seconds", "10"]).is_err());
+        let result: TaskPipelineResponse = serde_json::from_str(r#"{"status":"failed","checks":["build"]}"#).unwrap();
+        assert_eq!(result, TaskPipelineResponse::Failed { checks: vec!["build".into()], head: None });
+        let unavailable: TaskPipelineResponse = serde_json::from_str(r#"{"status":"unavailable"}"#).unwrap();
+        assert_eq!(unavailable, TaskPipelineResponse::Unavailable);
+        for status in ["passed", "pending", "no_checks", "timeout"] {
+            let json = format!(r#"{{"status":"{status}"}}"#);
+            let response: TaskPipelineResponse = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&response).unwrap(), json);
+        }
+    }
+
+    #[tokio::test]
+    async fn pipeline_wait_polls_until_terminal_or_timeout() {
+        use std::{cell::{Cell, RefCell}, collections::VecDeque, time::Duration};
+
+        async fn run(observations: Vec<TaskPipelineResponse>, timeout: u64) -> (TaskPipelineResponse, usize) {
+            let clock = Cell::new(Duration::ZERO);
+            let calls = Cell::new(0);
+            let observations = RefCell::new(VecDeque::from(observations));
+            let result = poll_pipeline(
+                || {
+                    calls.set(calls.get() + 1);
+                    std::future::ready(observations.borrow_mut().pop_front().expect("unexpected poll"))
+                },
+                || clock.get(),
+                |duration| {
+                    clock.set(clock.get() + duration);
+                    std::future::ready(())
+                },
+                Duration::from_secs(2),
+                Duration::from_secs(timeout),
+            ).await;
+            (result, calls.get())
+        }
+
+        use TaskPipelineResponse::*;
+        let pending = |head: &str| Pending { head: Some(head.into()) };
+        let passed = Passed { head: Some("b".into()) };
+        assert_eq!(run(vec![pending("a"), passed.clone()], 10).await, (passed, 2));
+        let failure = Failed { checks: vec!["build".into()], head: Some("a".into()) };
+        assert_eq!(run(vec![pending("a"), failure.clone()], 10).await, (failure, 2));
+        let no_checks = NoChecks { head: Some("a".into()) };
+        assert_eq!(run(vec![no_checks.clone()], 10).await, (no_checks, 1));
+        assert_eq!(run(vec![pending("a"), pending("b")], 4).await, (Timeout { head: Some("b".into()) }, 2));
+        assert_eq!(run(vec![Unavailable], 10).await, (Unavailable, 1));
+        assert_eq!(run(vec![pending("a"), Unavailable], 10).await, (Unavailable, 2));
+    }
+
+    #[tokio::test]
+    async fn pipeline_wait_preserves_head_when_observation_hangs() {
+        use std::{cell::Cell, time::{Duration, Instant}};
+        let calls = Cell::new(0);
+        let start = Instant::now();
+        let result = poll_pipeline(
+            || async {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 {
+                    TaskPipelineResponse::Pending { head: Some("a".repeat(40)) }
+                } else {
+                    std::future::pending().await
+                }
+            },
+            || start.elapsed(),
+            tokio::time::sleep,
+            Duration::from_millis(1),
+            Duration::from_millis(20),
+        ).await;
+        assert_eq!(result, TaskPipelineResponse::Timeout { head: Some("a".repeat(40)) });
+    }
 
     #[test]
     fn review_boundary_cli_parses_get_and_set() {

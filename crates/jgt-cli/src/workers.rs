@@ -404,7 +404,7 @@ async fn prepare_worker_start(
         let repos = snapshot::repositories(&workspace, &cwd)?;
         let multi = repos.len() > 1 || repos.first() != Some(&cwd);
         for repo in repos {
-            let number = snapshot::begin_round(&repo, &t.key, t.round().0).with_context(|| {
+            let number = snapshot::begin_round(&repo, &t.key, t.snapshot_round()).with_context(|| {
                 format!(
                     "starting the commit boundary for {} in {}",
                     t.key,

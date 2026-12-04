@@ -7,11 +7,15 @@ use crate::db::TaskMergeBinding;
 use jgt_core::{
     Task,
     config::Git,
+    pipeline::{
+        CheckState, PipelineCheck, PipelineEvidence, PipelineIdentity, PipelineObservation,
+        PipelineOutcome, aggregate,
+    },
     repository_identity::{RepositoryIdentityStore, RepositoryProvider},
 };
 use sha1::{Digest, Sha1};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::OsStr,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -21,7 +25,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(test)]
 use super::Hub;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,6 +131,10 @@ pub(crate) enum MergeVerificationError {
 ///
 /// Implementations must not derive the expected repository or branch from Coordinator/user claims.
 pub(crate) trait MergeVerifier: Send + Sync {
+    fn pipeline(&self, _expected: &ExpectedPullRequest, _head: &str) -> PipelineObservation {
+        PipelineObservation::Unavailable
+    }
+
     fn verify_tree(
         &self,
         _expected: &ExpectedPullRequest,
@@ -437,9 +444,11 @@ fn validate_provider_command(command: &ProviderCommand) -> Result<(), ProviderCo
     let (host_key, valid_endpoint) = match command.program {
         "gh" => (
             "GH_HOST",
-            command.argv.len() == 2
+            (command.argv.len() == 2
+                || (command.argv.len() == 3 && command.argv[2] == "--include"))
                 && command.argv[0] == "api"
-                && valid_github_endpoint(&command.argv[1]),
+                && valid_github_endpoint(&command.argv[1])
+                && (command.argv.len() == 2 || command.argv[1].contains("?per_page=100&page=")),
         ),
         "glab" => (
             "GITLAB_HOST",
@@ -447,7 +456,9 @@ fn validate_provider_command(command: &ProviderCommand) -> Result<(), ProviderCo
                 || (command.argv.len() == 3 && command.argv[2] == "--include"))
                 && command.argv[0] == "api"
                 && valid_gitlab_endpoint(&command.argv[1])
-                && (command.argv.len() == 2 || command.argv[1].contains("/repository/tree?")),
+                && (command.argv.len() == 2
+                    || command.argv[1].contains("?per_page=100&page=")
+                    || command.argv[1].contains("/repository/tree?")),
         ),
         _ => return Err(ProviderCommandError::InvalidCommand),
     };
@@ -473,15 +484,132 @@ fn valid_github_endpoint(endpoint: &str) -> bool {
         return validate_repository_path(repository, HostingProvider::GitHub).is_ok()
             && valid_object_id(commit);
     }
+    if let Some((repository, suffix)) = rest.split_once("/commits/") {
+        if let Some((commit, resource)) = suffix.split_once('/') {
+            return validate_repository_path(repository, HostingProvider::GitHub).is_ok()
+                && valid_object_id(commit)
+                && resource
+                    .split_once("?per_page=100&page=")
+                    .is_some_and(|(kind, page)| {
+                        matches!(kind, "check-runs" | "status") && valid_positive_number(page)
+                    });
+        }
+    }
     false
+}
+
+fn validate_github_pagination(
+    headers: &str,
+    repository: &TrustedRepository,
+    head: &str,
+    resource: &str,
+    page: usize,
+    pages: usize,
+) -> Result<(), MergeVerificationError> {
+    let error = MergeVerificationError::ProviderError;
+    let mut lines = headers.lines();
+    let status = lines.next().ok_or(error.clone())?.trim_end_matches('\r');
+    if !matches!(
+        status,
+        "HTTP/1.1 200 OK" | "HTTP/2.0 200 OK" | "HTTP/2 200 OK" | "HTTP/2.0 200" | "HTTP/2 200"
+    ) {
+        return Err(error);
+    }
+    let mut links = None;
+    for line in lines {
+        let (name, value) = line
+            .trim_end_matches('\r')
+            .split_once(':')
+            .ok_or(error.clone())?;
+        if name.eq_ignore_ascii_case("link") && links.replace(value.trim()).is_some() {
+            return Err(error);
+        }
+    }
+    let mut relations = HashSet::new();
+    if let Some(links) = links {
+        for link in links.split(',') {
+            let (url, relation) = link.trim().split_once(';').ok_or(error.clone())?;
+            let url = url
+                .trim()
+                .strip_prefix('<')
+                .and_then(|v| v.strip_suffix('>'))
+                .ok_or(error.clone())?;
+            let relation = relation
+                .trim()
+                .strip_prefix("rel=\"")
+                .and_then(|v| v.strip_suffix('"'))
+                .ok_or(error.clone())?;
+            if !relations.insert(relation) {
+                return Err(error);
+            }
+            let target = match relation {
+                "next" if page < pages => page + 1,
+                "prev" if page > 1 => page - 1,
+                "first" if page > 1 => 1,
+                "last" if page < pages => pages,
+                _ => return Err(error),
+            };
+            let uri: axum::http::Uri = url.parse().map_err(|_| error.clone())?;
+            let host = if repository.hostname == "github.com" {
+                "api.github.com"
+            } else {
+                &repository.hostname
+            };
+            let prefix = if repository.hostname == "github.com" {
+                ""
+            } else {
+                "/api/v3"
+            };
+            if uri.scheme_str() != Some("https")
+                || uri.authority().map(|v| v.as_str()) != Some(host)
+                || uri.path()
+                    != format!(
+                        "{prefix}/repos/{}/commits/{head}/{resource}",
+                        repository.repository
+                    )
+            {
+                return Err(error);
+            }
+            let mut params = HashMap::new();
+            for param in uri.query().ok_or(error.clone())?.split('&') {
+                let (key, value) = param.split_once('=').ok_or(error.clone())?;
+                if params.insert(key, value).is_some() {
+                    return Err(error);
+                }
+            }
+            if params.len() != 2
+                || params.get("per_page") != Some(&"100")
+                || params.get("page") != Some(&target.to_string().as_str())
+            {
+                return Err(error);
+            }
+        }
+    }
+    if relations.contains("next") != (page < pages) || relations.contains("prev") != (page > 1) {
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn valid_gitlab_endpoint(endpoint: &str) -> bool {
     let Some(rest) = endpoint.strip_prefix("projects/") else {
         return false;
     };
-    if let Some((repository, number)) = rest.split_once("/merge_requests/") {
-        return valid_encoded_gitlab_repository(repository) && valid_positive_number(number);
+    if let Some((repository, suffix)) = rest.split_once("/merge_requests/") {
+        if let Some((number, page)) = suffix.split_once("/pipelines?per_page=100&page=") {
+            return valid_encoded_gitlab_repository(repository)
+                && valid_positive_number(number)
+                && valid_positive_number(page);
+        }
+        return valid_encoded_gitlab_repository(repository) && valid_positive_number(suffix);
+    }
+    if let Some((repository, suffix)) = rest.split_once("/pipelines/") {
+        if let Some((number, page)) = suffix.split_once("/jobs?per_page=100&page=") {
+            return valid_encoded_gitlab_repository(repository)
+                && valid_positive_number(number)
+                && valid_positive_number(page);
+        }
+        return false;
     }
     let Some((repository, query)) = rest.split_once("/repository/tree?ref=") else {
         return false;
@@ -530,6 +658,284 @@ impl CliMergeVerifier {
 
     pub(crate) fn with_host_runner(resolver: Arc<dyn TrustedRepositoryResolver>) -> Self {
         Self::new(resolver, Arc::new(HostCliRunner))
+    }
+
+    /// Read complete evidence for a caller-supplied, independently trusted head.
+    #[allow(dead_code)]
+    pub(crate) fn github_pipeline(
+        &self,
+        expected: &ExpectedPullRequest,
+        head: &str,
+    ) -> PipelineObservation {
+        self.github_pipeline_inner(expected, head)
+            .unwrap_or(PipelineObservation::Unavailable)
+    }
+
+    fn github_pipeline_inner(
+        &self,
+        expected: &ExpectedPullRequest,
+        head: &str,
+    ) -> Result<PipelineObservation, MergeVerificationError> {
+        HeadCommit::new(head)?;
+        let repository = self
+            .resolver
+            .resolve(&expected.workspace)?
+            .ok_or(MergeVerificationError::Unavailable)?;
+        repository.validate_expected(expected, HostingProvider::GitHub)?;
+        let pr = GitHubAdapter::lookup_command(&repository, expected)?;
+        let verify_head = || -> Result<(), MergeVerificationError> {
+            let response = self
+                .runner
+                .run(&pr)
+                .map_err(|_| MergeVerificationError::Unavailable)?;
+            let value: serde_json::Value = serde_json::from_str(&response)
+                .map_err(|_| MergeVerificationError::ProviderError)?;
+            let observed_head = required_object(&value, "head")?;
+            let base = required_object(&value, "base")?;
+            if required_u64(&value, "number")? != expected.number
+                || required_string(&value, "state")? != "open"
+                || required_string(observed_head, "ref")? != expected.branch
+                || required_string(observed_head, "sha")? != head
+                || required_string(required_object(observed_head, "repo")?, "full_name")?
+                    != repository.repository
+                || required_string(required_object(base, "repo")?, "full_name")?
+                    != repository.repository
+            {
+                return Err(MergeVerificationError::ProviderError);
+            }
+            Ok(())
+        };
+        verify_head()?;
+        let mut checks = Vec::new();
+        for (resource, field) in [("check-runs", "check_runs"), ("status", "statuses")] {
+            let mut page = 1usize;
+            let mut expected_total = None;
+            let mut ids = HashSet::new();
+            loop {
+                let command = ProviderCommand {
+                    program: "gh",
+                    argv: vec![
+                        "api".into(),
+                        format!(
+                            "repos/{}/commits/{head}/{resource}?per_page=100&page={page}",
+                            repository.repository
+                        ),
+                        "--include".into(),
+                    ],
+                    environment: vec![("GH_HOST".into(), repository.hostname.clone())],
+                };
+                let response = self
+                    .runner
+                    .run(&command)
+                    .map_err(|_| MergeVerificationError::Unavailable)?;
+                let (headers, body) = response
+                    .split_once("\r\n\r\n")
+                    .or_else(|| response.split_once("\n\n"))
+                    .ok_or(MergeVerificationError::ProviderError)?;
+                let value: serde_json::Value = serde_json::from_str(body)
+                    .map_err(|_| MergeVerificationError::ProviderError)?;
+                if resource == "status" && required_string(&value, "sha")? != head {
+                    return Err(MergeVerificationError::ProviderError);
+                }
+                let items = value
+                    .get(field)
+                    .and_then(|v| v.as_array())
+                    .ok_or(MergeVerificationError::ProviderError)?;
+                let total = usize::try_from(
+                    value
+                        .get("total_count")
+                        .and_then(serde_json::Value::as_u64)
+                        .ok_or(MergeVerificationError::ProviderError)?,
+                )
+                .map_err(|_| MergeVerificationError::ProviderError)?;
+                let pages = total.div_ceil(100).max(1);
+                if pages > 1000
+                    || page > pages
+                    || expected_total.get_or_insert(total) != &total
+                    || items.len() != total.saturating_sub((page - 1) * 100).min(100)
+                {
+                    return Err(MergeVerificationError::ProviderError);
+                }
+                validate_github_pagination(headers, &repository, head, resource, page, pages)?;
+                for item in items {
+                    if !ids.insert(required_u64(item, "id")?) {
+                        return Err(MergeVerificationError::ProviderError);
+                    }
+                    let (name, state) = if resource == "check-runs" {
+                        if required_string(item, "head_sha")? != head {
+                            return Err(MergeVerificationError::ProviderError);
+                        }
+                        let state = match required_string(item, "status")? {
+                            "queued" | "in_progress" | "waiting" | "requested" | "pending" => {
+                                CheckState::Pending
+                            }
+                            "completed" => match required_string(item, "conclusion")? {
+                                "success" | "neutral" | "skipped" => CheckState::Passed,
+                                "failure" | "timed_out" | "cancelled" | "action_required"
+                                | "startup_failure" | "stale" => CheckState::Failed,
+                                _ => CheckState::Unknown,
+                            },
+                            _ => CheckState::Unknown,
+                        };
+                        (required_string(item, "name")?, state)
+                    } else {
+                        let state = match required_string(item, "state")? {
+                            "success" => CheckState::Passed,
+                            "failure" | "error" => CheckState::Failed,
+                            "pending" => CheckState::Pending,
+                            _ => CheckState::Unknown,
+                        };
+                        (required_string(item, "context")?, state)
+                    };
+                    if name.len() > 256 || name.chars().any(char::is_control) {
+                        return Err(MergeVerificationError::ProviderError);
+                    }
+                    checks.push(PipelineCheck {
+                        name: name.to_owned(),
+                        head: head.to_owned(),
+                        state,
+                        log_excerpt: None,
+                    });
+                }
+                if page == pages {
+                    break;
+                }
+                page += 1;
+            }
+        }
+        verify_head()?;
+        if self.resolver.resolve(&expected.workspace)? != Some(repository.clone()) {
+            return Err(MergeVerificationError::Unavailable);
+        }
+        Ok(PipelineObservation::Checks(PipelineEvidence {
+            identity: PipelineIdentity {
+                provider: "github".into(),
+                host: repository.hostname,
+                repository: repository.repository,
+                pull_request: expected.number,
+                head: head.into(),
+            },
+            complete: true,
+            fresh: true,
+            checks,
+        }))
+    }
+
+    /// Read GitLab pipeline and job evidence for an independently trusted head.
+    #[allow(dead_code)]
+    pub(crate) fn gitlab_pipeline(
+        &self,
+        expected: &ExpectedPullRequest,
+        head: &str,
+    ) -> PipelineObservation {
+        self.gitlab_pipeline_inner(expected, head)
+            .unwrap_or(PipelineObservation::Unavailable)
+    }
+
+    fn gitlab_pipeline_inner(
+        &self,
+        expected: &ExpectedPullRequest,
+        head: &str,
+    ) -> Result<PipelineObservation, MergeVerificationError> {
+        HeadCommit::new(head)?;
+        let repository = self
+            .resolver
+            .resolve(&expected.workspace)?
+            .ok_or(MergeVerificationError::Unavailable)?;
+        repository.validate_expected(expected, HostingProvider::GitLab)?;
+        let command = GitLabAdapter::lookup_command(&repository, expected)?;
+        let verify_head = || -> Result<(), MergeVerificationError> {
+            let response = self
+                .runner
+                .run(&command)
+                .map_err(|_| MergeVerificationError::Unavailable)?;
+            let value: serde_json::Value = serde_json::from_str(&response)
+                .map_err(|_| MergeVerificationError::ProviderError)?;
+            let source = required_u64(&value, "source_project_id")?;
+            let target = required_u64(&value, "target_project_id")?;
+            let reference = required_string(required_object(&value, "references")?, "full")?;
+            if required_u64(&value, "iid")? != expected.number
+                || required_string(&value, "state")? != "opened"
+                || required_string(&value, "source_branch")? != expected.branch
+                || required_string(&value, "sha")? != head
+                || source == 0
+                || source != target
+                || reference != format!("{}!{}", repository.repository, expected.number)
+            {
+                return Err(MergeVerificationError::ProviderError);
+            }
+            validate_optional_project_path(&value, "source_project", &repository.repository)?;
+            validate_optional_project_path(&value, "target_project", &repository.repository)?;
+            Ok(())
+        };
+        verify_head()?;
+        let project = encode_url_path_component(&repository.repository);
+        let pipelines = gitlab_pages(
+            self.runner.as_ref(),
+            &repository,
+            &format!(
+                "projects/{project}/merge_requests/{}/pipelines",
+                expected.number
+            ),
+        )?;
+        let mut checks = Vec::new();
+        let mut pipeline_ids = HashSet::new();
+        for pipeline in pipelines {
+            let id = required_u64(&pipeline, "id")?;
+            if id == 0 || !pipeline_ids.insert(id) {
+                return Err(MergeVerificationError::ProviderError);
+            }
+            if required_string(&pipeline, "sha")? != head {
+                continue;
+            }
+            let state = gitlab_check_state(required_string(&pipeline, "status")?);
+            checks.push(PipelineCheck {
+                name: format!("pipeline {id}"),
+                head: head.into(),
+                state,
+                log_excerpt: None,
+            });
+            let jobs = gitlab_pages(
+                self.runner.as_ref(),
+                &repository,
+                &format!("projects/{project}/pipelines/{id}/jobs"),
+            )?;
+            let mut ids = HashSet::new();
+            for job in jobs {
+                let job_id = required_u64(&job, "id")?;
+                let name = required_string(&job, "name")?;
+                if job_id == 0
+                    || !ids.insert(job_id)
+                    || name.trim().is_empty()
+                    || name.len() > 256
+                    || name.chars().any(char::is_control)
+                {
+                    return Err(MergeVerificationError::ProviderError);
+                }
+                checks.push(PipelineCheck {
+                    name: name.into(),
+                    head: head.into(),
+                    state: gitlab_check_state(required_string(&job, "status")?),
+                    log_excerpt: None,
+                });
+            }
+        }
+        verify_head()?;
+        if self.resolver.resolve(&expected.workspace)? != Some(repository.clone()) {
+            return Err(MergeVerificationError::Unavailable);
+        }
+        Ok(PipelineObservation::Checks(PipelineEvidence {
+            identity: PipelineIdentity {
+                provider: "gitlab".into(),
+                host: repository.hostname,
+                repository: repository.repository,
+                pull_request: expected.number,
+                head: head.into(),
+            },
+            complete: true,
+            fresh: true,
+            checks,
+        }))
     }
 
     /// Foundation only: the caller must atomically recheck the returned binding before use.
@@ -662,6 +1068,118 @@ struct GitLabTreeEntry {
     #[serde(rename = "type")]
     kind: String,
     mode: String,
+}
+
+fn gitlab_check_state(status: &str) -> CheckState {
+    match status {
+        "success" | "skipped" => CheckState::Passed,
+        "failed" | "canceled" => CheckState::Failed,
+        "created"
+        | "waiting_for_resource"
+        | "preparing"
+        | "pending"
+        | "running"
+        | "scheduled"
+        | "manual" => CheckState::Pending,
+        _ => CheckState::Unknown,
+    }
+}
+
+fn gitlab_pages(
+    runner: &dyn ProviderCommandRunner,
+    repository: &TrustedRepository,
+    endpoint: &str,
+) -> Result<Vec<serde_json::Value>, MergeVerificationError> {
+    let error = MergeVerificationError::ProviderError;
+    let mut result = Vec::new();
+    let mut totals = None;
+    for page in 1..=1000usize {
+        let command = ProviderCommand {
+            program: "glab",
+            argv: vec![
+                "api".into(),
+                format!("{endpoint}?per_page=100&page={page}"),
+                "--include".into(),
+            ],
+            environment: vec![("GITLAB_HOST".into(), repository.hostname.clone())],
+        };
+        let response = runner
+            .run(&command)
+            .map_err(|_| MergeVerificationError::Unavailable)?;
+        let (headers, body) = response
+            .split_once("\r\n\r\n")
+            .or_else(|| response.split_once("\n\n"))
+            .ok_or(error.clone())?;
+        let mut lines = headers.lines();
+        if !matches!(
+            lines.next().ok_or(error.clone())?.trim_end_matches('\r'),
+            "HTTP/1.1 200 OK" | "HTTP/2.0 200 OK" | "HTTP/2 200 OK" | "HTTP/2.0 200" | "HTTP/2 200"
+        ) {
+            return Err(error);
+        }
+        let mut metadata = HashMap::new();
+        for line in lines {
+            let (key, value) = line
+                .trim_end_matches('\r')
+                .split_once(':')
+                .ok_or(error.clone())?;
+            let key = key.to_ascii_lowercase();
+            if matches!(
+                key.as_str(),
+                "x-page"
+                    | "x-per-page"
+                    | "x-total"
+                    | "x-total-pages"
+                    | "x-next-page"
+                    | "x-prev-page"
+            ) && metadata.insert(key, value.trim().to_owned()).is_some()
+            {
+                return Err(error);
+            }
+        }
+        let get = |key: &str| metadata.get(key).map(String::as_str).ok_or(error.clone());
+        let number = |key: &str| -> Result<usize, MergeVerificationError> {
+            let value = get(key)?;
+            let n: usize = value.parse().map_err(|_| error.clone())?;
+            if n.to_string() != value {
+                return Err(error.clone());
+            }
+            Ok(n)
+        };
+        let total = number("x-total")?;
+        let pages = number("x-total-pages")?;
+        if number("x-page")? != page
+            || number("x-per-page")? != 100
+            || pages != total.div_ceil(100)
+            || pages > 1000
+            || page > pages.max(1)
+            || totals.get_or_insert((total, pages)) != &(total, pages)
+            || get("x-prev-page")?
+                != if page == 1 {
+                    String::new()
+                } else {
+                    (page - 1).to_string()
+                }
+            || get("x-next-page")?
+                != if page < pages {
+                    (page + 1).to_string()
+                } else {
+                    String::new()
+                }
+        {
+            return Err(error);
+        }
+        let batch: Vec<serde_json::Value> =
+            serde_json::from_str(body).map_err(|_| error.clone())?;
+        if batch.len() != total.saturating_sub((page - 1) * 100).min(100) {
+            return Err(error);
+        }
+        result.extend(batch);
+        if page >= pages {
+            return Ok(result);
+        }
+    }
+    Err(error)
 }
 
 fn gitlab_tree_for_commit(
@@ -877,6 +1395,13 @@ where
 }
 
 impl MergeVerifier for CliMergeVerifier {
+    fn pipeline(&self, expected: &ExpectedPullRequest, head: &str) -> PipelineObservation {
+        match expected.provider {
+            HostingProvider::GitHub => self.github_pipeline(expected, head),
+            HostingProvider::GitLab => self.gitlab_pipeline(expected, head),
+        }
+    }
+
     fn verify_tree(
         &self,
         expected: &ExpectedPullRequest,
@@ -1236,6 +1761,351 @@ mod adapter_tests {
         path::PathBuf,
         sync::{Arc, Mutex},
     };
+
+    #[test]
+    fn gitlab_pipeline_checks_complete_evidence() {
+        use jgt_core::pipeline::{PipelineIdentity, PipelineOutcome, aggregate};
+        use std::collections::VecDeque;
+        struct Runner(Mutex<VecDeque<Result<String, ProviderCommandError>>>);
+        impl ProviderCommandRunner for Runner {
+            fn run(&self, command: &ProviderCommand) -> Result<String, ProviderCommandError> {
+                validate_provider_command(command).unwrap();
+                self.0.lock().unwrap().pop_front().unwrap()
+            }
+        }
+        fn page(items: Vec<serde_json::Value>, page: usize, total: usize) -> String {
+            let pages = total.div_ceil(100);
+            format!(
+                "HTTP/2 200 OK\r\nx-page: {page}\r\nx-per-page: 100\r\nx-total: {total}\r\nx-total-pages: {pages}\r\nx-prev-page: {}\r\nx-next-page: {}\r\n\r\n{}",
+                if page > 1 {
+                    (page - 1).to_string()
+                } else {
+                    String::new()
+                },
+                if page < pages {
+                    (page + 1).to_string()
+                } else {
+                    String::new()
+                },
+                serde_json::to_string(&items).unwrap()
+            )
+        }
+        let head = "a".repeat(40);
+        let mr = serde_json::json!({"iid":42,"state":"opened","source_branch":"feature/task-123","sha":head,"source_project_id":1,"target_project_id":1,"references":{"full":"acme/project!42"}}).to_string();
+        let identity = PipelineIdentity {
+            provider: "gitlab".into(),
+            host: "code.example.test".into(),
+            repository: "acme/project".into(),
+            pull_request: 42,
+            head: head.clone(),
+        };
+        let run = |responses: Vec<Result<String, ProviderCommandError>>| {
+            let resolver = StaticResolver {
+                workspace: "/trusted/workspace".into(),
+                repository: Ok(Some(trusted(HostingProvider::GitLab, "acme/project"))),
+                requests: Mutex::new(vec![]),
+            };
+            let cli = CliMergeVerifier::new(
+                Arc::new(resolver),
+                Arc::new(Runner(Mutex::new(responses.into()))),
+            );
+            aggregate(
+                &identity,
+                cli.gitlab_pipeline(
+                    &expected_for(HostingProvider::GitLab, "acme/project"),
+                    &head,
+                ),
+            )
+        };
+        assert_eq!(
+            run(vec![Ok(mr.clone()), Ok(page(vec![], 1, 0)), Ok(mr.clone())]),
+            PipelineOutcome::NoChecks
+        );
+        for (status, outcome) in [
+            ("success", PipelineOutcome::Passed),
+            ("running", PipelineOutcome::Pending),
+        ] {
+            let pipeline = serde_json::json!({"id":1,"sha":head,"status":status});
+            assert_eq!(
+                run(vec![
+                    Ok(mr.clone()),
+                    Ok(page(vec![pipeline], 1, 1)),
+                    Ok(page(vec![], 1, 0)),
+                    Ok(mr.clone())
+                ]),
+                outcome
+            );
+        }
+        let pipeline = serde_json::json!({"id":1,"sha":head,"status":"failed"});
+        let job = serde_json::json!({"id":2,"name":"unit tests","status":"failed"});
+        let outcome = run(vec![
+            Ok(mr.clone()),
+            Ok(page(vec![pipeline], 1, 1)),
+            Ok(page(vec![job], 1, 1)),
+            Ok(mr.clone()),
+        ]);
+        assert!(
+            matches!(outcome, PipelineOutcome::Failed(checks) if checks.iter().any(|c| c.name == "unit tests"))
+        );
+        let old = serde_json::json!({"id":1,"sha":"b".repeat(40),"status":"success"});
+        let mut first = Vec::new();
+        for id in 1..=100 {
+            let mut item = old.clone();
+            item["id"] = id.into();
+            first.push(item);
+        }
+        let last = serde_json::json!({"id":101,"sha":head,"status":"success"});
+        assert_eq!(
+            run(vec![
+                Ok(mr.clone()),
+                Ok(page(first, 1, 101)),
+                Ok(page(vec![last], 2, 101)),
+                Ok(page(vec![], 1, 0)),
+                Ok(mr.clone())
+            ]),
+            PipelineOutcome::Passed
+        );
+        assert_eq!(
+            run(vec![Ok(mr.clone()), Ok("bad".into())]),
+            PipelineOutcome::Unavailable
+        );
+        assert_eq!(
+            run(vec![
+                Ok(mr.clone()),
+                Err(ProviderCommandError::InvalidCommand)
+            ]),
+            PipelineOutcome::Unavailable
+        );
+        let stale = mr.replace(&head, &"b".repeat(40));
+        assert_eq!(
+            run(vec![Ok(mr.clone()), Ok(page(vec![], 1, 0)), Ok(stale)]),
+            PipelineOutcome::Unavailable
+        );
+    }
+
+    #[test]
+    fn github_pipeline_reads_both_sources_and_fails_closed() {
+        use jgt_core::pipeline::{PipelineIdentity, PipelineOutcome, aggregate};
+        use std::collections::VecDeque;
+
+        struct SequenceRunner(Mutex<VecDeque<Result<String, ProviderCommandError>>>);
+        impl ProviderCommandRunner for SequenceRunner {
+            fn run(&self, command: &ProviderCommand) -> Result<String, ProviderCommandError> {
+                validate_provider_command(command).unwrap();
+                let response = self.0.lock().unwrap().pop_front().unwrap()?;
+                if command.argv.len() == 3 {
+                    Ok(format!("HTTP/2 200 OK\r\n\r\n{response}"))
+                } else {
+                    Ok(response)
+                }
+            }
+        }
+        let head = "a".repeat(40);
+        let pr = serde_json::json!({"number":42,"state":"open","head":{"ref":"feature/task-123","sha":head,"repo":{"full_name":"acme/project"}},"base":{"repo":{"full_name":"acme/project"}}}).to_string();
+        let identity = PipelineIdentity {
+            provider: "github".into(),
+            host: "code.example.test".into(),
+            repository: "acme/project".into(),
+            pull_request: 42,
+            head: head.clone(),
+        };
+        let statuses = serde_json::json!({"sha":head,"total_count":0,"statuses":[]}).to_string();
+        let run = |responses: Vec<Result<String, ProviderCommandError>>| {
+            let resolver = StaticResolver {
+                workspace: "/trusted/workspace".into(),
+                repository: Ok(Some(trusted(HostingProvider::GitHub, "acme/project"))),
+                requests: Mutex::new(vec![]),
+            };
+            let cli = CliMergeVerifier::new(
+                Arc::new(resolver),
+                Arc::new(SequenceRunner(Mutex::new(responses.into()))),
+            );
+            aggregate(
+                &identity,
+                cli.github_pipeline(&expected("acme/project"), &head),
+            )
+        };
+        for (status, conclusion, outcome) in [
+            ("completed", "success", PipelineOutcome::Passed),
+            ("in_progress", "", PipelineOutcome::Pending),
+            (
+                "completed",
+                "failure",
+                PipelineOutcome::Failed(vec![jgt_core::pipeline::FailedCheck {
+                    name: "build".into(),
+                    log_excerpt: None,
+                }]),
+            ),
+        ] {
+            let checks = serde_json::json!({"total_count":1,"check_runs":[{"id":1,"name":"build","head_sha":head,"status":status,"conclusion":conclusion}]}).to_string();
+            assert_eq!(
+                run(vec![
+                    Ok(pr.clone()),
+                    Ok(checks),
+                    Ok(statuses.clone()),
+                    Ok(pr.clone())
+                ]),
+                outcome
+            );
+        }
+        let empty = r#"{"total_count":0,"check_runs":[]}"#.to_string();
+        assert_eq!(
+            run(vec![
+                Ok(pr.clone()),
+                Ok(empty.clone()),
+                Ok(statuses.clone()),
+                Ok(pr.clone())
+            ]),
+            PipelineOutcome::NoChecks
+        );
+        let failed_status = serde_json::json!({"sha": head, "total_count": 1, "statuses": [{"id": 1, "context": "integration", "state": "error"}]}).to_string();
+        assert_eq!(
+            run(vec![
+                Ok(pr.clone()),
+                Ok(empty.clone()),
+                Ok(failed_status),
+                Ok(pr.clone())
+            ]),
+            PipelineOutcome::Failed(vec![jgt_core::pipeline::FailedCheck {
+                name: "integration".into(),
+                log_excerpt: None
+            }])
+        );
+        let stale = pr.replace(&head, &"b".repeat(40));
+        assert_eq!(
+            run(vec![Ok(pr.clone()), Ok(empty), Ok(statuses), Ok(stale)]),
+            PipelineOutcome::Unavailable
+        );
+        assert_eq!(
+            run(vec![
+                Ok(pr.clone()),
+                Ok(r#"{"total_count":101,"check_runs":[]}"#.into())
+            ]),
+            PipelineOutcome::Unavailable
+        );
+        assert_eq!(
+            run(vec![Ok(pr.clone()), Ok("invalid".into())]),
+            PipelineOutcome::Unavailable
+        );
+        for error in [
+            ProviderCommandError::MissingExecutable,
+            ProviderCommandError::NonZeroExit,
+        ] {
+            assert_eq!(run(vec![Err(error)]), PipelineOutcome::Unavailable);
+        }
+    }
+
+    #[test]
+    fn github_pipeline_requires_complete_consistent_pages() {
+        use jgt_core::pipeline::{PipelineIdentity, PipelineOutcome, aggregate};
+        use std::collections::VecDeque;
+
+        struct Pages(Mutex<VecDeque<String>>);
+        impl ProviderCommandRunner for Pages {
+            fn run(&self, command: &ProviderCommand) -> Result<String, ProviderCommandError> {
+                validate_provider_command(command)?;
+                self.0
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .ok_or(ProviderCommandError::InvalidOutput)
+            }
+        }
+        let head = "a".repeat(40);
+        let pr = serde_json::json!({"number":42,"state":"open","head":{"ref":"feature/task-123","sha":head,"repo":{"full_name":"acme/project"}},"base":{"repo":{"full_name":"acme/project"}}}).to_string();
+        let identity = PipelineIdentity {
+            provider: "github".into(),
+            host: "code.example.test".into(),
+            repository: "acme/project".into(),
+            pull_request: 42,
+            head: head.clone(),
+        };
+        let page = |resource: &str, number: usize, state: &str, bad: &str| {
+            let start = if number == 1 { 0 } else { 100 };
+            let end = if number == 1 {
+                if bad == "truncated" { 99 } else { 100 }
+            } else {
+                101
+            };
+            let items: Vec<_> = (start..end).map(|i| {
+                let id = if bad == "repeat" && number == 2 { 1 } else { i + 1 };
+                if resource == "check-runs" {
+                    serde_json::json!({"id":id,"name":format!("check-{i}"),"head_sha":head,"status":if number == 2 && state == "pending" {"in_progress"} else {"completed"},"conclusion":if number == 2 && state == "failure" {"failure"} else {"success"}})
+                } else {
+                    serde_json::json!({"id":id,"context":format!("status-{i}"),"state":if number == 2 { state } else { "success" }})
+                }
+            }).collect();
+            let body = if resource == "check-runs" {
+                serde_json::json!({"total_count":if bad == "total" && number == 2 {102} else {101},"check_runs":items})
+            } else {
+                serde_json::json!({"sha":head,"total_count":101,"statuses":items})
+            };
+            let target = if number == 1 { 2 } else { 1 };
+            let rel = if number == 1 { "next" } else { "prev" };
+            let link = if bad == "missing" {
+                String::new()
+            } else {
+                format!(
+                    "Link: <https://code.example.test/api/v3/repos/acme/project/commits/{head}/{resource}?per_page=100&page={target}>; rel=\"{rel}\"\r\n"
+                )
+            };
+            format!("HTTP/2 200 OK\r\n{link}\r\n{body}")
+        };
+        let run = |resource: &str, state: &str, bad: &str| {
+            let empty_checks =
+                "HTTP/2 200 OK\r\n\r\n{\"total_count\":0,\"check_runs\":[]}".to_string();
+            let empty_status = format!(
+                "HTTP/2 200 OK\r\n\r\n{{\"sha\":\"{head}\",\"total_count\":0,\"statuses\":[]}}"
+            );
+            let mut responses = vec![pr.clone()];
+            if resource == "check-runs" {
+                responses.extend([
+                    page(resource, 1, state, bad),
+                    page(resource, 2, state, bad),
+                    empty_status,
+                ]);
+            } else {
+                responses.extend([
+                    empty_checks,
+                    page(resource, 1, state, bad),
+                    page(resource, 2, state, bad),
+                ]);
+            }
+            responses.push(if bad == "stale" {
+                pr.replace(&head, &"b".repeat(40))
+            } else {
+                pr.clone()
+            });
+            let resolver = StaticResolver {
+                workspace: "/trusted/workspace".into(),
+                repository: Ok(Some(trusted(HostingProvider::GitHub, "acme/project"))),
+                requests: Mutex::new(vec![]),
+            };
+            let cli = CliMergeVerifier::new(
+                Arc::new(resolver),
+                Arc::new(Pages(Mutex::new(responses.into()))),
+            );
+            aggregate(
+                &identity,
+                cli.github_pipeline(&expected("acme/project"), &head),
+            )
+        };
+        for resource in ["check-runs", "status"] {
+            assert_eq!(run(resource, "success", ""), PipelineOutcome::Passed);
+            assert_eq!(run(resource, "pending", ""), PipelineOutcome::Pending);
+            assert!(matches!(
+                run(resource, "failure", ""),
+                PipelineOutcome::Failed(_)
+            ));
+            for bad in ["missing", "repeat", "truncated", "stale"] {
+                assert_eq!(run(resource, "success", bad), PipelineOutcome::Unavailable);
+            }
+        }
+        assert_eq!(
+            run("check-runs", "success", "total"),
+            PipelineOutcome::Unavailable
+        );
+    }
 
     const GITHUB_FIXTURE: &str = r#"{
         "number": 42,
@@ -2582,7 +3452,9 @@ pub(crate) fn verify_task_merge(
         .as_deref()
         .and_then(|tree| ReviewedTree::new(tree).ok())
         .ok_or(MergeVerificationFailure::MissingReviewedContentEvidence)?;
-    verifier.verify_tree(&expected, &tree).map_err(map_provider_error)?;
+    verifier
+        .verify_tree(&expected, &tree)
+        .map_err(map_provider_error)?;
     Ok(VerifiedTaskMerge {
         identity: TaskIdentitySnapshot::from(task),
         binding: binding.clone(),
@@ -2611,6 +3483,165 @@ pub(crate) fn pr_number_from_url(value: &str) -> Option<u64> {
         .filter(|number| *number > 0)
 }
 
+/// Observe CI for a bound independent task, failing closed when its identity changes.
+impl Hub {
+    #[allow(dead_code)]
+    pub(crate) fn task_pipeline_observation(
+        &self,
+        id: &str,
+        workspace: Option<&str>,
+    ) -> (PipelineOutcome, Option<String>) {
+        let observe = || -> Option<(PipelineOutcome, Option<String>)> {
+            let task = self.task(id, workspace).ok()?;
+            if self
+                .config()
+                .team
+                .team_type_in(&self.data_dir, Path::new(&task.workspace))
+                != jgt_core::config::TeamType::Independent
+            {
+                return None;
+            }
+            let binding = self.db.board(|b| b.task_merge_binding(&task.id)).ok()??;
+            let verifier = self
+                .merge_verifier
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let result = observe_bound_pipeline(verifier.as_ref(), &task, &binding, || {
+                self.db
+                    .board(|b| -> rusqlite::Result<_> {
+                        Ok((b.task(&task.id)?, b.task_merge_binding(&task.id)?))
+                    })
+                    .ok()
+            })?;
+            if self
+                .config()
+                .team
+                .team_type_in(&self.data_dir, Path::new(&task.workspace))
+                != jgt_core::config::TeamType::Independent
+            {
+                return None;
+            }
+            Some(result)
+        };
+        observe().unwrap_or((PipelineOutcome::Unavailable, None))
+    }
+}
+
+pub(crate) fn task_worktree_head(task: &Task) -> Option<(String, String)> {
+    let name = task
+        .worktree
+        .clone()
+        .unwrap_or_else(|| task.key.to_lowercase());
+    let mut components = Path::new(&name).components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return None;
+    }
+    let path = Path::new(&task.workspace)
+        .join(".team/worktrees")
+        .join(name);
+    if !path.join(".git").exists() {
+        return None;
+    }
+    let git = |args: &[&str]| -> Option<String> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&path)
+            .args(args)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        Some(std::str::from_utf8(&output.stdout).ok()?.trim().to_owned())
+    };
+    let branch = git(&["branch", "--show-current"])?;
+    let head = git(&["rev-parse", "--verify", "HEAD^{commit}"])?;
+    if !valid_branch(&branch) || HeadCommit::new(&head).is_err() {
+        return None;
+    }
+    Some((branch, head))
+}
+
+/// Resolve the tree of the same task worktree HEAD used for CI observations.
+fn task_worktree_head_tree(task: &Task) -> Option<String> {
+    let name = task.worktree.as_deref().map(str::to_owned).unwrap_or_else(|| task.key.to_lowercase());
+    let mut components = Path::new(&name).components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_))) || components.next().is_some() {
+        return None;
+    }
+    let path = Path::new(&task.workspace).join(".team/worktrees").join(name);
+    if !path.join(".git").exists() { return None; }
+    let output = Command::new("git").arg("-C").arg(path)
+        .args(["rev-parse", "--verify", "HEAD^{tree}"]).output().ok()?;
+    if !output.status.success() { return None; }
+    let tree = std::str::from_utf8(&output.stdout).ok()?.trim().to_owned();
+    if !matches!(tree.len(), 40 | 64) || !tree.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) { return None; }
+    Some(tree)
+}
+
+fn observe_bound_pipeline(
+    verifier: &dyn MergeVerifier,
+    task: &Task,
+    binding: &TaskMergeBinding,
+    current: impl FnOnce() -> Option<(Option<Task>, Option<TaskMergeBinding>)>,
+) -> Option<(PipelineOutcome, Option<String>)> {
+    single_repository_workspace(task).ok()?;
+    if !binding_matches_task(binding, task) {
+        return None;
+    }
+    let (branch, head) = task_worktree_head(task)?;
+    if branch != binding.branch {
+        return None;
+    }
+    // A passing pipeline for a different tree must not authorize a merge.
+    let tested_tree = binding.reviewed_tree.as_ref()?;
+    if task_worktree_head_tree(task).as_ref() != Some(tested_tree) {
+        return None;
+    }
+    let number = task.pr_url.as_deref().and_then(pr_number_from_url)?;
+    let repository = verifier.trusted_repository(&task.workspace).ok()??;
+    repository.validate_identity().ok()?;
+    let expected = ExpectedPullRequest {
+        task_id: task.id.clone(),
+        task_updated_at: task.updated_at,
+        workspace: task.workspace.clone(),
+        provider: repository.provider,
+        hostname: repository.hostname.clone(),
+        repository: repository.repository.clone(),
+        branch,
+        number,
+    };
+    let identity = PipelineIdentity {
+        provider: match repository.provider {
+            HostingProvider::GitHub => "github",
+            HostingProvider::GitLab => "gitlab",
+        }
+        .into(),
+        host: repository.hostname.clone(),
+        repository: repository.repository.clone(),
+        pull_request: number,
+        head: head.clone(),
+    };
+    let observation = verifier.pipeline(&expected, &head);
+    let (current_task, current_binding) = current()?;
+    if current_task.as_ref() != Some(task)
+        || current_binding.as_ref() != Some(binding)
+        || task_worktree_head(task) != Some((expected.branch.clone(), head))
+        || task_worktree_head_tree(task).as_ref() != Some(tested_tree)
+        || verifier.trusted_repository(&task.workspace).ok()? != Some(repository)
+        || single_repository_workspace(task).is_err()
+    {
+        return None;
+    }
+    let outcome = aggregate(&identity, observation);
+    let observed_head = (!matches!(outcome, PipelineOutcome::Unavailable | PipelineOutcome::Timeout))
+        .then_some(identity.head);
+    Some((outcome, observed_head))
+}
+
 #[cfg(test)]
 impl Hub {
     /// Tests may inject a fake provider; production builds have no runtime selection path.
@@ -2619,5 +3650,239 @@ impl Hub {
             .merge_verifier
             .write()
             .unwrap_or_else(|error| error.into_inner()) = verifier;
+    }
+}
+
+#[cfg(test)]
+mod task_pipeline_tests {
+    use super::*;
+    use jgt_core::{
+        TaskStatus,
+        pipeline::{CheckState, FailedCheck},
+    };
+    use std::sync::Mutex;
+
+    struct Provider {
+        state: Option<CheckState>,
+        unavailable: bool,
+        during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+    impl MergeVerifier for Provider {
+        fn trusted_repository(
+            &self,
+            _: &str,
+        ) -> Result<Option<TrustedRepository>, MergeVerificationError> {
+            Ok(Some(TrustedRepository::new(
+                HostingProvider::GitHub,
+                "github.com",
+                "org/repo",
+            )?))
+        }
+        fn verify(
+            &self,
+            _: &ExpectedPullRequest,
+        ) -> Result<Option<PullRequestVerification>, MergeVerificationError> {
+            unreachable!()
+        }
+        fn pipeline(&self, expected: &ExpectedPullRequest, head: &str) -> PipelineObservation {
+            if let Some(action) = self.during.lock().unwrap().take() {
+                action();
+            }
+            if self.unavailable {
+                return PipelineObservation::Unavailable;
+            }
+            PipelineObservation::Checks(PipelineEvidence {
+                identity: PipelineIdentity {
+                    provider: "github".into(),
+                    host: expected.hostname.clone(),
+                    repository: expected.repository.clone(),
+                    pull_request: expected.number,
+                    head: head.into(),
+                },
+                complete: true,
+                fresh: true,
+                checks: self
+                    .state
+                    .map(|state| PipelineCheck {
+                        name: "unit".into(),
+                        head: head.into(),
+                        state,
+                        log_excerpt: None,
+                    })
+                    .into_iter()
+                    .collect(),
+            })
+        }
+    }
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn fixture() -> (TestDir, Task, TaskMergeBinding) {
+        let dir = TestDir(
+            std::env::temp_dir().join(format!(
+                "jgt-pipeline-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            )),
+        );
+        let path = dir.path().join(".team/worktrees/jgt-1");
+        std::fs::create_dir_all(&path).unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&path)
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            )
+        };
+        git(&["init", "-q", "-b", "task-1"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ]);
+        let mut task = Task::new(dir.path().to_str().unwrap(), 1, "task", TaskStatus::ToMerge);
+        task.pr_url = Some("https://github.com/org/repo/pull/1".into());
+        let tree = task_worktree_head_tree(&task).unwrap();
+        let binding = TaskMergeBinding {
+            binding_id: "binding".into(),
+            task_id: task.id.clone(),
+            workspace: task.workspace.clone(),
+            task_key: task.key.clone(),
+            task_title: task.title.clone(),
+            branch: "task-1".into(),
+            reviewed_tree: Some(tree),
+            policy: Git::default(),
+        };
+        (dir, task, binding)
+    }
+    fn provider(state: Option<CheckState>) -> Provider {
+        Provider {
+            state,
+            unavailable: false,
+            during: Mutex::new(None),
+        }
+    }
+    #[test]
+    fn task_pipeline_preserves_provider_outcomes() {
+        let (_dir, task, binding) = fixture();
+        for (state, expected) in [
+            (Some(CheckState::Passed), PipelineOutcome::Passed),
+            (Some(CheckState::Pending), PipelineOutcome::Pending),
+            (
+                Some(CheckState::Failed),
+                PipelineOutcome::Failed(vec![FailedCheck {
+                    name: "unit".into(),
+                    log_excerpt: None,
+                }]),
+            ),
+            (None, PipelineOutcome::NoChecks),
+        ] {
+            assert_eq!(
+                observe_bound_pipeline(&provider(state), &task, &binding, || Some((
+                    Some(task.clone()),
+                    Some(binding.clone())
+                ))),
+                Some((expected, Some(task_worktree_head(&task).unwrap().1)))
+            );
+        }
+        let mut unavailable = provider(None);
+        unavailable.unavailable = true;
+        assert_eq!(
+            observe_bound_pipeline(&unavailable, &task, &binding, || Some((
+                Some(task.clone()),
+                Some(binding.clone())
+            ))),
+            Some((PipelineOutcome::Unavailable, None))
+        );
+        assert_eq!(
+            observe_bound_pipeline(&provider(None), &task, &binding, || Some((
+                Some(task.clone()),
+                None
+            ))),
+            None
+        );
+        let mut changed = binding.clone();
+        changed.binding_id = "new".into();
+        assert_eq!(
+            observe_bound_pipeline(&provider(None), &task, &binding, || Some((
+                Some(task.clone()),
+                Some(changed)
+            ))),
+            None
+        );
+        let mut changed_task = task.clone();
+        changed_task.updated_at += 1;
+        assert_eq!(
+            observe_bound_pipeline(&provider(None), &task, &binding, || Some((
+                Some(changed_task),
+                Some(binding.clone())
+            ))),
+            None
+        );
+    }
+    #[test]
+    fn task_pipeline_rejects_changed_head_and_branch() {
+        let (dir, task, binding) = fixture();
+        let path = dir.path().join(".team/worktrees/jgt-1");
+        let p = provider(Some(CheckState::Passed));
+        *p.during.lock().unwrap() = Some(Box::new(move || {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(path)
+                    .args([
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.invalid",
+                        "commit",
+                        "-q",
+                        "--allow-empty",
+                        "-m",
+                        "next"
+                    ])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }));
+        assert_eq!(
+            observe_bound_pipeline(&p, &task, &binding, || Some((
+                Some(task.clone()),
+                Some(binding.clone())
+            ))),
+            None
+        );
+        let mut wrong = binding.clone();
+        wrong.branch = "other".into();
+        assert_eq!(
+            observe_bound_pipeline(&provider(None), &task, &wrong, || Some((
+                Some(task.clone()),
+                Some(wrong.clone())
+            ))),
+            None
+        );
     }
 }

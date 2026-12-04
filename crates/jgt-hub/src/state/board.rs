@@ -4,7 +4,7 @@
 //! gate is allowed and logged with the gate it skipped.
 
 use super::merge_verification::{
-    MergeVerificationFailure, VerifiedTaskMerge, pr_number_from_url, single_repository_workspace,
+    MergeVerificationFailure, VerifiedTaskMerge, pr_number_from_url, single_repository_workspace, task_worktree_head,
     verify_task_merge,
 };
 use super::{Hub, HubError, HubResult};
@@ -127,7 +127,7 @@ fn reviewed_snapshot(task: &Task) -> Option<String> {
     let plan = jgt_core::commit_plan::commit_plan(&path, &task.key).ok()?;
     let rounds = jgt_core::commit_plan::epoch_rounds(&path, &task.key, plan.epoch).ok()?;
     let last = rounds.values().last()?;
-    if last.source_round != task.round().0 {
+    if last.source_round != task.snapshot_round() {
         return None;
     }
     last.end.clone()
@@ -1044,6 +1044,25 @@ impl Hub {
             )));
         }
         let actor = Self::writer_actor(resolved_actor)?;
+        // A CI repair is the only team-initiated route back from To merge. The provider
+        // observation is made outside the database lock and rechecked in the transaction.
+        let ci_fix_start = team_type == TeamType::Independent
+            && matches!(actor, Actor::Coordinator { .. })
+            && task.status == TaskStatus::ToMerge
+            && req.to == TaskStatus::Working
+            && req.reason.as_deref().is_some_and(|r| r.starts_with("ci failure: "));
+        let ci_failure = if ci_fix_start {
+            let binding = self.db.board(|b| b.task_merge_binding(&task.id))?
+                .ok_or_else(|| HubError::Conflict("CI fix needs the existing task merge binding".into()))?;
+            let (outcome, head) = self.task_pipeline_observation(&task.id, None);
+            let head = match (outcome, head) {
+                (jgt_core::pipeline::PipelineOutcome::Failed(_), Some(head)) => head,
+                _ => return Err(HubError::Conflict("CI fix needs a verified failing pipeline for the current task head".into())),
+            };
+            Some((task.clone(), binding, head))
+        } else {
+            None
+        };
         // `policy` is what the user set; `git` is what this workspace can do of it: without a
         // remote or without `gh`, the steps that need them count as OFF (the card waits there).
         let policy = config.git;
@@ -1114,6 +1133,35 @@ impl Hub {
             let mut task = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
             let from = task.status;
             from_status = from;
+            if let Some((observed_task, binding, head)) = &ci_failure {
+                if task != *observed_task || from != TaskStatus::ToMerge || b.task_merge_binding(&task.id)?.as_ref() != Some(binding)
+                    || task_worktree_head(&task) != Some((binding.branch.clone(), head.clone()))
+                {
+                    return Err(HubError::Conflict("task or CI head changed before the fix started".into()));
+                }
+                let busy = b.count_in_progress(&task.workspace, &task.id)?;
+                if busy >= i64::from(wip_limit) {
+                    return Err(HubError::Conflict(format!("WIP limit reached: {busy} task(s) in progress, the limit is {wip_limit}")));
+                }
+                let report = reason.and_then(|r| r.strip_prefix("ci failure: "))
+                    .ok_or_else(|| HubError::BadRequest("CI failure needs its report path".into()))?;
+                let report = Path::new(report);
+                let relative = if report.is_absolute() {
+                    report.strip_prefix(Path::new(&task.workspace))
+                        .map_err(|_| HubError::BadRequest("CI report must belong to the task workspace".into()))?
+                } else { report };
+                let relative = relative.to_str().ok_or_else(|| HubError::BadRequest("invalid CI report path".into()))?;
+                let round = b.insert_pipeline_round(&task.id, head, None, now_ms())?;
+                b.attach_pipeline_report_path(&task.id, round.cycle, head, relative)?;
+                b.c.execute("UPDATE task_pipeline_rounds SET active = CASE WHEN head = ?3 THEN 1 ELSE 0 END WHERE task_id = ?1 AND cycle = ?2", rusqlite::params![task.id, round.cycle, head])?;
+                // Keep the review and cycle; only the test for the new fix is cleared.
+                task.test_result = None;
+                task.pipeline_status = jgt_core::PipelineStatus::Failed;
+                b.save(&task)?;
+                b.place(&task.id, &task.workspace, TaskStatus::Working, req.position)?;
+                changes.log(b, &task.id, TaskEventKind::Moved, &actor, "CI failure: direct fix", json!({ "from": from, "to": TaskStatus::Working, "pipeline_round": round.ordinal, "head": head, "report_path": relative }))?;
+                return Ok(());
+            }
             if team_type == TeamType::Independent
                 && actor != Actor::User
                 && independent_hidden_column(from)
@@ -1139,9 +1187,14 @@ impl Hub {
                 }
                 Self::review_passed(&task, TaskStatus::Done).map_err(HubError::Conflict)?;
             }
+            let independent_ci_fix_return = team_type == TeamType::Independent
+                && matches!(actor, Actor::Coordinator { .. })
+                && req.to == TaskStatus::Done
+                && from == TaskStatus::Testing
+                && task.pipeline_fix_active;
             let independent_done_route = team_type == TeamType::Independent
                 && req.to == TaskStatus::Done
-                && from == TaskStatus::Review;
+                && (from == TaskStatus::Review || independent_ci_fix_return);
             let independent_verified_done_route = team_type == TeamType::Independent
                 && req.to == TaskStatus::Done
                 && from == TaskStatus::ToMerge
@@ -1217,7 +1270,11 @@ impl Hub {
             if independent_verified_done_route {
                 gate_git.auto_merge_pr = true;
             }
-            let gate = self.check_team_move(b, &task, to, wip_limit, reason, &gate_git)?;
+            let gate = if independent_ci_fix_return {
+                Ok(Self::review_passed(&task, to))
+            } else {
+                self.check_team_move(b, &task, to, wip_limit, reason, &gate_git)
+            }?;
             if independent_done_route && let Err(why) = &gate {
                 return Err(HubError::Conflict(why.clone()));
             }
@@ -1228,7 +1285,7 @@ impl Hub {
                 (Err(why), _) => return Err(HubError::Conflict(why)),
             };
             if team_type == TeamType::Independent {
-                if from == TaskStatus::Review && to == TaskStatus::ToMerge && gate_skipped.is_none()
+                if (from == TaskStatus::Review || independent_ci_fix_return) && to == TaskStatus::ToMerge && gate_skipped.is_none()
                 {
                     if Path::new(&task.workspace).exists() {
                         single_repository_workspace(&task)
@@ -1236,7 +1293,19 @@ impl Hub {
                     }
                     let branch = policy.branch_name(&task.key, &task.title);
                     bound_branch = Some(task_worktree_branch(&task, &branch)?);
-                    git_steps = moved_git_steps;
+                    if independent_ci_fix_return {
+                        let failed_head: String = b.c.query_row(
+                            "SELECT head FROM task_pipeline_rounds WHERE task_id = ?1 AND active = 1",
+                            [&task.id], |row| row.get(0),
+                        )?;
+                        if task_worktree_head(&task) != Some((bound_branch.clone().expect("task branch resolved"), failed_head)) {
+                            return Err(HubError::Conflict("task branch changed during the CI fix".into()));
+                        }
+                        git_steps = vec!["commit".into(), "push".into()];
+                        if git.auto_merge_pr { git_steps.push("merge_pr".into()); }
+                    } else {
+                        git_steps = moved_git_steps;
+                    }
                 }
             } else {
                 git_steps = moved_git_steps;
@@ -1252,10 +1321,16 @@ impl Hub {
             if team_type == TeamType::Independent {
                 if to == TaskStatus::ToMerge {
                     b.clear_task_merge_binding(&task.id)?;
-                    if from == TaskStatus::Review && gate_skipped.is_none() {
+                    if (from == TaskStatus::Review || independent_ci_fix_return) && gate_skipped.is_none() {
                         let branch = bound_branch.as_ref().expect("Git work has a bound branch");
                         let tree = reviewed_snapshot(&task);
+                        if independent_ci_fix_return && tree.is_none() {
+                            return Err(HubError::Conflict("CI fix needs a matching tested snapshot before returning to Git".into()));
+                        }
                         b.bind_task_merge_branch(&task, &branch, &policy, tree.as_deref())?;
+                        if independent_ci_fix_return {
+                            b.c.execute("UPDATE task_pipeline_rounds SET active = 0 WHERE task_id = ?1 AND active = 1", [&task.id])?;
+                        }
                     }
                 } else if from == TaskStatus::ToMerge {
                     b.clear_task_merge_binding(&task.id)?;
@@ -1316,7 +1391,7 @@ impl Hub {
                 meta["review_skipped"] = json!(why);
             }
             changes.log(b, &task.id, TaskEventKind::Moved, &actor, &body, meta)?;
-            if !from.is_past_review() && to.is_past_review() {
+            if !independent_ci_fix_return && !from.is_past_review() && to.is_past_review() {
                 follow_up_tasks = self.follow_up(b, &task, &mut changes)?;
             }
             Ok(())

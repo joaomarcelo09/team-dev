@@ -1344,6 +1344,8 @@ mod tests {
             waiting: None,
             review_rounds: 0,
             completed_review_rounds: 0,
+            pipeline_fix_rounds: 0,
+            pipeline_fix_active: false,
             round_limit: jgt_core::ROUND_LIMIT,
             test_result: None,
             review_result: None,

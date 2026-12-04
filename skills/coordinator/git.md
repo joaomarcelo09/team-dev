@@ -169,9 +169,20 @@ check the actual live policy and tools.
        there while the PR is open or its pipeline state is being reported. Move it to Done only
        after the hub's trusted check confirms that the matching task PR is merged; display fields
        such as `pr_url` and `pipeline_status` never satisfy this check.
-       A failed pipeline status is only an observation; do not claim a wait/retry loop or a route
-       back to a coder exists. If an authorized CI fix cannot follow the current task, test, review
-       and Git-coder gates, report the exact integration limitation and stop.
+       Pass the task key and recorded PR to the Git-coder for its bounded pipeline gate after PR
+       creation or update and again immediately before an authorized merge.
+       When a Git-coder returns `PR_LINK_REQUIRED` with a new PR URL, record it with `task_update`
+       `pr_url` and start a Git-coder to continue the authorized CI gate and merge. This handoff
+       is not a reviewer round or a CI failure.
+       Preserve its structured
+       check names, observed head and safe report path in the handoff. A timeout or pending
+       result means waiting, not a CI failure or reviewer round; a Git-coder return and polling do
+       not count as reviewer rounds. Unavailable or stale evidence blocks merge. A failed pipeline
+       returns a safe report path; raw log excerpts may be unavailable. Move the task to Working
+       with `reason: "ci failure: <reportPath>"`, start a fresh coder on the same task branch, run
+       tests and save the tested snapshot. Move Testing to Done to route back to To merge, then run
+       the returned commit/push steps and poll CI again. Do not start a reviewer to analyze the CI
+       failure, and do not count it as a review round.
      - The hub also stops a card when the step cannot run: in To push when the repository has no
        git remote, in To open PR when `gh` is not installed. The card's log says why; tell the
        user what is missing.
@@ -182,14 +193,15 @@ check the actual live policy and tools.
        approved; run them with the `git-coder`.
      - When moving a card out of a git column whose switch is OFF yourself: with the user's OK, call `task_move done reason="<quote>"`; run the returned git_steps (they include the step just OK'd).
      - **When a step fails** (the git-coder ends `blocked` or `failed`: push rejected, `gh` not
-       logged in, checks red, merge conflict, the branch name already exists), the card may sit
+       logged in, merge conflict, the branch name already exists), the card may sit
        further along than the repository. You cannot move it back: tell the user with `chat_ask`
        what failed, where the card is and what is still not done. Never retry with force.
      - **A legacy default-team To push card** (from before the pull-request flow) whose
        `jgt/<key>` branch no longer exists was already merged into the local default branch. The team does not push
        that branch: start no git-coder, and ask the user with `chat_ask` to push it themselves
        and move the card to Done.
-     - The team can never move a card back from a git column to Working, Testing or Review.
+     - A verified independent CI failure is the only team-initiated route from a git column back
+       to Working; all other backward Git-stage moves retain their existing gates.
      - Git columns do not count toward the WIP limit (the work is finished; only git steps await OK).
      - On reaching Done: `jg-team-dev run finish`, then tell the user the task is finished (and
        mention the follow-up task, if any).

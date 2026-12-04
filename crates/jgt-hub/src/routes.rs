@@ -88,6 +88,7 @@ fn shared_routes(hub: SharedHub) -> Router {
         .route("/v1/pids/{pid}/pending", get(pending))
         .route("/v1/tasks", get(list_tasks).post(create_task))
         .route("/v1/tasks/{id}", get(get_task).patch(patch_task).delete(delete_task))
+        .route("/v1/tasks/{id}/pipeline", get(task_pipeline))
         .route("/v1/tasks/{id}/move", post(move_task))
         .route("/v1/tasks/{id}/results", post(task_results))
         .route("/v1/tasks/{id}/review-boundary", get(get_review_boundary).post(set_review_boundary))
@@ -469,6 +470,45 @@ async fn get_task(
     Ok(Json(hub.task(&id, q.workspace.as_deref())?))
 }
 
+#[derive(Deserialize)]
+struct PipelineQuery {
+    workspace: Option<String>,
+    session: String,
+}
+
+async fn task_pipeline(
+    State(hub): State<SharedHub>, session: RequestSession, Path(id): Path<String>,
+    Query(q): Query<PipelineQuery>,
+) -> ApiResult<TaskPipelineResponse> {
+    let actor = ActorRequest::Session { session: q.session.clone() };
+    check_actor(&hub, session, &actor)?;
+    let task = hub.task(&id, q.workspace.as_deref())?;
+    let caller = hub.session(&q.session)?;
+    match hub.actor(&actor, &task.workspace)? {
+        Actor::Coordinator { .. } => {}
+        Actor::Worker { .. } if caller.role.as_deref() == Some("git-coder")
+            && task.current_worker.as_deref() == Some(&caller.id) => {
+            let parent = caller.parent_id.as_ref().ok_or_else(denied)?;
+            let parent_actor = ActorRequest::Session { session: parent.clone() };
+            if !matches!(hub.actor(&parent_actor, &task.workspace), Ok(Actor::Coordinator { .. })) {
+                return Err(denied());
+            }
+        }
+        _ => return Err(denied()),
+    }
+    let (outcome, head) = tokio::task::spawn_blocking(move || hub.task_pipeline_observation(&task.id, None))
+        .await.map_err(|e| HubError::Internal(e.into()))?;
+    use jgt_core::pipeline::PipelineOutcome;
+    Ok(Json(match outcome {
+        PipelineOutcome::Passed => TaskPipelineResponse::Passed { head },
+        PipelineOutcome::Failed(checks) => TaskPipelineResponse::Failed { checks: checks.into_iter().map(|c| jgt_core::pipeline::safe_check_label(&c.name).to_owned()).collect(), head },
+        PipelineOutcome::Pending => TaskPipelineResponse::Pending { head },
+        PipelineOutcome::NoChecks => TaskPipelineResponse::NoChecks { head },
+        PipelineOutcome::Unavailable => TaskPipelineResponse::Unavailable,
+        PipelineOutcome::Timeout => TaskPipelineResponse::Timeout { head },
+    }))
+}
+
 async fn patch_task(
     State(hub): State<SharedHub>, session: RequestSession,
     Path(id): Path<String>,
@@ -715,6 +755,17 @@ mod tests {
             .unwrap();
         assert!(!plain_session.is_coordinator());
         assert!(!plain_session.is_worker());
+
+        let task = hub.create_task(&CreateTaskRequest {
+            actor: ActorRequest::User, workspace: workspace.clone(), title: "pipeline".into(),
+            description: String::new(), priority: None, status: None, parent_id: None,
+        }).unwrap();
+        let query = |session: &str| Query(PipelineQuery { workspace: Some(workspace.clone()), session: session.into() });
+        let result = task_pipeline(State(hub.clone()), None, Path(task.id.clone()), query(&coordinator.id)).await.unwrap();
+        assert_eq!(result.0, TaskPipelineResponse::Unavailable);
+        assert!(matches!(task_pipeline(State(hub.clone()), None, Path(task.id.clone()), query(&plain_session.id)).await, Err(HubError::Forbidden(_))));
+        assert!(matches!(task_pipeline(State(hub.clone()), None, Path("missing".into()), query(&coordinator.id)).await, Err(HubError::NotFound(_))));
+        hub.delete_task(&task.id, None, &ActorRequest::User).unwrap();
 
         for (index, status) in [
             TaskStatus::ToCommit,
