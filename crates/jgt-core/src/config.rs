@@ -18,6 +18,23 @@ pub struct Config {
     pub desktop: Desktop,
     pub team: Team,
     pub git: Git,
+    pub independent_git_author: GitAuthor,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitAuthor {
+    pub name: String,
+    pub email: String,
+}
+
+impl GitAuthor {
+    pub fn is_valid(&self) -> bool {
+        let valid = |value: &str| !value.is_empty() && value == value.trim()
+            && !value.chars().any(|c| c.is_control() || c == '<' || c == '>');
+        valid(&self.name) && valid(&self.email)
+            && self.email.contains('@') && !self.email.chars().any(char::is_whitespace)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1796,6 +1813,19 @@ mod tests {
         assert!(warnings.iter().any(|w| w.contains("Claude Code or Codex only")), "{warnings:?}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn independent_git_author_config_round_trips_and_rejects_missing_values() {
+        let config: Config = toml::from_str("[independent_git_author]\nname = 'Ada Example'\nemail = 'ada@example.com'\n").unwrap();
+        assert!(config.independent_git_author.is_valid());
+        let saved = toml::to_string(&config).unwrap();
+        let restored: Config = toml::from_str(&saved).unwrap();
+        assert_eq!(restored.independent_git_author, config.independent_git_author);
+        for (name, email) in [("", "ada@example.com"), ("Ada", ""), ("Ada\nOther", "ada@example.com"), ("Ada", "bad email")] {
+            assert!(!GitAuthor { name: name.into(), email: email.into() }.is_valid());
+        }
+        assert!(!Config::default().independent_git_author.is_valid());
     }
 
     #[test]

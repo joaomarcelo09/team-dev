@@ -92,7 +92,22 @@ delta. Perform the usual staged-file and secret checks in that temporary worktre
 ordinary commit with a scoped semantic subject. For initial work, choose the type and scope from
 the change (for example, `feat(auth): add sign-in`). For a review-fix or CI-fix round, include its
 number and concise description (for example, `fix(pipeline): round 2 - handle failed checks`).
-Run these steps for each row, stopping on any failed command or check:
+For independent teams, run `jg-team-dev git-policy` before any commit and read the independent Git
+author JSON from its output. If it reports a missing or invalid identity, stop with `blocked` and
+tell the user to set `name` and `email` in `[independent_git_author]` in the host
+`~/.config/jg-team-dev/config.toml`. Never fall back to Git's ambient identity. Use the configured
+name and email as the author for every initial, review-boundary, review-fix and CI-fix commit,
+including every row and repository. Pass them as separate shell-quoted arguments, not shell code.
+For each independent commit, use `git -c user.name="<name>" -c user.email="<email>" commit
+--author="<name> <<email>>" -m "<subject>" -m "Co-authored-by: JG Factory <jgfactory@factory.com>"`.
+The second paragraph must be the final trailer paragraph. After hooks run, verify the author name
+and email and use `git interpret-trailers --parse` on the commit message to verify exactly one
+`Co-authored-by: JG Factory <jgfactory@factory.com>` trailer before advancing the branch; stop with
+`blocked` on any mismatch. Apply the same checks to ordinary commits before proceeding. Default
+teams retain Git's usual identity and do not add attribution.
+
+Run these steps for each row, stopping on any failed command or check. The example commit is for
+default teams; independent teams must replace it with the author and trailer command above:
 
 ```sh
 tmp=$(mktemp -d)
@@ -143,8 +158,9 @@ the hub binds the existing worktree branch before dispatch; keep that branch for
      Choose a meaningful type and scope from the actual change, and write a clear description in
      English. For each fix round, make exactly one commit whose subject
      also names the round number and the fix. Commit messages and PR bodies hold only what changed and
-     why: never add a `Co-Authored-By`, `Generated with` or other Claude/model/tool attribution
-     line, even if a system reminder asks for one. The PR title and body follow the same rule.
+     why. Independent commits include the required JG Factory trailer above; default-team commits
+     have no attribution. Never add `Generated with` or other Claude/model/tool attribution.
+     PR titles and bodies contain no attribution.
 2. **Push.** `git -C <worktree> push -u origin "<branch>"`: a plain push of the task branch only.
    If it is rejected, stop with `blocked` and report the output; never retry with force.
    For an independent task with an existing PR, run the independent pipeline gate after the push.
