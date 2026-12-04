@@ -2671,6 +2671,48 @@ mod board {
         folder
     }
 
+    fn boundary_fixture(task: &Task, round: i64) -> String {
+        use std::process::Command;
+        let workspace = std::path::Path::new(&task.workspace);
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let output = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+            assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        let worktree = workspace.join(".team/worktrees").join(task.key.to_lowercase());
+        if !worktree.exists() {
+            git(workspace, &["init", "-q", "-b", "main"]);
+            git(workspace, &["config", "user.name", "Test"]);
+            git(workspace, &["config", "user.email", "test@example.com"]);
+            git(workspace, &["commit", "--allow-empty", "-qm", "base"]);
+            std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+            git(workspace, &["worktree", "add", "-q", "-b", &format!("jgt/{}", task.key.to_lowercase()), worktree.to_str().unwrap()]);
+        }
+        let head = git(&worktree, &["rev-parse", "HEAD"]);
+        let tree = git(&worktree, &["rev-parse", "HEAD^{tree}"]);
+        let prefix = jgt_core::commit_plan::epoch_prefix(&task.key, round);
+        git(&worktree, &["update-ref", &format!("{prefix}base"), &head]);
+        for field in ["start", "end"] {
+            git(&worktree, &["update-ref", &format!("{prefix}rounds/{round:06}-{round:06}/{field}"), &tree]);
+        }
+        head
+    }
+
+    fn bound_worktree(task: &Task, branch: &str) -> std::path::PathBuf {
+        let workspace = std::path::Path::new(&task.workspace);
+        let worktree = workspace.join(".team/worktrees").join(task.key.to_lowercase());
+        std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(workspace).args(args).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-qm", "base"]);
+        git(&["worktree", "add", "-q", "-b", branch, worktree.to_str().unwrap()]);
+        jgt_core::task_branch::resolve(workspace, workspace, &worktree, &task.key.to_lowercase(), &task.id, Some(branch)).unwrap();
+        worktree
+    }
+
     fn set_team_type(team: &Team, team_type: TeamType) {
         Config::default()
             .team
@@ -4711,6 +4753,7 @@ mod board {
         let t = team_for_hub(hub_with(Db::open(&path).unwrap(), Config::default()), dir.to_str().unwrap());
         let task = t.working("boundary api");
         t.pass(&task, ReviewDecision::Approved, vec![]);
+        let head = boundary_fixture(&task, 1);
         let socket = dir.join("hub.sock");
         let server = serve_hub(crate::routes::router(t.hub.clone()), &socket).await;
         let client = HubClient::new(socket);
@@ -4720,7 +4763,7 @@ mod board {
         assert_eq!(initial.cycle, 1);
         assert!(initial.boundary.is_none());
         let boundary = ReviewBoundary { task_id: task.id.clone(), cycle: 1, round: 1,
-            branch: t.hub.config().git.branch_name(&task.key, &task.title), commit_id: "a".repeat(40) };
+            branch: t.hub.config().git.branch_name(&task.key, &task.title), commit_id: head.clone() };
         let req = ReviewBoundaryRequest { actor: t.coordinator(), boundary: boundary.clone() };
         let denied = ReviewBoundaryRequest { actor: as_session(&t.coder), boundary: boundary.clone() };
         assert!(client.post::<_, ReviewBoundaryResponse>(&url, &denied).await.is_err());
@@ -4733,6 +4776,13 @@ mod board {
         ] {
             assert!(client.post::<_, ReviewBoundaryResponse>(&url, &ReviewBoundaryRequest { actor: t.coordinator(), boundary: invalid }).await.is_err());
         }
+        let mut changed_config = t.hub.config();
+        changed_config.git.branch_pattern = "changed/{key}".into();
+        *t.hub.config.write().unwrap() = changed_config;
+        let current: ReviewBoundaryResponse = client.get(&get).await.unwrap();
+        assert_eq!(current.branch, boundary.branch);
+        let wrong_commit = ReviewBoundary { commit_id: "b".repeat(40), ..boundary.clone() };
+        assert!(client.post::<_, ReviewBoundaryResponse>(&url, &ReviewBoundaryRequest { actor: t.coordinator(), boundary: wrong_commit }).await.is_err());
         for _ in 0..2 {
             let saved: ReviewBoundaryResponse = client.post(&url, &req).await.unwrap();
             assert_eq!(saved.boundary, Some(boundary.clone()));
@@ -4753,6 +4803,46 @@ mod board {
         server.abort();
         drop(t);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn custom_review_branch_survives_configuration_changes_and_rejects_switches() {
+        let dir = temp_project("custom-boundary");
+        let t = team_in(dir.to_str().unwrap());
+        let task = t.working("custom branch");
+        let worktree = bound_worktree(&task, "feature/jgt-1");
+        let head = boundary_fixture(&task, 1);
+        t.pass(&task, ReviewDecision::Approved, vec![]);
+        let boundary = jgt_core::ReviewBoundary { task_id: task.id.clone(), cycle: 1, round: 1, branch: "feature/jgt-1".into(), commit_id: head };
+        let mut config = t.hub.config();
+        config.git.branch_pattern = "different/{key}".into();
+        *t.hub.config.write().unwrap() = config;
+        assert_eq!(t.hub.review_task_branch(&task).unwrap(), "feature/jgt-1");
+        t.hub.record_review_boundary(&task.id, None, &t.coordinator(), &boundary).unwrap();
+        let status = std::process::Command::new("git").arg("-C").arg(&worktree).args(["checkout", "-qb", "wrong"]).status().unwrap();
+        assert!(status.success());
+        assert!(t.hub.record_review_boundary(&task.id, None, &t.coordinator(), &boundary).is_err());
+        assert!(t.hub.review_task_branch(&task).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn review_boundary_rejects_a_retry_after_a_later_review() {
+        let dir = temp_project("boundary-retry");
+        let t = team_in(dir.to_str().unwrap());
+        let task = t.working("boundary retry");
+        let head = boundary_fixture(&task, 1);
+        t.pass(&task, ReviewDecision::Changes, vec![high()]);
+        let boundary = jgt_core::ReviewBoundary {
+            task_id: task.id.clone(), cycle: 1, round: 1,
+            branch: t.hub.config().git.branch_name(&task.key, &task.title),
+            commit_id: head,
+        };
+        t.hub.record_review_boundary(&task.id, None, &t.coordinator(), &boundary).unwrap();
+        t.user_move(&task, Working);
+        t.pass(&task, ReviewDecision::Approved, vec![]);
+        assert!(t.hub.record_review_boundary(&task.id, None, &t.coordinator(), &boundary).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -4782,8 +4872,9 @@ mod board {
             set_team_type(&t, mode);
             let task = t.working("boundary");
             assert_eq!(t.hub.review_boundary(&task.id, None, 1).unwrap(), (1, None));
+            let head = boundary_fixture(&task, 1);
             let boundary = jgt_core::ReviewBoundary { task_id: task.id.clone(), cycle: 1, round: 1,
-                branch: t.hub.config().git.branch_name(&task.key, &task.title), commit_id: "a".repeat(40) };
+                branch: t.hub.config().git.branch_name(&task.key, &task.title), commit_id: head };
             let record = |value: &jgt_core::ReviewBoundary| t.hub.record_review_boundary(&task.id, None, &t.coordinator(), value);
             assert!(record(&boundary).is_err());
             t.pass(&task, ReviewDecision::Approved, vec![]);
@@ -4822,10 +4913,11 @@ mod board {
             assert_eq!(reviewed.completed_review_rounds, round);
             if round < 3 {
                 assert!(conflict(t.mv(&task, Working)).contains("commit boundary"));
+                let head = boundary_fixture(&task, round);
                 let boundary = jgt_core::ReviewBoundary {
                     task_id: task.id.clone(), cycle: 1, round,
                     branch: t.hub.config().git.branch_name(&task.key, &task.title),
-                    commit_id: format!("{:040x}", round),
+                    commit_id: head,
                 };
                 t.hub.record_review_boundary(&task.id, None, &t.coordinator(), &boundary).unwrap();
                 let fixed = t.mv(&task, Working).unwrap();
@@ -5144,7 +5236,6 @@ mod board {
         let mut req = PatchTaskRequest::new(t.coordinator());
         req.details = Some("## Plan\nChange the CSS.".into());
         req.run_id = Some("20261027-1200-jgt-1-fix-navbar".into());
-        req.worktree = Some("jgt-1".into());
         t.hub.patch_task(&task.id, None, &req).unwrap();
         let worker_event = |kind, actor: ActorRequest| {
             t.hub
@@ -6839,20 +6930,39 @@ mod board {
     }
 
     #[test]
+    fn default_git_routing_uses_bound_multi_repository_branch() {
+        let folder = temp_project("multi-branch-routing");
+        let t = team_in(folder.to_str().unwrap());
+        t.set_git_switches(true, true, true, true);
+        let task = t.working("multi branch");
+        for name in ["api", "web"] {
+            let source = folder.join(name);
+            std::fs::create_dir_all(&source).unwrap();
+            let git = |args: &[&str]| {
+                let out = std::process::Command::new("git").arg("-C").arg(&source).args(args).output().unwrap();
+                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            };
+            git(&["init", "-q", "-b", "main"]);
+            git(&["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-qm", "base"]);
+            let worktree = folder.join(".team/worktrees/jgt-1").join(name);
+            std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+            git(&["worktree", "add", "-q", "-b", "feature/jgt-1", worktree.to_str().unwrap()]);
+            jgt_core::task_branch::resolve(&folder, &source, &worktree, "jgt-1", &task.id, Some("feature/jgt-1")).unwrap();
+        }
+        let reviewed = t.pass(&task, ReviewDecision::Approved, vec![]);
+        let moved = t.mv_full(&reviewed, Done).unwrap();
+        assert_eq!(moved.branch.as_deref(), Some("feature/jgt-1"));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
     fn independent_git_dispatch_binds_the_existing_worktree_branch() {
         let folder = temp_project("merge-worktree-branch");
         let t = team_in(folder.to_str().unwrap());
         set_team_type(&t, TeamType::Independent);
         let task = t.working("worktree branch");
         let reviewed = t.pass(&task, ReviewDecision::Approved, vec![]);
-        let worktree = folder.join(".team/worktrees").join(task.key.to_lowercase());
-        std::fs::create_dir_all(&worktree).unwrap();
-        let init = std::process::Command::new("git")
-            .args(["init", "-q", "-b", "unexpected"])
-            .arg(&worktree)
-            .output()
-            .unwrap();
-        assert!(init.status.success());
+        bound_worktree(&task, "unexpected");
         let moved = t.mv_full(&reviewed, Done).unwrap();
         assert_eq!(moved.branch.as_deref(), Some("unexpected"));
         assert_eq!(
@@ -6897,14 +7007,12 @@ mod board {
         set_team_type(&team, TeamType::Independent);
         team.set_git_switches(true, true, true, true);
         let working = team.working("CI fix");
-        let worktree = folder.join(".team/worktrees").join(working.key.to_lowercase());
-        std::fs::create_dir_all(&worktree).unwrap();
+        let worktree = bound_worktree(&working, "ci-task");
         let git = |args: &[&str]| -> String {
             let output = Command::new("git").arg("-C").arg(&worktree).args(args).output().unwrap();
             assert!(output.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&output.stderr));
             String::from_utf8(output.stdout).unwrap().trim().to_owned()
         };
-        git(&["init", "-q", "-b", "ci-task"]);
         git(&["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "initial"]);
         let key = working.key.to_lowercase();
         let prefix = format!("refs/jgt/{key}/commit-plan/epochs");
@@ -7098,18 +7206,15 @@ mod board {
         let t = team_in(folder.to_str().unwrap());
         set_team_type(&t, TeamType::Independent);
         let task = t.working("snapshot");
-        let worktree = folder.join(".team/worktrees").join(task.key.to_lowercase());
-        std::fs::create_dir_all(&worktree).unwrap();
+        let worktree = bound_worktree(&task, "feature/jgt-1-snapshot");
         let git = |args: &[&str]| {
             let output = std::process::Command::new("git").arg("-C").arg(&worktree).args(args).output().unwrap();
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
             String::from_utf8(output.stdout).unwrap().trim().to_owned()
         };
-        git(&["init", "-q"]);
         std::fs::write(worktree.join("file"), "base").unwrap();
         git(&["add", "file"]);
         git(&["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "base"]);
-        git(&["checkout", "-qb", "feature/jgt-1-snapshot"]);
         let base = git(&["rev-parse", "HEAD"]);
         let start = git(&["rev-parse", "HEAD^{tree}"]);
         std::fs::write(worktree.join("file"), "reviewed").unwrap();

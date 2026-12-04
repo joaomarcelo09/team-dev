@@ -599,7 +599,7 @@ async fn get_review_boundary(
         return Err(HubError::BadRequest("round must be positive".into()));
     }
     let task = hub.task(&id, q.workspace.as_deref())?;
-    let branch = hub.config().git.branch_name(&task.key, &task.title);
+    let branch = hub.review_task_branch(&task)?;
     let (cycle, boundary) = hub.review_boundary(&id, q.workspace.as_deref(), q.round)?;
     Ok(Json(ReviewBoundaryResponse { task_id: task.id, branch, cycle, boundary }))
 }
@@ -616,7 +616,7 @@ async fn set_review_boundary(
     check_actor(&hub, session, &req.actor)?;
     hub.record_review_boundary(&id, q.workspace.as_deref(), &req.actor, &req.boundary)?;
     let (cycle, boundary) = hub.review_boundary(&id, q.workspace.as_deref(), req.boundary.round)?;
-    let branch = hub.config().git.branch_name(&task.key, &task.title);
+    let branch = hub.review_task_branch(&task)?;
     Ok(Json(ReviewBoundaryResponse { task_id: task.id, branch, cycle, boundary }))
 }
 

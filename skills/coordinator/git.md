@@ -110,11 +110,11 @@ commit approval with `chat_ask` unless already granted. Independent mode's later
 `git_steps` do not authorize this earlier action.
 
 Record the review result and save the immutable end snapshot first. Fetch `task_get` with
-`boundary_round` for that completed review: use its current `cycle`, task id and configured `branch`.
+`boundary_round` for that completed review: use its current `cycle`, task id and bound `branch`.
 Dispatch `jg-team-dev worker git-coder --task-id JGT-n --task "Commit the reviewed boundary only" --brief-file …`
 with the task worktree, actual task branch, completed review round and decision, green test result,
 snapshot plan, commit authorization evidence, and an explicit commit-only instruction. The task
-branch must match the configured branch returned by the boundary lookup; if it does not, stop and
+branch must match the bound branch returned by the boundary lookup; if it does not, stop and
 resolve the mismatch before dispatch. Require the git-coder to report the full commit ID, task
 branch and verified snapshot tree. Do not move the card to a Git column for this action.
 

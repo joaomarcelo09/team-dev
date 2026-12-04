@@ -18,6 +18,7 @@ pub mod registry;
 pub mod repository_identity;
 pub mod sandbox;
 pub mod sandbox_token;
+pub mod task_branch;
 pub mod team;
 
 pub use agents::{AgentSetting, AgentSettings, TeamAgents, agents_path};

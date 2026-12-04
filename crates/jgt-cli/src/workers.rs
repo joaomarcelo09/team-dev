@@ -40,7 +40,7 @@ pub struct WorkerArgs {
     /// Folder the worker works in (default: the current folder).
     #[arg(long)]
     pub cwd: Option<PathBuf>,
-    /// Work in the git worktree `.team/worktrees/<name>` (branch `jgt/<name>`), created from HEAD
+    /// Work in the git worktree `.team/worktrees/<name>` on its task branch, created from HEAD
     /// if it does not exist. Coders need this in a git repository; reviewers can point at a
     /// coder's worktree with the same name.
     #[arg(long, conflicts_with = "cwd")]
@@ -165,11 +165,11 @@ fn harness_ready(config: &Config, harness: Harness) -> std::result::Result<(), S
 }
 
 /// The worktree of a worker on a task: the one asked for, else the task key in lowercase
-/// (`JGT-12` → `.team/worktrees/jgt-12`, branch `jgt/jgt-12`), unless it works elsewhere.
+/// (`JGT-12` → `.team/worktrees/jgt-12`), unless it works elsewhere.
 fn task_worktree(args: &WorkerArgs, task: Option<&Task>) -> Option<String> {
     match (&args.worktree, task) {
         (Some(name), _) => Some(name.clone()),
-        (None, Some(t)) if args.cwd.is_none() && !args.main_worktree => Some(t.key.to_lowercase()),
+        (None, Some(t)) if args.cwd.is_none() && !args.main_worktree => Some(t.worktree.clone().unwrap_or_else(|| t.key.to_lowercase())),
         _ => None,
     }
 }
@@ -382,7 +382,14 @@ async fn prepare_worker_start(
         .with_context(|| format!("{} does not exist", cwd.display()))?;
     let workspace = cwd.clone();
     let cwd = match &worktree_name {
-        Some(name) => worktree::ensure(&cwd, name)?,
+        Some(name) => match &task {
+            Some(task) => {
+                if task.worktree.as_deref().is_some_and(|bound| bound != name) { bail!("worktree does not match the task"); }
+                let config: Config = client.get("/v1/config").await.context("reading Git settings")?;
+                worktree::ensure_task(&cwd, name, task, &config.git.branch_name(&task.key, &task.title))?
+            }
+            None => worktree::ensure(&cwd, name)?,
+        },
         None if args.skill == "coder"
             && !args.main_worktree
             && (worktree::repo_root(&cwd).is_some() || !worktree::child_repos(&cwd).is_empty()) =>
@@ -394,6 +401,15 @@ async fn prepare_worker_start(
         }
         None => cwd,
     };
+
+    if let (Some(task), Some(name)) = (&task, &worktree_name) {
+        if task.worktree.is_none() {
+            let mut req = PatchTaskRequest::new(ActorRequest::Session { session: parent.id.clone() });
+            req.worktree = Some(name.clone());
+            client.patch::<_, Task>(&format!("/v1/tasks/{}", task.id), &req).await
+                .with_context(|| format!("linking the worktree to {}", task.key))?;
+        }
+    }
 
     // Begin one immutable commit boundary for this coding cycle. Repeated coders in the same
     // unfinished cycle reuse it; a missing or stale prior boundary stops the worker before code.
@@ -475,20 +491,6 @@ async fn announce_worker_started(
         &prepared.cwd,
     )?;
     if let Some(t) = &prepared.task {
-        if t.worktree.is_none()
-            && let Some(name) = &prepared.worktree_name
-        {
-            let mut req = PatchTaskRequest::new(ActorRequest::Session {
-                session: parent.id.clone(),
-            });
-            req.worktree = Some(name.clone());
-            if let Err(e) = client
-                .patch::<_, Task>(&format!("/v1/tasks/{}", t.id), &req)
-                .await
-            {
-                eprintln!("jg-team-dev: linking the worktree to {}: {e}", t.key);
-            }
-        }
         let meta =
             serde_json::json!({ "worker": prepared.id, "skill": skill, "run": prepared.run.id });
         if let Err(e) = log_worker(

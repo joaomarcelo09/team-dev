@@ -7,6 +7,7 @@
 use crate::tasks::Board;
 use anyhow::{Context, Result, bail};
 use jgt_core::Task;
+use jgt_core::api::ReviewBoundaryResponse;
 #[cfg(test)]
 use jgt_core::TaskStatus;
 use jgt_core::commit_plan::{
@@ -463,14 +464,6 @@ fn review_repository(workspace: &Path, task_dir: &Path, dir: &Path) -> Result<Pa
             bail!("review worktree belongs to a different repository");
         }
     }
-    let name = task_dir
-        .file_name()
-        .context("task worktree name")?
-        .to_string_lossy();
-    let branch = git(&dir, None, &["branch", "--show-current"])?;
-    if branch != format!("{}{name}", crate::worktree::BRANCH_PREFIX) {
-        bail!("review worktree is not on the expected task branch");
-    }
     Ok(dir)
 }
 
@@ -557,8 +550,26 @@ pub async fn run(args: SnapshotArgs) -> Result<()> {
         bail!("{} does not exist; pass --worktree", dir.display());
     }
     if let Some(base) = &args.base_commit {
-        let task_dir = task_worktree(Path::new(&board.workspace), task.as_ref(), &key);
+        let task = task.as_ref().context("a Board task is required for a review boundary")?;
+        let round = task.review_history.last().context("the task has no completed review")?.round;
+        let path = format!("{}&round={round}", board.path(&task.id, "/review-boundary"));
+        let response: ReviewBoundaryResponse = board.client.get(&path).await.context("reading the review boundary")?;
+        let boundary = response.boundary.context("the latest review has no recorded commit boundary")?;
+        if response.task_id != task.id || boundary.task_id != task.id || boundary.cycle != response.cycle
+            || boundary.round != round || boundary.commit_id != *base
+        {
+            bail!("review boundary does not match the latest task review and commit");
+        }
+        let task_dir = task_worktree(Path::new(&board.workspace), Some(task), &key);
         let repo = review_repository(Path::new(&board.workspace), &task_dir, &dir)?;
+        let workspace = Path::new(&board.workspace);
+        let source = if crate::worktree::repo_root(workspace).is_some() { workspace.to_path_buf() } else { workspace.join(repo.file_name().context("repository name")?) };
+        let name = task_dir.file_name().context("task worktree name")?.to_string_lossy();
+        let legacy = format!("jgt/{name}");
+        let branch = jgt_core::task_branch::resolve(workspace, &source, &repo, &name, &task.id, Some(&legacy)).map_err(anyhow::Error::msg)?;
+        if branch != boundary.branch {
+            bail!("review boundary does not match the task worktree branch");
+        }
         let text = commit_diff(&repo, base, args.stat)?;
         println!(
             "{}",
@@ -768,7 +779,7 @@ mod tests {
         assert!(review_repository(&workspace, &task, &task).is_ok());
         assert!(review_repository(&workspace, &task, &other).is_err());
         sh(&task, &["checkout", "-qb", "wrong"]);
-        assert!(review_repository(&workspace, &task, &task).is_err());
+        assert!(jgt_core::task_branch::resolve(&workspace, &workspace, &task, "jgt-7", "t7", Some("jgt/jgt-7")).is_err());
         let _ = std::fs::remove_dir_all(workspace);
     }
 

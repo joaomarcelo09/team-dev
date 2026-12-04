@@ -71,42 +71,73 @@ fn independent_merge_conflict(reason: &str) -> HubError {
     ))
 }
 
+fn task_worktrees(task: &Task) -> HubResult<Vec<(std::path::PathBuf, String)>> {
+    let name = task.worktree.clone().unwrap_or_else(|| task.key.to_lowercase());
+    jgt_core::team::check_worktree_name(&name).map_err(HubError::Conflict)?;
+    let workspace = Path::new(&task.workspace);
+    let base = workspace.join(".team/worktrees").join(&name);
+    let mut sources = Vec::new();
+    if workspace.join(".git").exists() {
+        sources.push(workspace.to_path_buf());
+    } else {
+        let entries = std::fs::read_dir(workspace).map_err(|_| HubError::Conflict("cannot read task workspace".into()))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) && !entry.file_name().to_string_lossy().starts_with('.') && path.join(".git").exists() {
+                sources.push(path);
+            }
+        }
+        sources.sort();
+    }
+    if sources.is_empty() { return Err(HubError::Conflict("task workspace has no repository".into())); }
+    let mut result = Vec::new();
+    for source in sources {
+        let path = if source == workspace { base.clone() } else { base.join(source.file_name().ok_or_else(|| HubError::Conflict("invalid repository".into()))?) };
+        let legacy = format!("jgt/{name}");
+        let branch = jgt_core::task_branch::resolve(workspace, &source, &path, &name, &task.id, Some(&legacy)).map_err(HubError::Conflict)?;
+        result.push((path, branch));
+    }
+    Ok(result)
+}
+
 fn task_worktree_branch(task: &Task, expected: &str) -> HubResult<String> {
-    let name = task
-        .worktree
-        .as_deref()
-        .map(str::to_owned)
-        .unwrap_or_else(|| task.key.to_lowercase());
-    let mut components = Path::new(&name).components();
-    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
-        || components.next().is_some()
-    {
-        return Err(HubError::Conflict("invalid task worktree name".into()));
+    let path = Path::new(&task.workspace).join(".team/worktrees").join(task.worktree.clone().unwrap_or_else(|| task.key.to_lowercase()));
+    if !path.exists() && task.worktree.is_none() { return Ok(expected.into()); }
+    let repos = task_worktrees(task)?;
+    let branch = &repos[0].1;
+    if repos.iter().any(|(_, b)| b != branch) { return Err(HubError::Conflict("task repositories have different branches".into())); }
+    Ok(branch.clone())
+}
+
+fn boundary_matches_worktree(task: &Task, boundary: &ReviewBoundary) -> HubResult<()> {
+    let mut matches = 0;
+    for (path, branch) in task_worktrees(task)? {
+        if branch != boundary.branch { continue; }
+        let output = std::process::Command::new("git").arg("-C").arg(&path).args(["rev-parse", "HEAD"]).output()
+            .map_err(|_| HubError::Conflict("cannot check review commit".into()))?;
+        if output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == boundary.commit_id {
+            let epoch = jgt_core::commit_plan::epochs(&path, &task.key)
+                .ok().and_then(|epochs| epochs.last().copied())
+                .ok_or_else(|| HubError::Conflict("reviewed snapshot is missing".into()))?;
+            let base = jgt_core::commit_plan::epoch_base(&path, &task.key, epoch)
+                .map_err(|_| HubError::Conflict("reviewed snapshot base is missing".into()))?;
+            let ancestor = std::process::Command::new("git").arg("-C").arg(&path).args(["merge-base", "--is-ancestor", &base, "HEAD"]).status()
+                .map_err(|_| HubError::Conflict("cannot check review history".into()))?;
+            if !ancestor.success() { return Err(HubError::Conflict("review commit is unrelated to the snapshot".into())); }
+            let rounds = jgt_core::commit_plan::epoch_rounds(&path, &task.key, epoch)
+                .map_err(|_| HubError::Conflict("reviewed snapshot is invalid".into()))?;
+            let last = rounds.values().last().ok_or_else(|| HubError::Conflict("reviewed snapshot is missing".into()))?;
+            let tree = std::process::Command::new("git").arg("-C").arg(&path).args(["rev-parse", "HEAD^{tree}"]).output()
+                .map_err(|_| HubError::Conflict("cannot check review tree".into()))?;
+            if !tree.status.success() || last.source_round != task.snapshot_round()
+                || last.end.as_deref() != Some(String::from_utf8_lossy(&tree.stdout).trim()) {
+                return Err(HubError::Conflict("review commit does not match the reviewed snapshot".into()));
+            }
+            matches += 1;
+        }
     }
-    let path = Path::new(&task.workspace)
-        .join(".team/worktrees")
-        .join(name);
-    if !path.exists() && task.worktree.is_none() {
-        return Ok(expected.to_string());
-    }
-    if !path.join(".git").exists() {
-        return Err(HubError::Conflict(
-            "cannot check task worktree branch; resolve it before Git work".into(),
-        ));
-    }
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&path)
-        .args(["branch", "--show-current"])
-        .output()
-        .map_err(|_| HubError::Conflict("cannot check task worktree branch".into()))?;
-    let branch = std::str::from_utf8(&output.stdout).unwrap_or("").trim();
-    if !output.status.success() || branch.is_empty() {
-        return Err(HubError::Conflict(
-            "cannot check task worktree branch; resolve it before Git work".into(),
-        ));
-    }
-    Ok(branch.to_string())
+    if matches != 1 { return Err(HubError::Conflict("review commit must be the current HEAD of exactly one task repository".into())); }
+    Ok(())
 }
 
 fn reviewed_snapshot(task: &Task) -> Option<String> {
@@ -411,6 +442,10 @@ impl Hub {
     }
 
     /// Returns the current task cycle and a boundary recorded in that cycle, if any.
+    pub fn review_task_branch(&self, task: &Task) -> HubResult<String> {
+        task_worktree_branch(task, &self.config().git.branch_name(&task.key, &task.title))
+    }
+
     pub fn review_boundary(&self, id: &str, workspace: Option<&str>, round: i64) -> HubResult<(i64, Option<ReviewBoundary>)> {
         let task = self.task(id, workspace)?;
         self.db.board(|b| {
@@ -431,15 +466,15 @@ impl Hub {
         self.db.board(|b| {
             let task = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
             let cycle = b.review_cycle(&task.id)?;
-            let branch = self.config().git.branch_name(&task.key, &task.title);
-            if boundary.task_id != task.id || boundary.cycle != cycle || boundary.branch != branch || boundary.round < 1 {
+            if boundary.task_id != task.id || boundary.cycle != cycle || boundary.round < 1 {
                 return Err(HubError::Conflict("boundary does not match the task, cycle, branch or review round".into()));
-            }
-            if let Some(existing) = b.review_boundary(&task.id, cycle, boundary.round)? {
-                return if existing == *boundary { Ok(()) } else { Err(HubError::Conflict("a different boundary is already recorded for this round".into())) };
             }
             if task.review_history.last().map(|review| review.round) != Some(boundary.round) {
                 return Err(HubError::Conflict("boundary requires the latest completed review round".into()));
+            }
+            boundary_matches_worktree(&task, boundary)?;
+            if let Some(existing) = b.review_boundary(&task.id, cycle, boundary.round)? {
+                return if existing == *boundary { Ok(()) } else { Err(HubError::Conflict("a different boundary is already recorded for this round".into())) };
             }
             b.c.execute("INSERT INTO task_review_boundaries (task_id, cycle, round, branch, commit_id) VALUES (?1, ?2, ?3, ?4, ?5)",
                 rusqlite::params![boundary.task_id, cycle, boundary.round, boundary.branch, boundary.commit_id])?;
@@ -1347,6 +1382,10 @@ impl Hub {
                 }
             } else {
                 git_steps = moved_git_steps;
+            }
+            if git_authorized && bound_branch.is_none() && (!git_steps.is_empty() || to.is_git_stage()) {
+                let expected = policy.branch_name(&task.key, &task.title);
+                bound_branch = Some(task_worktree_branch(&task, &expected)?);
             }
             self.apply_move(b, &mut task, to, &actor, &mut changes)?;
             if (from == TaskStatus::Done || independent_verified_done_route)

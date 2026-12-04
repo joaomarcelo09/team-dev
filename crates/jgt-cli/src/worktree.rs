@@ -1,4 +1,4 @@
-//! Git worktrees for coders: each coder works in `.team/worktrees/<name>` on branch `jgt/<name>`,
+//! Git worktrees for coders: each coder works in `.team/worktrees/<name>` on a task branch,
 //! so nothing reaches the main worktree until the user agrees and the git-coder merges it.
 
 use anyhow::{Context, Result, bail};
@@ -81,20 +81,53 @@ pub fn ensure(dir: &Path, name: &str) -> Result<PathBuf> {
     ensure_at(&root, name, &root.join(".team").join("worktrees").join(name))
 }
 
+/// Create or reuse a Board task worktree with its durable branch identity.
+pub fn ensure_task(dir: &Path, name: &str, task: &jgt_core::Task, configured: &str) -> Result<PathBuf> {
+    check_name(name)?;
+    let root = repo_root(dir);
+    let workspace = root.clone().unwrap_or_else(|| dir.to_path_buf());
+    let repos = root.map(|r| vec![r]).unwrap_or_else(|| child_repos(dir));
+    if repos.is_empty() { bail!("--worktree needs a git repository"); }
+    let base = workspace.join(".team/worktrees").join(name);
+    for repo in repos {
+        let path = if repo == workspace { base.clone() } else { base.join(repo.file_name().context("repository folder name")?) };
+        let existed = path.join(".git").exists();
+        let stored = jgt_core::task_branch::stored(&workspace, &repo, name, &task.id).map_err(anyhow::Error::msg)?;
+        let branch = stored.as_deref().unwrap_or(configured);
+        if !existed {
+            if stored.is_none() && git(&repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok() {
+                bail!("task branch already exists without a trusted identity");
+            }
+            ensure_at_branch(&repo, &path, branch)?;
+        }
+        if existed && stored.is_none() && task.worktree.is_none() && name != task.key.to_lowercase() {
+            bail!("cannot adopt an unbound worktree for this task");
+        }
+        let legacy = format!("{BRANCH_PREFIX}{name}");
+        let adopt = if existed { Some(legacy.as_str()) } else { Some(branch) };
+        jgt_core::task_branch::resolve(&workspace, &repo, &path, name, &task.id, adopt).map_err(anyhow::Error::msg)?;
+    }
+    Ok(base)
+}
+
 /// The worktree of the repository `root` at `path`, on branch `jgt/<name>`.
 fn ensure_at(root: &Path, name: &str, path: &Path) -> Result<PathBuf> {
+    let branch = format!("{BRANCH_PREFIX}{name}");
+    ensure_at_branch(root, path, &branch)
+}
+
+fn ensure_at_branch(root: &Path, path: &Path, branch: &str) -> Result<PathBuf> {
     exclude_team_dir(root)?;
     let path = path.to_path_buf();
     if path.join(".git").exists() {
         return Ok(path);
     }
-    let branch = format!("{BRANCH_PREFIX}{name}");
     let path_str = path.to_string_lossy().into_owned();
     let branch_exists = git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok();
     if branch_exists {
-        git(root, &["worktree", "add", &path_str, &branch])?;
+        git(root, &["worktree", "add", &path_str, branch])?;
     } else {
-        git(root, &["worktree", "add", "-b", &branch, &path_str, "HEAD"])?;
+        git(root, &["worktree", "add", "-b", branch, &path_str, "HEAD"])?;
     }
     Ok(path)
 }
@@ -121,6 +154,44 @@ mod tests {
         git(&dir, &["add", "a.txt"]).unwrap();
         git(&dir, &["commit", "-q", "-m", "init"]).unwrap();
         dir
+    }
+
+    #[test]
+    fn task_branches_survive_settings_changes_and_reject_switches() {
+        let dir = repo("task-identity");
+        let task = jgt_core::Task::new(dir.to_str().unwrap(), 7, "title", jgt_core::TaskStatus::Working);
+        let wt = ensure_task(&dir, "jgt-7", &task, "feature/jgt-7").unwrap();
+        assert_eq!(git(&wt, &["branch", "--show-current"]).unwrap(), "feature/jgt-7");
+        assert_eq!(ensure_task(&dir, "jgt-7", &task, "changed/jgt-7").unwrap(), wt);
+        let other = jgt_core::Task::new(dir.to_str().unwrap(), 8, "other", jgt_core::TaskStatus::Working);
+        assert!(ensure_task(&dir, "jgt-7", &other, "changed/jgt-7").is_err());
+        git(&wt, &["checkout", "-qb", "wrong"]).unwrap();
+        assert!(ensure_task(&dir, "jgt-7", &task, "changed/jgt-7").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_legacy_existing_worktrees_are_adopted() {
+        let dir = repo("task-legacy");
+        let task = jgt_core::Task::new(dir.to_str().unwrap(), 7, "title", jgt_core::TaskStatus::Working);
+        let wt = ensure(&dir, "jgt-7").unwrap();
+        assert_eq!(ensure_task(&dir, "jgt-7", &task, "feature/jgt-7").unwrap(), wt);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn multi_repo_task_branches_are_bound_independently() {
+        let dir = std::env::temp_dir().join(format!("jgt-wt-task-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        init_repo(dir.join("api"));
+        init_repo(dir.join("web"));
+        let task = jgt_core::Task::new(dir.to_str().unwrap(), 7, "title", jgt_core::TaskStatus::Working);
+        let wt = ensure_task(&dir, "jgt-7", &task, "feature/jgt-7").unwrap();
+        assert_eq!(ensure_task(&dir, "jgt-7", &task, "changed/jgt-7").unwrap(), wt);
+        git(&wt.join("api"), &["checkout", "-qb", "wrong"]).unwrap();
+        assert!(ensure_task(&dir, "jgt-7", &task, "changed/jgt-7").is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
