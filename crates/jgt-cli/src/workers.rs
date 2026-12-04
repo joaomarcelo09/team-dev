@@ -168,7 +168,7 @@ async fn log_worker(client: &HubClient, actor: &str, task: &str, kind: TaskEvent
 }
 
 /// A random version 4 UUID, used as the worker's Claude Code session id.
-fn new_uuid() -> Result<String> {
+pub(crate) fn new_uuid() -> Result<String> {
     let mut b = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
     b[6] = (b[6] & 0x0f) | 0x40;
@@ -177,16 +177,14 @@ fn new_uuid() -> Result<String> {
     Ok(format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32]))
 }
 
-/// The Coordinator that runs this command: the hub session of the Claude Code process above us.
+/// The Coordinator that runs this command: the hub session of the agent above us
+/// (`team::caller_resolve_path`).
 pub(crate) async fn coordinator(client: &HubClient, explicit: Option<String>) -> Result<Session> {
     let session: Session = match explicit {
         Some(id) => client.get(&format!("/v1/sessions/{id}")).await?,
         None => {
-            let pid = procs::harness_pid().context("not started from a Claude Code session; pass --parent")?;
-            client
-                .get(&format!("/v1/resolve?pid={pid}"))
-                .await
-                .context("this Claude Code session is not a jg-team-dev Coordinator; pass --parent")?
+            let path = jgt_core::team::caller_resolve_path().context("not started from a Coordinator session; pass --parent")?;
+            client.get(&path).await.context("this session is not a jg-team-dev Coordinator; pass --parent")?
         }
     };
     if !session.is_coordinator() {

@@ -813,11 +813,10 @@ impl Hub {
         }
         let summary = reset_summary(&project, req.summary.as_deref())?;
         let config = self.config();
-        let claude = jgt_core::launch::find_program("claude", config.commands.claude.as_deref())
-            .map_err(|e| HubError::Internal(anyhow::anyhow!(e)))?;
         let files = jgt_core::team::files_dir_in(&self.data_dir);
         let note = jgt_core::launch::handover_note(summary.as_deref());
-        let plan = jgt_core::launch::coordinator_plan(claude, &project, &files, &config, Some(&note), true);
+        let plan = jgt_core::launch::start_coordinator_plan(&project, &files, &config, Some(&note), true)
+            .map_err(|e| HubError::Internal(anyhow::anyhow!(e)))?;
         Ok(ResetPlan { old, project, plan })
     }
 

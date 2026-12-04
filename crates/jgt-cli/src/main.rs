@@ -3,6 +3,7 @@
 
 mod agents;
 mod auto_reset;
+mod codex_coordinator;
 mod commands;
 mod hooks;
 mod mcp;
@@ -48,6 +49,9 @@ enum Command {
     /// Runs a worker and relays its result (started by `worker`).
     #[command(hide = true)]
     WorkerRun(workers::WorkerRunArgs),
+    /// Runs a Coordinator on Codex, one turn at a time (started by `start` and reconnect).
+    #[command(hide = true)]
+    CodexCoordinator(codex_coordinator::CodexCoordinatorArgs),
     /// Run a command in the project's bubblewrap sandbox.
     Sandbox {
         /// Project folder. Defaults to the current folder's team folder.
@@ -127,7 +131,7 @@ enum Command {
 pub(crate) fn parse_harness(s: &str) -> Result<Harness, String> {
     match s.parse::<Harness>() {
         Ok(Harness::Custom) | Err(_) => {
-            Err(format!("unknown harness `{s}` (use claude-code, opencode, antigravity or claude-ds)"))
+            Err(format!("unknown harness `{s}` (use claude-code, opencode, antigravity, claude-ds or codex)"))
         }
         Ok(h) => Ok(h),
     }
@@ -150,6 +154,7 @@ async fn main() {
         Command::Worker(args) => workers::start(args).await,
         Command::Workers { parent } => workers::list(parent).await,
         Command::WorkerRun(args) => workers::run(args).await,
+        Command::CodexCoordinator(args) => codex_coordinator::run(args).await,
         Command::Snapshot(args) => snapshot::run(args).await,
         Command::Run(cmd) => runs::command(cmd).await,
         Command::Task(args) => tasks::command(args).await,

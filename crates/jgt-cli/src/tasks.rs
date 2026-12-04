@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{Local, TimeZone};
 use jgt_core::{
     HubClient, ReviewDecision, Session, Task, TaskEvent, TaskEventKind, TaskPriority, TaskStatus, TestStatus,
-    api::*, client::encode_query, procs,
+    api::*, client::encode_query,
 };
 use std::path::PathBuf;
 
@@ -152,8 +152,8 @@ fn time(ms: i64) -> String {
 
 /// The agent session running this command, if it is one the hub knows.
 async fn calling_session(client: &HubClient) -> Option<Session> {
-    let pid = procs::harness_pid()?;
-    client.get(&format!("/v1/resolve?pid={pid}")).await.ok()
+    let path = jgt_core::team::caller_resolve_path()?;
+    client.get(&path).await.ok()
 }
 
 /// Print "Run now: ..." only for team moves, not user moves.

@@ -1,19 +1,21 @@
-//! What each harness (Claude Code, Claude DS, OpenCode, Antigravity) supports, and how a worker is started
+//! What each harness (Claude Code, Claude DS, OpenCode, Antigravity, Codex) supports, and how a worker is started
 //! on it (PRD Part B, H4). One `HarnessAdapter` per harness; `worker-run` and the reconnect
 //! launcher go through it. The Coordinator stays on Claude Code (D2), whose hooks it needs.
 
 pub mod antigravity;
 pub mod claude_code;
 pub mod claude_ds;
+pub mod codex;
 pub mod opencode;
 
 pub use antigravity::Antigravity;
 pub use claude_code::{ClaudeCode, session_args, session_args_for_role};
 pub use claude_ds::ClaudeDs;
+pub use codex::Codex;
 pub use opencode::Opencode;
 
 use crate::{
-    config::{Config, EFFORT_LEVELS, SessionSettings},
+    config::{CLAUDE_EFFORT_LEVELS, Config, EFFORT_LEVELS, SessionSettings},
     launch::LaunchPlan,
     model::{Harness, Session},
 };
@@ -114,14 +116,20 @@ pub fn adapter(harness: Harness) -> Option<&'static dyn HarnessAdapter> {
         Harness::Opencode => Some(&Opencode),
         Harness::Antigravity => Some(&Antigravity),
         Harness::ClaudeDs => Some(&ClaudeDs),
+        Harness::Codex => Some(&Codex),
         Harness::Custom => None,
     }
+}
+
+/// Whether `harness` can run the Coordinator: Claude Code (hooks) or Codex (supervisor loop).
+pub fn can_coordinate(harness: Harness) -> bool {
+    adapter(harness).is_some_and(|a| a.caps().coordinator)
 }
 
 /// The worker harnesses whose program is installed here, for the app's Settings. Claude DS
 /// counts only where its config dir exists (`ClaudeDs::find`).
 pub fn installed(config: &Config) -> Vec<Harness> {
-    [Harness::ClaudeCode, Harness::Opencode, Harness::Antigravity, Harness::ClaudeDs]
+    [Harness::ClaudeCode, Harness::Opencode, Harness::Antigravity, Harness::ClaudeDs, Harness::Codex]
         .into_iter()
         .filter(|h| adapter(*h).is_some_and(|a| a.find(config).is_ok()))
         .collect()
@@ -153,11 +161,14 @@ pub fn brief_prompt(brief: &str, brief_file: &Path) -> String {
 pub fn effort_levels(harness: Harness) -> &'static [&'static str] {
     match harness {
         // `claude --help`: --effort <level> (low, medium, high, xhigh, max).
-        Harness::ClaudeCode => EFFORT_LEVELS,
+        Harness::ClaudeCode => CLAUDE_EFFORT_LEVELS,
         // The same `claude` program and flag.
-        Harness::ClaudeDs => EFFORT_LEVELS,
+        Harness::ClaudeDs => CLAUDE_EFFORT_LEVELS,
         // `agy --help` (1.4.8): --effort (low|medium|high|xhigh|max).
-        Harness::Antigravity => EFFORT_LEVELS,
+        Harness::Antigravity => CLAUDE_EFFORT_LEVELS,
+        // `codex debug models` (0.173): low to max, and ultra on most gpt-6 models;
+        // `model_efforts` has them per model.
+        Harness::Codex => codex::CODEX_EFFORT_LEVELS,
         // OpenCode takes the reasoning variant in the model spec (`--model provider/model#variant`)
         // and the variants differ per model (`model_efforts`), so there is no harness-wide list.
         Harness::Opencode | Harness::Custom => &[],
@@ -174,7 +185,7 @@ pub fn nearest_effort(harness: Harness, level: &str) -> Option<&'static str> {
 
 /// The canonical effort order, including the extra names some per-model variant lists use
 /// (`none`, `minimal`, or an opaque `thinking`).
-const EFFORT_ORDER: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const EFFORT_ORDER: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
 fn effort_rank(level: &str) -> Option<usize> {
     EFFORT_ORDER.iter().position(|l| *l == level)
@@ -326,6 +337,7 @@ pub(crate) fn run_with_timeout(
 /// Claude DS returns `deepseek`: whatever its config dir's `ANTHROPIC_MODEL` says.
 /// Antigravity runs `agy models` with a 20 s timeout and keeps the first column of lines that contain a tab.
 /// OpenCode runs `opencode models` with a 20 s timeout and keeps lines that contain `/`.
+/// Codex runs `codex debug models` with a 20 s timeout and keeps the listed slugs.
 pub fn models(harness: Harness, config: &Config) -> Result<Vec<String>, String> {
     match adapter(harness) {
         Some(a) => a.models(config),
@@ -334,7 +346,7 @@ pub fn models(harness: Harness, config: &Config) -> Result<Vec<String>, String> 
 }
 
 /// The effort levels each model of `harness` takes, by `provider/model`, when it reports them
-/// per model (OpenCode). Empty when one fixed list (`effort_levels`) applies to all its models.
+/// per model (OpenCode, Codex). Empty when one fixed list (`effort_levels`) applies to all its models.
 pub fn model_efforts(harness: Harness, config: &Config) -> Result<BTreeMap<String, Vec<String>>, String> {
     match adapter(harness) {
         Some(a) => a.model_efforts(config),
@@ -364,6 +376,10 @@ mod tests {
         assert_eq!(nearest_effort(Harness::Antigravity, "low"), Some("low"));
         assert_eq!(nearest_effort(Harness::ClaudeDs, "max"), Some("max"));
         assert_eq!(nearest_effort(Harness::Opencode, "high"), None);
+        assert_eq!(nearest_effort(Harness::Codex, "ultra"), Some("ultra"));
+        assert_eq!(nearest_effort(Harness::ClaudeCode, "ultra"), Some("max"));
+        assert_eq!(nearest_effort(Harness::Antigravity, "ultra"), Some("max"));
+        assert_eq!(nearest_effort(Harness::Codex, "medium"), Some("medium"));
         assert_eq!(nearest_effort(Harness::ClaudeCode, "bogus"), None);
     }
 

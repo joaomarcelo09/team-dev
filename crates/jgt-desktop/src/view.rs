@@ -635,13 +635,22 @@ pub(crate) fn agents_section(app: &App) -> Element<'_, Msg> {
         };
 
         // Harness control
-        let harness_control: Element<'_, Msg> = if is_coordinator {
-            container(text("Claude Code").size(style::fs(13)))
+        let coordinator_choices = app
+            .installed_harnesses
+            .iter()
+            .filter(|h| jgt_core::harness::can_coordinate(**h))
+            .count();
+        let harness_control: Element<'_, Msg> = if is_coordinator && coordinator_choices < 2 {
+            container(text(agent.harness.label()).size(style::fs(13)))
                 .width(harness_width)
                 .align_y(Alignment::Center)
                 .into()
         } else {
             let mut harness_options = app.installed_harnesses.clone();
+            if is_coordinator {
+                // The Coordinator runs on Claude Code or Codex only.
+                harness_options.retain(|h| jgt_core::harness::can_coordinate(*h));
+            }
             if !harness_options.contains(&agent.harness) {
                 harness_options.push(agent.harness);
             }
@@ -741,9 +750,9 @@ pub(crate) fn agents_section(app: &App) -> Element<'_, Msg> {
 
         if is_coordinator {
             let note = if is_locked {
-                "The Coordinator always runs on Claude Code (only Claude can be the coordinator). Applies after a reset."
+                "The Coordinator runs on Claude Code or Codex (Codex shows here when it is installed). Applies after a reset."
             } else {
-                "The Coordinator always runs on Claude Code (only Claude can be the coordinator)."
+                "The Coordinator runs on Claude Code or Codex (Codex shows here when it is installed)."
             };
             section = section.push(muted(note).size(style::fs(12)));
         }

@@ -90,6 +90,63 @@ pub fn coordinator_plan(
     }
 }
 
+/// The `jg-team-dev` CLI: this program when it is the CLI, else the one next to it (the app, the
+/// hub), else the one on PATH.
+pub fn cli_exe() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("locating the jg-team-dev executable: {e}"))?;
+    let exe = exe.canonicalize().unwrap_or(exe);
+    if exe.file_name().is_some_and(|n| n == "jg-team-dev") {
+        return Ok(exe);
+    }
+    exe.parent()
+        .map(|dir| dir.join("jg-team-dev"))
+        .filter(|p| p.is_file())
+        .or_else(|| which("jg-team-dev"))
+        .ok_or_else(|| "the jg-team-dev command was not found".to_string())
+}
+
+/// The supervisor of a Codex Coordinator (`jg-team-dev codex-coordinator`), detached with its
+/// log. `external_id` resumes a Coordinator that is asleep; `prompt` is the handover note of a
+/// fresh one, or the reconnect prompt of a woken one.
+pub fn codex_coordinator_plan(exe: PathBuf, folder: &Path, external_id: Option<&str>, prompt: Option<&str>) -> LaunchPlan {
+    let mut args = vec!["codex-coordinator".to_string(), "--folder".into(), folder.to_string_lossy().into_owned()];
+    if let Some(id) = external_id {
+        args.extend(["--external-id".into(), id.to_string()]);
+    }
+    if let Some(prompt) = prompt {
+        args.extend(["--prompt".into(), prompt.to_string()]);
+    }
+    LaunchPlan {
+        program: exe,
+        args,
+        cwd: Some(folder.to_path_buf()),
+        path_prepend: None,
+        // It runs for as long as the Coordinator listens; the hub sees it register.
+        wait: false,
+        log: Some(crate::paths::data_dir().join("logs").join(format!("coordinator-{}.log", crate::sandbox::team_key(folder)))),
+        env: vec![(crate::team::ROLE_ENV.into(), COORDINATOR.into())],
+        env_remove: vec![],
+    }
+}
+
+/// The command that starts a fresh Coordinator in `folder` on the harness its settings name:
+/// Claude Code ([`coordinator_plan`]) or Codex ([`codex_coordinator_plan`], run by [`cli_exe`]).
+pub fn start_coordinator_plan(
+    folder: &Path,
+    files: &Path,
+    config: &Config,
+    handover: Option<&str>,
+    sandboxed: bool,
+) -> Result<LaunchPlan, String> {
+    match config.team.for_skill(COORDINATOR, folder).harness {
+        Harness::Codex => Ok(codex_coordinator_plan(cli_exe()?, folder, None, handover)),
+        _ => {
+            let claude = find_program("claude", config.commands.claude.as_deref())?;
+            Ok(coordinator_plan(claude, folder, files, config, handover, sandboxed))
+        }
+    }
+}
+
 /// The first prompt's tail for a Coordinator that takes over after a reset: the summary file and a
 /// pointer to the Board, which the new Coordinator reads itself with `task_list`.
 pub fn handover_note(summary: Option<&Path>) -> String {
@@ -158,7 +215,8 @@ pub fn worker_run_plan(exe: PathBuf, spec: &WorkerRunSpec<'_>, data_dir: &Path) 
         wait: false,
         log: Some(data_dir.join("logs").join(format!("worker-{}.log", spec.session_id))),
         env: vec![],
-        env_remove: vec![],
+        // A Codex Coordinator's own session id must not become the worker's.
+        env_remove: vec![crate::team::HARNESS_ENV.into(), crate::team::SESSION_ENV.into()],
     }
 }
 
@@ -196,10 +254,21 @@ fn plan_for_team(
     }
     let cwd = session.cwd.as_deref().map(PathBuf::from).filter(|p| p.is_dir());
     let ext = session.external_id.clone();
+    if session.harness == Harness::Codex {
+        if session.is_worker() {
+            return Err("Codex workers are not resumed; start a fresh worker".into());
+        }
+        if mode == ReconnectMode::Terminal {
+            return Err("a Codex Coordinator runs in the background only; write to it in its chat".into());
+        }
+        let folder = cwd.ok_or_else(|| "the Coordinator's folder no longer exists".to_string())?;
+        return Ok(codex_coordinator_plan(cli_exe()?, &folder, Some(&ext), prompt));
+    }
     let (program, mut agent_args) = match session.harness {
         Harness::ClaudeCode => (find_program("claude", config.commands.claude.as_deref())?, vec![]),
         Harness::Opencode => (find_program("opencode", config.commands.opencode.as_deref())?, vec![]),
         Harness::Antigravity => return Err("Antigravity workers cannot be restarted by jg-team-dev yet".into()),
+        Harness::Codex => unreachable!(),
         // Its sessions are stored as `claude-code` (`Harness::session_harness`), so none gets here.
         Harness::ClaudeDs => return Err("Claude DS workers are resumed headless only".into()),
         Harness::Custom => return Err("custom sessions cannot be restarted by jg-team-dev".into()),
@@ -271,7 +340,7 @@ fn plan_for_team(
             }
             in_terminal(program, agent_args, cwd, path_prepend, vec![], config, tagged_project)
         }
-        (Harness::Antigravity | Harness::ClaudeDs | Harness::Custom, _) => unreachable!(),
+        (Harness::Antigravity | Harness::ClaudeDs | Harness::Codex | Harness::Custom, _) => unreachable!(),
     }
 }
 
@@ -495,10 +564,32 @@ fn find_program_in(home: &Path, name: &str, configured: Option<&str>) -> Result<
             return Ok(path);
         }
     }
+    // npm installs under nvm (`npm i -g @openai/codex`): only a shell that loaded nvm has them on
+    // PATH, never the desktop session the app starts from.
+    if let Some(path) = nvm_bin_dirs(home).into_iter().map(|dir| dir.join(name)).find(|p| p.is_file()) {
+        return Ok(path);
+    }
     if let Some(path) = which(name) {
         return Ok(path);
     }
     Err(format!("`{name}` not found; set its path under [commands] in ~/.config/jg-team-dev/config.toml"))
+}
+
+/// `~/.nvm/versions/node/<version>/bin`, the newest Node version first.
+fn nvm_bin_dirs(home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(home.join(".nvm/versions/node")) else {
+        return vec![];
+    };
+    let version = |name: &str| -> Vec<u64> {
+        name.trim_start_matches('v').split('.').map(|part| part.parse().unwrap_or(0)).collect()
+    };
+    let mut dirs: Vec<(Vec<u64>, PathBuf)> = entries
+        .flatten()
+        .map(|e| (version(&e.file_name().to_string_lossy()), e.path().join("bin")))
+        .filter(|(_, bin)| bin.is_dir())
+        .collect();
+    dirs.sort_by(|a, b| b.0.cmp(&a.0));
+    dirs.into_iter().map(|(_, bin)| bin).collect()
 }
 
 pub fn which(name: &str) -> Option<PathBuf> {
@@ -631,6 +722,22 @@ mod tests {
         std::fs::remove_file(&mine).unwrap();
         assert_ne!(find_program_in(&home, "sh", None).unwrap(), mine);
         assert!(find_program_in(&home, "no-such-program-jgt", None).is_err());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn nvm_installs_are_found_newest_node_first() {
+        let home = std::env::temp_dir().join(format!("jgt-find-nvm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for version in ["v9.11.0", "v23.8.0", "v18.20.1"] {
+            let bin = home.join(".nvm/versions/node").join(version).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("codex-jgt-test"), "").unwrap();
+        }
+        assert_eq!(
+            find_program_in(&home, "codex-jgt-test", None).unwrap(),
+            home.join(".nvm/versions/node/v23.8.0/bin/codex-jgt-test")
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 

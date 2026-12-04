@@ -47,6 +47,8 @@ string_enum! {
         /// Claude Code with another config dir (`CLAUDE_CONFIG_DIR`, DeepSeek behind it); team
         /// workers only. Its sessions register as `claude-code` (`session_harness`).
         ClaudeDs => "claude-ds",
+        /// OpenAI Codex CLI (`codex`); team workers only.
+        Codex => "codex",
         Custom => "custom",
     }
 }
@@ -58,6 +60,7 @@ impl Harness {
             Harness::Opencode => "opencode",
             Harness::Antigravity => "Antigravity",
             Harness::ClaudeDs => "Claude DS",
+            Harness::Codex => "Codex",
             Harness::Custom => "Custom",
         }
     }
@@ -73,7 +76,8 @@ impl Harness {
 
     /// Whether the hub knows how to start this harness again for a stored session.
     pub fn can_reconnect(self) -> bool {
-        matches!(self, Harness::ClaudeCode | Harness::Opencode)
+        // A Codex session is restarted only as a Coordinator (its supervisor loop).
+        matches!(self, Harness::ClaudeCode | Harness::Opencode | Harness::Codex)
     }
 }
 

@@ -211,7 +211,9 @@ pub fn trust(claude_json: &Path, folder: &Path) -> Result<bool> {
     Ok(true)
 }
 
-pub use jgt_core::launch::{coordinator_plan, handover_note};
+pub use jgt_core::launch::handover_note;
+#[cfg(test)]
+use jgt_core::launch::coordinator_plan;
 
 /// Repeatedly calls `check` every `interval` until it returns a `Session` or `timeout` expires.
 pub async fn poll_coordinator<F, Fut>(
@@ -386,8 +388,8 @@ pub async fn start(folder: Option<PathBuf>) -> Result<()> {
     agents.write(&folder).with_context(|| format!("writing .team/agents.json for {}", folder.display()))?;
     println!("{}", agents.describe());
 
-    let claude = launch::find_program("claude", config.commands.claude.as_deref()).map_err(anyhow::Error::msg)?;
-    let plan = coordinator_plan(claude.clone(), &folder, &files, &config, None, sandboxed);
+    let plan = launch::start_coordinator_plan(&folder, &files, &config, None, sandboxed)
+        .map_err(anyhow::Error::msg)?;
     let config_for_spawn = config.clone();
     let folder_for_spawn = folder.clone();
     let mut output = tokio::task::spawn_blocking(move || {
@@ -396,7 +398,6 @@ pub async fn start(folder: Option<PathBuf>) -> Result<()> {
     .await?
     .map_err(anyhow::Error::msg)?;
 
-    let claude_for_spawn = claude.clone();
     let folder_for_spawn = folder.clone();
     let files_for_spawn = files.clone();
     let config_for_spawn = config.clone();
@@ -405,7 +406,6 @@ pub async fn start(folder: Option<PathBuf>) -> Result<()> {
     let relaunch_output_for_spawn = relaunch_output.clone();
 
     let spawn = move || {
-        let claude = claude_for_spawn.clone();
         let folder = folder_for_spawn.clone();
         let files = files_for_spawn.clone();
         let config = config_for_spawn.clone();
@@ -413,7 +413,8 @@ pub async fn start(folder: Option<PathBuf>) -> Result<()> {
         let relaunch_output = relaunch_output_for_spawn.clone();
         async move {
             trust(&claude_json, &folder)?;
-            let plan = coordinator_plan(claude, &folder, &files, &config, None, sandboxed);
+            let plan = launch::start_coordinator_plan(&folder, &files, &config, None, sandboxed)
+                .map_err(anyhow::Error::msg)?;
             let out = tokio::task::spawn_blocking(move || launch::spawn_in_team(&plan, &config, &folder))
                 .await?
                 .map_err(anyhow::Error::msg)?;
@@ -496,11 +497,8 @@ fn reset_route(token: Option<String>) -> ResetRoute {
 /// sandbox the hub starts the replacement on the host; outside, this process starts it itself.
 pub async fn reset(summary: Option<PathBuf>) -> Result<()> {
     let client = HubClient::default();
-    let pid = procs::harness_pid().context("run `jg-team-dev reset` from the Coordinator's session")?;
-    let old: Session = client
-        .get(&format!("/v1/resolve?pid={pid}"))
-        .await
-        .context("this Claude Code session is not a jg-team-dev Coordinator")?;
+    let path = team::caller_resolve_path().context("run `jg-team-dev reset` from the Coordinator's session")?;
+    let old: Session = client.get(&path).await.context("this session is not a jg-team-dev Coordinator")?;
     if !old.is_coordinator() {
         bail!("only a Coordinator can reset");
     }
@@ -534,9 +532,11 @@ async fn reset_in_sandbox(
     let summary = summary_path(&folder, summary)?;
     // Find the old harness before asking for the replacement, so a missing binary does not leave
     // two Coordinators running.
-    let claude = launch::find_program("claude", None).map_err(anyhow::Error::msg)?;
+    let claude = retired_stopper(old)?;
     let response = request_sandbox_reset(client, old, token, &folder, summary).await?;
-    stop_retired(&claude, &old.external_id)?;
+    if let Some(claude) = &claude {
+        stop_retired(claude, &old.external_id)?;
+    }
     println!(
         "A fresh Coordinator is starting for {} ({}). This session is retired and stops in about 15 seconds: \
          end your turn now without further messages; the new Coordinator greets the user.",
@@ -588,23 +588,30 @@ fn reset_folder(old: &Session) -> Result<PathBuf> {
         .unwrap_or_else(|| PathBuf::from(team::project_folder(&cwd))))
 }
 
-/// Starts the replacement when `reset` runs on the host. Returns the program, the project and the
-/// spawn output.
+/// The `claude` program that stops a retired Claude Code Coordinator. A Codex Coordinator needs
+/// none: its supervisor stops once its session has ended.
+fn retired_stopper(old: &Session) -> Result<Option<PathBuf>> {
+    if old.harness != Harness::ClaudeCode {
+        return Ok(None);
+    }
+    Ok(Some(launch::find_program("claude", None).map_err(anyhow::Error::msg)?))
+}
+
+/// Starts the replacement when `reset` runs on the host. Returns the project and the spawn output.
 async fn start_host_replacement(
     old: &Session,
     summary: Option<PathBuf>,
     files: &Path,
     config: &Config,
-) -> Result<(PathBuf, PathBuf, String)> {
+) -> Result<(PathBuf, String)> {
     let tagged_project = old.sandbox_project.as_deref().map(PathBuf::from);
     let folder = reset_folder(old)?;
     let summary = summary_path(&folder, summary)?;
 
     // Start the fresh Coordinator first: if that fails, the current one stays in charge.
     let sandboxed = tagged_project.is_some() || jgt_core::sandbox::is_independent(&folder);
-    let claude = launch::find_program("claude", config.commands.claude.as_deref()).map_err(anyhow::Error::msg)?;
     let note = handover_note(summary.as_deref());
-    let plan = coordinator_plan(claude.clone(), &folder, files, config, Some(&note), sandboxed);
+    let plan = launch::start_coordinator_plan(&folder, files, config, Some(&note), sandboxed).map_err(anyhow::Error::msg)?;
     let config_for_spawn = config.clone();
     let folder_for_spawn = folder.clone();
     let output = tokio::task::spawn_blocking(move || match tagged_project {
@@ -613,7 +620,7 @@ async fn start_host_replacement(
     })
     .await?
     .map_err(anyhow::Error::msg)?;
-    Ok((claude, folder, output))
+    Ok((folder, output))
 }
 
 async fn reset_on_host_with(
@@ -623,7 +630,8 @@ async fn reset_on_host_with(
     files: &Path,
     config: &Config,
 ) -> Result<()> {
-    let (claude, folder, output) = start_host_replacement(old, summary, files, config).await?;
+    let claude = retired_stopper(old)?;
+    let (folder, output) = start_host_replacement(old, summary, files, config).await?;
 
     let _: Session = client
         .post(
@@ -634,7 +642,9 @@ async fn reset_on_host_with(
     let _: Session = client
         .patch(&format!("/v1/sessions/{}", old.id), &PatchSessionRequest { archived: Some(true), ..Default::default() })
         .await?;
-    stop_retired(&claude, &old.external_id)?;
+    if let Some(claude) = &claude {
+        stop_retired(claude, &old.external_id)?;
+    }
 
     println!(
         "A fresh Coordinator is starting for {} ({}). This session is retired and stops in about 15 seconds: \
@@ -1174,9 +1184,8 @@ mod tests {
         let mut old = dummy_session("c1", 0);
         old.cwd = Some(project.to_string_lossy().into_owned());
         old.sandbox_project = None;
-        let (started, folder, output) = start_host_replacement(&old, None, &files, &config).await.unwrap();
+        let (folder, output) = start_host_replacement(&old, None, &files, &config).await.unwrap();
         assert_eq!(folder, project);
-        assert_eq!(started, claude);
         assert_eq!(output.trim(), "");
         let args = std::fs::read_to_string(&marker).expect("the host path starts the replacement itself");
         assert!(args.contains("-jg-team-dev:coordinator") || args.contains("/jg-team-dev:coordinator"), "{args}");

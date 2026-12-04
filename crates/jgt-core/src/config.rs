@@ -23,7 +23,7 @@ pub struct Config {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Team {
-    /// Harness for team sessions: `claude-code`, `opencode`, `antigravity` or `claude-ds`. Below each role's
+    /// Harness for team sessions: `claude-code`, `opencode`, `antigravity`, `claude-ds` or `codex`. Below each role's
     /// built-in default (`role_defaults`), so it applies to roles without one; else `claude-code`.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub harness: String,
@@ -83,13 +83,17 @@ pub const DEFAULT_EFFORT: &str = "medium";
 
 /// Every effort level a role may name, lowest first. Each harness supports some of them
 /// (`harness::effort_levels`).
-pub const EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+pub const EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
+
+/// The effort levels of Claude Code (`claude --effort`) and Antigravity (`agy --effort`): all
+/// but `ultra`, which only Codex has; `ultra` runs there as `max`.
+pub const CLAUDE_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 /// Settings that override the team defaults, for one skill or for one project.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SkillSettings {
-    /// `claude-code`, `opencode`, `antigravity` or `claude-ds`.
+    /// `claude-code`, `opencode`, `antigravity`, `claude-ds` or `codex`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -337,9 +341,9 @@ impl Team {
     fn resolve_for_folder_in(&self, data_dir: &Path, skill: &str, folder: &Path) -> (SessionSettings, Vec<String>) {
         let (mut settings, mut warnings) = self.resolve_unlocked(skill, folder);
         if let Some(saved) = TeamAgents::load(folder).and_then(|mut a| a.roles.remove(skill)) {
-            let harness = if skill == crate::model::COORDINATOR && saved.harness != Harness::ClaudeCode {
+            let harness = if skill == crate::model::COORDINATOR && !crate::harness::can_coordinate(saved.harness) {
                 warnings.push(format!(
-                    "coordinator: the Coordinator runs on Claude Code only, not {}; using claude-code",
+                    "coordinator: the Coordinator runs on Claude Code or Codex only, not {}; using claude-code",
                     saved.harness.label()
                 ));
                 Harness::ClaudeCode
@@ -571,19 +575,19 @@ pub fn roles() -> impl Iterator<Item = &'static str> {
     std::iter::once(crate::model::COORDINATOR).chain(crate::team::WORKER_SKILLS.iter().copied())
 }
 
-/// A known worker harness, else `claude-code` with a warning. The Coordinator is Claude Code
-/// only (PRD D2/H2).
+/// A known worker harness, else `claude-code` with a warning. The Coordinator runs on Claude Code
+/// or Codex only (`harness::can_coordinate`).
 fn check_harness(role: &str, value: Option<&str>, warnings: &mut Vec<String>) -> Harness {
     let Some(name) = value.map(str::trim).filter(|v| !v.is_empty()) else { return Harness::ClaudeCode };
     match name.parse::<Harness>() {
         Ok(Harness::Custom) | Err(_) => {
             warnings.push(format!(
-                "{role}: unknown harness `{name}` (use claude-code, opencode, antigravity or claude-ds); using claude-code"
+                "{role}: unknown harness `{name}` (use claude-code, opencode, antigravity, claude-ds or codex); using claude-code"
             ));
             Harness::ClaudeCode
         }
-        Ok(h) if role == crate::model::COORDINATOR && h != Harness::ClaudeCode => {
-            warnings.push(format!("coordinator: the Coordinator runs on Claude Code only, not {}; using claude-code", h.label()));
+        Ok(h) if role == crate::model::COORDINATOR && !crate::harness::can_coordinate(h) => {
+            warnings.push(format!("coordinator: the Coordinator runs on Claude Code or Codex only, not {}; using claude-code", h.label()));
             Harness::ClaudeCode
         }
         Ok(h) => h,
@@ -713,6 +717,9 @@ pub struct Commands {
     /// Absolute path to Antigravity's `agy`, for workers on the `antigravity` harness.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub antigravity: Option<String>,
+    /// Absolute path to the OpenAI Codex CLI `codex`, for workers on the `codex` harness.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex: Option<String>,
     /// The Claude Code config dir of workers on the `claude-ds` harness (`CLAUDE_CONFIG_DIR`;
     /// its `settings.json` names the endpoint, token and model). A leading `~/` is the home
     /// folder. Unset: `~/.claude-opencode`. The `claude` program is `claude` above.
@@ -1132,7 +1139,7 @@ mod tests {
             [team.skills.coordinator]
             harness = "opencode"
             [team.skills.git-coder]
-            harness = "codex"
+            harness = "aider"
             [team.skills.reviewer]
             harness = "opencode"
             effort = "max"
@@ -1142,13 +1149,13 @@ mod tests {
         let none = ProjectTeam::default();
         let (coder, w) = user.team.resolve("coder", &none);
         assert_eq!(coder.effort, "medium");
-        assert_eq!(w, ["coder: unknown effort `hihg` (use low, medium, high, xhigh, max); using medium"]);
+        assert_eq!(w, ["coder: unknown effort `hihg` (use low, medium, high, xhigh, max, ultra); using medium"]);
         let (coordinator, w) = user.team.resolve(COORDINATOR, &none);
         assert_eq!(coordinator.harness, Harness::ClaudeCode);
-        assert!(w.iter().any(|w| w.contains("Claude Code only")), "{w:?}");
+        assert!(w.iter().any(|w| w.contains("Claude Code or Codex only")), "{w:?}");
         let (git_coder, w) = user.team.resolve("git-coder", &none);
         assert_eq!(git_coder.harness, Harness::ClaudeCode);
-        assert!(w.iter().any(|w| w.contains("unknown harness `codex`")), "{w:?}");
+        assert!(w.iter().any(|w| w.contains("unknown harness `aider`")), "{w:?}");
         // OpenCode has no effort we can map: the level stays, the flag is dropped at launch.
         let (reviewer, w) = user.team.resolve("reviewer", &none);
         assert_eq!((reviewer.harness, reviewer.effort.as_str()), (Harness::Opencode, "max"));
@@ -1166,7 +1173,7 @@ mod tests {
         let none = ProjectTeam::default();
         let (coordinator, w) = user.team.resolve(COORDINATOR, &none);
         assert_eq!(coordinator.harness, Harness::ClaudeCode);
-        assert_eq!(w, ["coordinator: the Coordinator runs on Claude Code only, not Claude DS; using claude-code"]);
+        assert_eq!(w, ["coordinator: the Coordinator runs on Claude Code or Codex only, not Claude DS; using claude-code"]);
         let (coder, w) = user.team.resolve("coder", &none);
         assert_eq!((coder.harness, coder.model.as_str(), coder.effort.as_str()), (Harness::ClaudeDs, "deepseek", "medium"));
         assert!(w.is_empty(), "{w:?}");
@@ -1497,7 +1504,7 @@ mod tests {
         let (coord, warnings) = Config::default().team.for_skill_checked(COORDINATOR, &root);
         assert_eq!(coord.harness, Harness::ClaudeCode);
         assert_eq!(coord.model, "other-model");
-        assert!(warnings.iter().any(|w| w.contains("Claude Code only")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("Claude Code or Codex only")), "{warnings:?}");
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1586,7 +1593,7 @@ mod tests {
         let (coord, warnings) = user.team.resolve_without_project(COORDINATOR);
         assert_eq!(coord.harness, Harness::ClaudeCode);
         assert_eq!(coord.model, "user-coord");
-        assert!(warnings.iter().any(|w| w.contains("Claude Code only")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("Claude Code or Codex only")), "{warnings:?}");
 
         let _ = std::fs::remove_dir_all(&root);
     }

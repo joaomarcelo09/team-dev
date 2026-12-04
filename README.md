@@ -12,7 +12,7 @@ The Coordinator writes the brief into the task, then coder, reviewer and git-cod
 turn, each in its own chat; only the git-coder commits, pushes, opens the pull request and merges it.
 Every task gets its own branch and worktree; the coder runs the tests and the reviewer checks the full diff.
 You approve each git step (commit, push, pull request, merge) unless you switch it to automatic.
-The app, its hub and its data run on your machine; the agents use Claude Code or Antigravity.
+The app, its hub and its data run on your machine; the agents use Claude Code, OpenCode, Antigravity or Codex.
 
 ```
 you ⇄ jg-team-dev app ⇄ jg-team-dev-hub (SQLite, unix socket) ⇄ MCP + hooks ⇄ Coordinator ─ claude -p ─▶ workers
@@ -30,7 +30,7 @@ The messaging layer consists of a background hub daemon (`jg-team-dev-hub`), an 
 - **Workers and skills**: the Coordinator runs `jg-team-dev worker <skill> --task … --brief-file …`
   (coder, reviewer, git-coder; there are no separate verifier or tester workers: the coder
   runs the build and tests, and the reviewer is the only gate). It returns at once; a detached process runs
-  `claude -p "/jg-team-dev:<skill> <brief>"` (or Antigravity / OpenCode as configured) and relays
+  `claude -p "/jg-team-dev:<skill> <brief>"` (or Antigravity / OpenCode / Codex as configured) and relays
   the result JSON to the Coordinator through the hub, waking it if needed. Workers get their own
   chats under their Coordinator; messaging a finished worker resumes it for one reply, and the
   Coordinator gets a summary. `jg-team-dev workers` lists them (the Coordinator keeps at most 3 running, and only one coder: a second coder is refused while one runs).
@@ -152,7 +152,7 @@ effort: its built-in default, shown below as the config that spells it out. A
 
 ```toml
 [team]
-# harness = "claude-code"  # claude-code, opencode, antigravity or claude-ds (workers only)
+# harness = "claude-code"  # claude-code, opencode, antigravity, claude-ds or codex (workers only)
 # model = "opus"           # below the role defaults: set a role's table to change that role
 # effort = "medium"        # low, medium, high, xhigh, max (checked against the harness)
 permission_mode = "auto"   # only prompts auto mode can't settle reach the app
@@ -194,6 +194,7 @@ auto_merge_pr = false      # merge the pull request once its checks pass (defaul
 [commands]
 # opencode = "/path/to/opencode"   # when it is not on PATH (e.g. an nvm install)
 # antigravity = "/path/to/agy"
+# codex = "/path/to/codex"
 # claude_ds_config_dir = "~/.claude-opencode"  # CLAUDE_CONFIG_DIR of `claude-ds` workers
 ```
 
@@ -236,6 +237,31 @@ role but the git-coder there; `command(...)` is a command prefix, so this is an 
 cannot deny `git -C <path> commit` (the form the worktree workflow uses) without also denying
 read-only `git -C <path> status`, so on Antigravity that form stays enforced by the prompt and the
 skill, not by the harness.
+
+A Codex worker runs `codex exec --json --ignore-user-config`: it uses your Codex login
+(`~/.codex/auth.json`) but never your `~/.codex/config.toml`, and gets jg-team-dev's MCP server
+through `-c mcp_servers.…` overrides, so its chat and task tools work. Its skill goes inline in
+the prompt. Codex has no per-run command deny list, so its own sandbox keeps the git rule: every
+role but the git-coder runs in `workspace-write` (it writes only its folder, `.git` stays
+read-only, and it has no network, so it cannot commit, push or run `gh`; builds that download
+dependencies fail there), the git-coder runs in `danger-full-access`, `plan` runs `read-only`, and
+`bypassPermissions` (an independent team, already inside the team sandbox) runs
+`--dangerously-bypass-approvals-and-sandbox`, where the prompt carries the git rule. Codex
+reasoning levels are low to xhigh (`max` runs as `xhigh`), listed per model from `codex debug
+models`. A failed Codex turn exits 0, so jg-team-dev reads `turn.failed` from its events.
+
+The Coordinator can run on Codex too (`[team.skills.coordinator] harness = "codex"`, or the
+Coordinator's harness in **Settings** when `codex` is installed). Codex runs a hook only after the
+user trusts it in `~/.codex/config.toml`, which jg-team-dev never changes, so a Codex Coordinator
+has no hooks: `jg-team-dev codex-coordinator` supervises it instead. It registers the session, runs
+one `codex exec` turn (then `codex exec resume <thread>`, one Codex thread for the whole session,
+its id in `.team/codex/threads/`), mirrors the reply, and listens for `[timeouts] listen_secs`.
+Messages that arrive within 1.5 s of the first one go into the same turn; messages sent during a
+turn wait for the next one (or `chat_inbox`). With no message it sleeps, and the next message wakes
+it with its context. A failed turn (an expired Codex login, say) is shown in its chat. It runs
+with `danger-full-access` (it starts workers and reaches the hub), or with Codex's sandbox off in
+an independent team, so its git rule is carried by the skill and prompt. It cannot be opened in a
+terminal, and the automatic reset notice (`reset_window`) does not apply to it yet.
 
 A `claude-ds` worker is Claude Code run as `env -u ANTHROPIC_API_KEY
 CLAUDE_CONFIG_DIR=~/.claude-opencode claude` (the dir is `[commands] claude_ds_config_dir`), with

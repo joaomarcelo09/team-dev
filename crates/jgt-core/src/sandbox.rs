@@ -189,6 +189,8 @@ const CREDENTIAL_FILES: &[&str] = &[
     ".local/share/opencode/auth.json",
     // Antigravity (`agy`) keeps its OAuth login in this single file.
     ".gemini/antigravity-cli/antigravity-oauth-token",
+    // Codex keeps its login in this single file (`--ignore-user-config` still reads it).
+    ".codex/auth.json",
 ];
 
 /// Copies the harness credentials that exist under `real_home` into a private per-team folder in
@@ -233,12 +235,13 @@ fn credential_dir(data_dir: &Path, project: &Path) -> PathBuf {
 }
 
 /// Harness session folders kept across sessions, relative to the state root and to the fake
-/// home. Only what `--resume` needs: Claude Code's transcripts, OpenCode's session database, and
-/// Antigravity's conversation store.
+/// home. Only what `--resume` needs: Claude Code's transcripts, OpenCode's session database,
+/// Antigravity's conversation store, and Codex's session rollouts.
 const SESSION_STATE_PATHS: &[(&str, &str)] = &[
     ("claude/projects", ".claude/projects"),
     ("opencode", ".local/share/opencode"),
     ("antigravity-cli", ".gemini/antigravity-cli"),
+    ("codex/sessions", ".codex/sessions"),
 ];
 
 /// The per-team session-state root: a stable name derived from the canonical project path, under
@@ -1403,6 +1406,7 @@ mod tests {
             ("claude/projects", ".claude/projects"),
             ("opencode", ".local/share/opencode"),
             ("antigravity-cli", ".gemini/antigravity-cli"),
+            ("codex/sessions", ".codex/sessions"),
         ];
 
         assert_eq!(spec.session_state.len(), expected.len());
@@ -1507,6 +1511,7 @@ mod tests {
             (".claude/.credentials.json", r#"{"claude":"fake-login"}"#),
             (".local/share/opencode/auth.json", r#"{"opencode":"fake-login"}"#),
             (".gemini/antigravity-cli/antigravity-oauth-token", "fake-agy-login"),
+            (".codex/auth.json", r#"{"codex":"fake-login"}"#),
         ];
         for (relative, contents) in credentials {
             write_fake_credential(&home, relative, contents);

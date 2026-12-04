@@ -335,7 +335,7 @@ pub fn worker_finished_in(files: Files, run: &Path, f: &Finished) -> Result<Path
 
 /// The worker's hub session, when it registered, on whichever harness it ran.
 async fn worker_session(client: &HubClient, worker: &str) -> Option<Session> {
-    for harness in [Harness::ClaudeCode, Harness::Opencode, Harness::Antigravity] {
+    for harness in [Harness::ClaudeCode, Harness::Opencode, Harness::Antigravity, Harness::Codex] {
         let path = format!("/v1/resolve?harness={}&external_id={}", harness.as_str(), encode_query(worker));
         if let Ok(s) = client.get::<Session>(&path).await {
             return Some(s);

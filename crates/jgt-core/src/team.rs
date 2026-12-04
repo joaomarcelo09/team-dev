@@ -25,6 +25,25 @@ pub const SESSION_ENV: &str = "JGT_SESSION";
 /// reads it by default.
 pub const TASK_ENV: &str = "JGT_TASK";
 
+/// The harness of the session running a command, set with `SESSION_ENV` by a launcher whose
+/// harness process is not one stable process the hub can match by pid (a Codex Coordinator runs
+/// one `codex` process per turn). See [`caller_resolve_path`].
+pub const HARNESS_ENV: &str = "JGT_HARNESS";
+
+/// The hub path that finds the agent session running this command: by `HARNESS_ENV` and
+/// `SESSION_ENV` when a launcher set both, else by the harness process above us.
+pub fn caller_resolve_path() -> Option<String> {
+    let env = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    match (env(HARNESS_ENV), env(SESSION_ENV)) {
+        (Some(harness), Some(ext)) => Some(format!(
+            "/v1/resolve?harness={}&external_id={}",
+            crate::client::encode_query(&harness),
+            crate::client::encode_query(&ext)
+        )),
+        _ => crate::procs::harness_pid().map(|pid| format!("/v1/resolve?pid={pid}")),
+    }
+}
+
 /// Worker skills a Coordinator can start (`jg-team-dev worker <skill>`).
 pub const WORKER_SKILLS: &[&str] = &["coder", "reviewer", "git-coder"];
 

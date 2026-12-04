@@ -14,7 +14,6 @@ use jgt_core::{
         TaskEventsResponse, TasksResponse, WaitingInput,
     },
     client::encode_query,
-    procs,
     team::TASK_ENV,
 };
 use rmcp::{
@@ -214,7 +213,9 @@ pub struct TaskLogArgs {
 pub struct JgtMcp {
     client: HubClient,
     harness: Harness,
-    harness_pid: Option<i64>,
+    /// How the hub finds this server's session when a tool call names none
+    /// (`team::caller_resolve_path`).
+    caller: Option<String>,
     #[allow(dead_code)] // read by the #[tool_handler] macro
     tool_router: ToolRouter<Self>,
 }
@@ -304,7 +305,7 @@ impl JgtMcp {
         Self {
             client: HubClient::default(),
             harness,
-            harness_pid: procs::harness_pid(),
+            caller: jgt_core::team::caller_resolve_path(),
             tool_router: Self::tool_router(),
         }
     }
@@ -312,7 +313,7 @@ impl JgtMcp {
     /// Finds the jg-team-dev session this call belongs to.
     async fn session(&self, explicit: Option<&str>) -> Result<Session, String> {
         let explicit = explicit.map(str::trim).filter(|s| !s.is_empty() && *s != "null");
-        let result = match (explicit, self.harness_pid) {
+        let result = match (explicit, self.caller.as_deref()) {
             (Some(ext), _) => {
                 let path = format!(
                     "/v1/resolve?harness={}&external_id={}",
@@ -321,7 +322,7 @@ impl JgtMcp {
                 );
                 self.client.get::<Session>(&path).await
             }
-            (None, Some(pid)) => self.client.get::<Session>(&format!("/v1/resolve?pid={pid}")).await,
+            (None, Some(path)) => self.client.get::<Session>(path).await,
             (None, None) => return Err("could not identify the agent process".into()),
         };
         result.map_err(|e| {

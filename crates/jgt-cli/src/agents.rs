@@ -24,7 +24,7 @@ pub enum AgentsCommand {
     Set {
         /// The role to change (coordinator, coder, reviewer, git-coder).
         role: String,
-        /// Harness (claude-code, opencode, antigravity, claude-ds).
+        /// Harness (claude-code, opencode, antigravity, claude-ds, codex).
         #[arg(long, value_parser = crate::parse_harness)]
         harness: Option<Harness>,
         /// Model name or alias.
@@ -199,7 +199,7 @@ mod tests {
         };
         let err = execute(&dir, Some(set_cmd)).unwrap_err();
         assert!(
-            err.to_string().contains("the Coordinator runs on Claude Code only"),
+            err.to_string().contains("the Coordinator runs on Claude Code or Codex only"),
             "{err}"
         );
         let _ = std::fs::remove_dir_all(&dir);

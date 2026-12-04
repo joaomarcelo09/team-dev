@@ -194,6 +194,8 @@ impl HarnessAdapter for Antigravity {
     }
 
     fn effort_args(&self, level: &str, _model: &str) -> Option<Vec<String>> {
+        // `ultra` (Codex only) runs as `max`.
+        let level = super::nearest_effort(Harness::Antigravity, level).unwrap_or(level);
         Some(vec!["--effort".into(), level.to_string()])
     }
 

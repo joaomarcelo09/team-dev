@@ -90,7 +90,7 @@ impl TeamAgents {
     /// Updates the settings for `role`, validating harness, model, and effort.
     ///
     /// - `role` must be one of `config::roles()`.
-    /// - The Coordinator runs on Claude Code only.
+    /// - The Coordinator runs on Claude Code or Codex only.
     /// - Harness `Custom` is not a valid agent harness.
     /// - Model cannot be empty.
     /// - Effort must be one of `harness::effort_levels(harness)` when that list is non-empty
@@ -120,14 +120,14 @@ impl TeamAgents {
 
         if new_harness == Harness::Custom {
             return Err(format!(
-                "unknown harness `{}` (use claude-code, opencode, antigravity or claude-ds)",
+                "unknown harness `{}` (use claude-code, opencode, antigravity, claude-ds or codex)",
                 new_harness.as_str()
             ));
         }
 
-        if role == crate::model::COORDINATOR && new_harness != Harness::ClaudeCode {
+        if role == crate::model::COORDINATOR && !crate::harness::can_coordinate(new_harness) {
             return Err(format!(
-                "coordinator: the Coordinator runs on Claude Code only, not {}",
+                "coordinator: the Coordinator runs on Claude Code or Codex only, not {}",
                 new_harness.label()
             ));
         }
@@ -241,7 +241,7 @@ mod tests {
             )
             .unwrap_err();
         assert!(
-            err.contains("the Coordinator runs on Claude Code only"),
+            err.contains("the Coordinator runs on Claude Code or Codex only"),
             "{err}"
         );
     }

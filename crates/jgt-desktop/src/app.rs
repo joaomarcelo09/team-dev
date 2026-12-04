@@ -2028,7 +2028,7 @@ impl App {
                 self.save_git()
             }
             Msg::SetAgentHarness(role, harness) => {
-                if role == jgt_core::model::COORDINATOR {
+                if role == jgt_core::model::COORDINATOR && !jgt_core::harness::can_coordinate(harness) {
                     return Task::none();
                 }
                 if let Some(agent) = self.agents.iter_mut().find(|a| a.role == role) {
