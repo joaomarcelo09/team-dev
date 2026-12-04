@@ -52,10 +52,12 @@ Coders leave their work uncommitted in `.team/worktrees/<key>` on branch `jgt/<k
 `git symbolic-ref --short refs/remotes/origin/HEAD`), never assume `main`. Always quote the branch
 in every command (`"<branch>"`).
 
-If the brief identifies a previously completed review-boundary commit as the final commit, verify
-that the task branch points at that exact full commit ID and its tree and worktree match the saved
-review snapshot. Treat commit as already complete and run only later authorized steps. If any check
-fails, stop with `blocked`; never make a duplicate commit or use a stale plan.
+If commits may already exist for the current plan (including a retry), run
+`jg-team-dev snapshot --task JGT-n --worktree "<worktree>" --verify-commits` first. It verifies
+the complete committed round chain, each tree and parent, and the current worktree. Match its
+output to the task branch, review boundaries and brief. If every planned commit is verified, treat
+the commit step as complete and run only later authorized steps; do not run `--plan` again after
+the commits. If verification fails, stop with `blocked`; do not make duplicate commits.
 
 For a task with snapshot boundaries, only you create its separate numbered commits. After the
 Coordinator confirms the review and Git-policy gates, and the local test gate in team mode, or provides the boundary
@@ -113,9 +115,9 @@ the next expected parent. Remove the temporary worktree with `git -C "<worktree>
 
 If a hook changes the committed tree, a command or check fails, or the branch moved, stop with
 `blocked` and report it. Do not advance the branch to an invalid commit, rewrite or combine earlier
-round commits, or force-push. Before pushing, verify every recorded commit's tree and parent against
-the plan and confirm the task branch still points to the final verified commit; stop if any check
-fails. After all rows succeed, sync the original worktree's index without touching its files with
+round commits, or force-push. Before pushing, run `jg-team-dev snapshot --task JGT-n --worktree
+"<worktree>" --verify-commits`, and confirm the verified commits and task branch match the review
+boundaries and brief. Stop if any check fails. After all rows succeed, sync the original worktree's index without touching its files with
 `git -C "<worktree>" read-tree HEAD`. The ordinary task-branch checks and push steps below still
 apply.
 

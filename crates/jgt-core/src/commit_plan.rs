@@ -69,6 +69,14 @@ pub struct CommitPlan {
     pub rounds: Vec<RoundBoundary>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedCommit {
+    pub number: i64,
+    pub source_round: i64,
+    pub commit: String,
+    pub tree: String,
+}
+
 pub fn refs(dir: &Path, root: &str) -> Result<Vec<String>> {
     let names = git(dir, None, &["for-each-ref", "--format=%(refname)", root])?;
     Ok(names.lines().map(str::to_owned).collect())
@@ -168,6 +176,10 @@ pub fn epoch_base(dir: &Path, key: &str, epoch: i64) -> Result<String> {
 /// The complete ordered plan in the newest epoch. Published history before `base_commit` remains
 /// its parent; each returned tree is the exact tree for one separate commit.
 pub fn commit_plan(dir: &Path, key: &str) -> Result<CommitPlan> {
+    read_commit_plan(dir, key, true)
+}
+
+fn read_commit_plan(dir: &Path, key: &str, require_base_head: bool) -> Result<CommitPlan> {
     let epoch = epochs(dir, key)?.last().copied().ok_or_else(|| {
         anyhow::anyhow!(
             "{key} has no commit plan; start a coding round and save each verified boundary"
@@ -175,7 +187,7 @@ pub fn commit_plan(dir: &Path, key: &str) -> Result<CommitPlan> {
     })?;
     let base = epoch_base(dir, key, epoch)?;
     let base_tree = commit_tree(dir, &base)?;
-    if head_commit(dir)? != base {
+    if require_base_head && head_commit(dir)? != base {
         bail!(
             "task branch HEAD differs from the commit plan base; refusing to rewrite or reuse history"
         );
@@ -233,6 +245,36 @@ pub fn commit_plan(dir: &Path, key: &str) -> Result<CommitPlan> {
         base_commit: base,
         rounds: output,
     })
+}
+
+/// Verify that every changed round in the newest epoch has exactly one matching commit.
+/// The ordinary planning path stays strict about HEAD being at the pre-commit base.
+pub fn verify_committed_plan(dir: &Path, key: &str) -> Result<(CommitPlan, Vec<VerifiedCommit>)> {
+    let plan = read_commit_plan(dir, key, false)?;
+    let head = head_commit(dir)?;
+    if plan.rounds.is_empty() {
+        if head != plan.base_commit { bail!("unchanged plan has an unexpected branch HEAD"); }
+        return Ok((plan, Vec::new()));
+    }
+    let output = git(dir, None, &["rev-list", "--reverse", "--first-parent", &format!("{}..{}", plan.base_commit, head)])?;
+    let commits: Vec<&str> = output.lines().filter(|line| !line.is_empty()).collect();
+    if commits.len() != plan.rounds.len() {
+        bail!("branch does not contain exactly one commit for each planned round");
+    }
+    let mut parent = plan.base_commit.as_str();
+    let mut verified = Vec::new();
+    for (id, round) in commits.into_iter().zip(&plan.rounds) {
+        let parents = git(dir, None, &["rev-list", "--parents", "-n", "1", id])?;
+        let parts: Vec<&str> = parents.split_whitespace().collect();
+        if parts.as_slice() != [id, parent] || commit_tree(dir, id)? != round.tree {
+            bail!("commit for round {} does not match its planned tree and parent", round.number);
+        }
+        verified.push(VerifiedCommit { number: round.number, source_round: round.source_round,
+            commit: id.to_string(), tree: round.tree.clone() });
+        parent = id;
+    }
+    if parent != head { bail!("branch HEAD does not match the verified commits"); }
+    Ok((plan, verified))
 }
 
 #[cfg(test)]
@@ -293,6 +335,51 @@ mod tests {
     }
 
     #[test]
+    fn verifies_two_distinct_commits_in_round_order() {
+        let repo = Repo::new();
+        let start = tree(&repo.0).unwrap();
+        repo.boundary(1, "start", &start);
+        std::fs::write(repo.0.join("file"), "first").unwrap();
+        let first = tree(&repo.0).unwrap();
+        repo.boundary(1, "end", &first);
+        repo.run(&["add", "file"]);
+        repo.run(&["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "round 1"]);
+        repo.boundary(2, "start", &first);
+        std::fs::write(repo.0.join("file"), "second").unwrap();
+        let second = tree(&repo.0).unwrap();
+        repo.boundary(2, "end", &second);
+        repo.run(&["add", "file"]);
+        repo.run(&["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "round 2"]);
+        let (_, commits) = verify_committed_plan(&repo.0, "JGT-7").unwrap();
+        assert_eq!(commits.iter().map(|c| (c.number, c.tree.as_str())).collect::<Vec<_>>(), vec![(1, first.as_str()), (2, second.as_str())]);
+    }
+
+    #[test]
+    fn verifies_already_committed_round_and_rejects_unreviewed_changes() {
+        let repo = Repo::new();
+        let base = head_commit(&repo.0).unwrap();
+        let start = tree(&repo.0).unwrap();
+        repo.boundary(1, "start", &start);
+        std::fs::write(repo.0.join("file"), "reviewed").unwrap();
+        let reviewed = tree(&repo.0).unwrap();
+        repo.boundary(1, "end", &reviewed);
+        assert!(verify_committed_plan(&repo.0, "JGT-7").is_err());
+        repo.run(&["add", "file"]);
+        repo.run(&["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "reviewed"]);
+        let head = head_commit(&repo.0).unwrap();
+        assert!(commit_plan(&repo.0, "JGT-7").is_err(), "pre-commit plan must remain strict");
+        let (plan, commits) = verify_committed_plan(&repo.0, "JGT-7").unwrap();
+        assert_eq!(plan.base_commit, base);
+        assert_eq!(commits[0].commit, head);
+        assert_eq!(commits[0].tree, reviewed);
+        std::fs::write(repo.0.join("unreviewed"), "new file").unwrap();
+        assert!(verify_committed_plan(&repo.0, "JGT-7").is_err());
+        std::fs::remove_file(repo.0.join("unreviewed")).unwrap();
+        repo.run(&["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-qm", "unreviewed"]);
+        assert!(verify_committed_plan(&repo.0, "JGT-7").is_err());
+    }
+
+    #[test]
     fn plan_checks_unstaged_and_untracked_files_without_requiring_team_directory() {
         let repo = Repo::new();
         std::fs::write(repo.0.join(".git/info/exclude"), ".team/\n").unwrap();
@@ -320,6 +407,7 @@ mod tests {
         repo.boundary(1, "start", &base);
         repo.boundary(1, "end", &base);
         assert!(commit_plan(&repo.0, "JGT-7").unwrap().rounds.is_empty());
+        assert!(verify_committed_plan(&repo.0, "JGT-7").unwrap().1.is_empty());
         repo.boundary(2, "start", &base);
         std::fs::write(repo.0.join("file"), "changed").unwrap();
         let changed = tree(&repo.0).unwrap();

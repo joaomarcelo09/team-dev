@@ -131,7 +131,10 @@ After the final review gate and any team-mode local test gate pass, if the bound
 work and the worktree still matches it, tell the git-coder the exact recorded boundary and that the
 commit step is already complete. It must verify the branch, commit and tree before skipping that
 step; it may perform only subsequent authorized steps. If there are later verified fix rounds, the
-matching boundary starts a new epoch and those rounds still need their own commits.
+matching boundary starts a new epoch and those rounds still need their own commits. For a retry
+after commits already exist, instruct the Git-coder to run `jg-team-dev snapshot --task JGT-n
+--worktree "<worktree>" --verify-commits` and verify the branch and review boundaries; never rerun
+`--plan` against the advanced HEAD or create duplicate commits.
 
 Otherwise the git-coder reads
 `jg-team-dev snapshot --task JGT-n --plan`. It must show a base commit and every verified round in

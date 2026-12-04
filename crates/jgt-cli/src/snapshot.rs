@@ -34,11 +34,14 @@ pub struct SnapshotArgs {
     #[arg(long, requires = "diff")]
     pub base_commit: Option<String>,
     /// Start or resume the current coding round's immutable boundary.
-    #[arg(long, conflicts_with_all = ["diff", "plan"])]
+    #[arg(long, conflicts_with_all = ["diff", "plan", "verify_commits"])]
     pub begin: bool,
     /// Print the complete ordered plan for separate commits.
-    #[arg(long, conflicts_with_all = ["diff", "begin"])]
+    #[arg(long, conflicts_with_all = ["diff", "begin", "verify_commits"])]
     pub plan: bool,
+    /// Verify that the planned rounds have already been committed, without creating commits.
+    #[arg(long, conflicts_with_all = ["diff", "begin", "plan"])]
+    pub verify_commits: bool,
     /// With --diff: only the changed files and line counts.
     #[arg(long, requires = "diff")]
     pub stat: bool,
@@ -655,6 +658,15 @@ fn run_repo(
                 "round={} task_cycle={} from_tree={} tree={}",
                 round.number, round.source_round, round.start_tree, round.tree
             );
+        }
+        return Ok(());
+    }
+    if args.verify_commits {
+        let (plan, verified) = jgt_core::commit_plan::verify_committed_plan(&dir, &key)?;
+        println!("Verified committed plan for {key} (epoch {}):", plan.epoch);
+        println!("base_commit={}", plan.base_commit);
+        for round in verified {
+            println!("round={} task_cycle={} commit={} tree={}", round.number, round.source_round, round.commit, round.tree);
         }
         return Ok(());
     }
