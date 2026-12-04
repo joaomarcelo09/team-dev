@@ -1081,6 +1081,30 @@ mod tests {
     }
 
     #[test]
+    fn git_coder_requires_scoped_subjects_and_explicit_pr_content() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for path in ["skills/git-coder/SKILL.md", "skills/git-coder/git-coder/SKILL.md"] {
+            let guide = std::fs::read_to_string(root.join(path)).unwrap();
+            let normalized = guide.split_whitespace().collect::<Vec<_>>().join(" ");
+            for requirement in [
+                "review-boundary, review-fix and CI-fix commit, use the subject `type(scope): description`",
+                "Choose a meaningful type and scope from the actual change",
+                "one distinct commit on the same task branch",
+                "fix(pipeline): round 2 - handle failed checks",
+                "<type>(<scope>): round <number> - <description>",
+                "Write a title in the format `type(scope): description`",
+                "represent the complete task",
+                "the problem and resulting behavior, meaningful changes, validation and material limitations",
+                "--title \"<title>\" --body-file \"<body-file>\"",
+                "do not use `--fill`",
+            ] {
+                assert!(normalized.contains(requirement), "{path}: missing {requirement}");
+            }
+            assert!(!guide.contains("--head \"<branch>\" --fill"));
+        }
+    }
+
+    #[test]
     fn git_coder_independent_pipeline_gate_covers_outcomes() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let guide = std::fs::read_to_string(root.join("skills/git-coder/SKILL.md")).unwrap();

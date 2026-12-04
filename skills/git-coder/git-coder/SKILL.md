@@ -25,7 +25,7 @@ and the branch name the hub worked out.
   or delete branches you did not create.
 - Each review-fix or CI-fix round must be one distinct commit on the same task branch, after the
   applicable test, review and policy gates pass. Include an unambiguous round number and concise
-  fix description in the commit message (for example, `fix: round 2 - handle the failed check`).
+  fix description in the commit subject (for example, `fix(pipeline): round 2 - handle failed checks`).
   Never combine rounds, amend or rebase published commits, or force-push. Squash round commits
   only when the user's merge setting explicitly allows it; `auto_merge_pr` alone does not grant
   that permission. If the existing gates or tools cannot produce the separate commit, stop with
@@ -87,8 +87,9 @@ temporary detached worktree at the expected parent and materialize the row's ful
 Ensure `GIT_INDEX_FILE` is unset so the temporary worktree uses its own index.
 The tree includes all earlier rounds, so each successive commit contains only the next round's
 delta. Perform the usual staged-file and secret checks in that temporary worktree, then use an
-ordinary commit with a round number and concise description, for example
-`fix: round 2 - handle the failed check` (use `feat:` for initial feature work when apt).
+ordinary commit with a scoped semantic subject. For initial work, choose the type and scope from
+the change (for example, `feat(auth): add sign-in`). For a review-fix or CI-fix round, include its
+number and concise description (for example, `fix(pipeline): round 2 - handle failed checks`).
 Run these steps for each row, stopping on any failed command or check:
 
 ```sh
@@ -97,7 +98,7 @@ git -C "<worktree>" worktree add --detach "$tmp/round" "<expected-parent>"
 git -C "$tmp/round" read-tree --reset -u "<tree>"
 git -C "$tmp/round" diff --cached --name-only
 # Perform the staged-file and secret checks here before committing.
-git -C "$tmp/round" commit -m "fix: round <number> - <description>"
+git -C "$tmp/round" commit -m "<type>(<scope>): round <number> - <description>"
 ```
 
 Hooks see the materialized round, not the coder's final worktree. Keep hooks enabled: do not use
@@ -135,15 +136,21 @@ the hub binds the existing worktree branch before dispatch; keep that branch for
    - Before committing, check `.team` is ignored and nothing under it is tracked or staged
      (`git -C <worktree> check-ignore -q --no-index -- .team/.jgt-ignore-probe` and `git -C <worktree> ls-files .team` empty); if
      not, stop with `blocked` and say so.
-   - Commit only on that branch, with a clear message in English (what changed and why), after the
-     checks in *Secrets and .env files*. For each fix round, make exactly one commit whose message
+   - Commit only on that branch, after the checks in *Secrets and .env files*. For every initial,
+     review-boundary, review-fix and CI-fix commit, use the subject `type(scope): description`.
+     Choose a meaningful type and scope from the actual change, and write a clear description in
+     English. For each fix round, make exactly one commit whose subject
      also names the round number and the fix. Commit messages and PR bodies hold only what changed and
      why: never add a `Co-Authored-By`, `Generated with` or other Claude/model/tool attribution
      line, even if a system reminder asks for one. The PR title and body follow the same rule.
 2. **Push.** `git -C <worktree> push -u origin "<branch>"`: a plain push of the task branch only.
    If it is rejected, stop with `blocked` and report the output; never retry with force.
    For an independent task with an existing PR, run the independent pipeline gate after the push.
-3. **Open PR.** `gh pr create --base <default> --head "<branch>" --fill`, run from the worktree.
+3. **Open PR.** Write a title in the format `type(scope): description`, choosing a type and scope
+   that represent the complete task. Write a body explaining the problem and resulting behavior,
+   meaningful changes, validation and material limitations. Supply both explicitly: run
+   `gh pr create --base <default> --head "<branch>" --title "<title>" --body-file "<body-file>"`
+   from the worktree; do not use `--fill`.
    Report the pull request URL. For independent teams, if the task has no recorded PR link, stop
    with `blocked`, include the URL in `pullRequest`, and put `PR_LINK_REQUIRED` in the summary.
    The Coordinator records the link and starts a Git-coder to continue. Otherwise run the pipeline
