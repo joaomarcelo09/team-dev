@@ -6885,8 +6885,8 @@ mod board {
         let _ = std::fs::remove_dir_all(folder);
     }
 
-    #[test]
-    fn independent_ci_fixes_preserve_review_and_use_distinct_snapshots() {
+    #[tokio::test]
+    async fn independent_ci_fixes_preserve_review_and_use_distinct_snapshots() {
         use jgt_core::pipeline::{CheckState, PipelineOutcome};
         use std::process::Command;
 
@@ -6959,11 +6959,26 @@ mod board {
         }
         *verifier.pipeline_state.lock().unwrap() = Some(CheckState::Passed);
         assert!(matches!(team.hub.task_pipeline_observation(&task.id, None).0, PipelineOutcome::Passed));
+        let worker = session(&team.hub, "pipeline-git-worker", "git-coder", &team.ws, Some(&team.coord.id));
+        let event = TaskEventRequest {
+            actor: team.coordinator(), kind: TaskEventKind::WorkerStarted, body: "started".into(),
+            meta: serde_json::json!({"worker": worker.external_id, "skill": "git-coder"}),
+        };
+        team.hub.add_task_event(&task.id, None, &event).unwrap();
+        let socket = folder.join("pipeline-test.sock");
+        let server = serve_hub(crate::routes::router(team.hub.clone()), &socket).await;
+        let client = jgt_core::HubClient::new(socket);
+        let path = format!("/v1/tasks/{}/pipeline?session={}", task.id, worker.id);
+        let response: TaskPipelineResponse = client.get(&path).await.unwrap();
+        assert_eq!(response, TaskPipelineResponse::Passed { head: Some(git(&["rev-parse", "HEAD"])) });
         team.hub.db.board::<_, rusqlite::Error>(|b| {
             b.c.execute("UPDATE task_merge_bindings SET reviewed_tree = ?2 WHERE task_id = ?1", rusqlite::params![task.id, initial_tree])?;
             Ok(())
         }).unwrap();
         assert!(matches!(team.hub.task_pipeline_observation(&task.id, None).0, PipelineOutcome::Unavailable));
+        let response: TaskPipelineResponse = client.get(&path).await.unwrap();
+        assert_eq!(response, TaskPipelineResponse::Unavailable);
+        server.abort();
         let _ = std::fs::remove_dir_all(folder);
     }
 

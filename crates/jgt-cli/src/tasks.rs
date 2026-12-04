@@ -241,10 +241,10 @@ async fn poll_pipeline<Observe, Observation, Now, Sleep, Sleeping>(
     mut sleep: Sleep,
     interval: std::time::Duration,
     timeout: std::time::Duration,
-) -> TaskPipelineResponse
+) -> Result<TaskPipelineResponse>
 where
     Observe: FnMut() -> Observation,
-    Observation: std::future::Future<Output = TaskPipelineResponse>,
+    Observation: std::future::Future<Output = Result<TaskPipelineResponse>>,
     Now: Fn() -> std::time::Duration,
     Sleep: FnMut(std::time::Duration) -> Sleeping,
     Sleeping: std::future::Future<Output = ()>,
@@ -254,23 +254,34 @@ where
     loop {
         let remaining = timeout.saturating_sub(now().saturating_sub(start));
         let result = match tokio::time::timeout(remaining, observe()).await {
-            Ok(result) => result,
-            Err(_) => return TaskPipelineResponse::Timeout { head: last_head },
+            Ok(result) => result?,
+            Err(_) => return Ok(TaskPipelineResponse::Timeout { head: last_head }),
         };
         if let TaskPipelineResponse::Pending { head } = &result {
             last_head = head.clone();
         }
         if now().saturating_sub(start) >= timeout {
-            return TaskPipelineResponse::Timeout { head: last_head };
+            return Ok(TaskPipelineResponse::Timeout { head: last_head });
         }
         if !matches!(result, TaskPipelineResponse::Pending { .. }) {
-            return result;
+            return Ok(result);
         }
         let remaining = timeout.saturating_sub(now().saturating_sub(start));
         sleep(interval.min(remaining)).await;
         if now().saturating_sub(start) >= timeout {
-            return TaskPipelineResponse::Timeout { head: last_head };
+            return Ok(TaskPipelineResponse::Timeout { head: last_head });
         }
+    }
+}
+
+fn pipeline_request_result(result: std::result::Result<TaskPipelineResponse, jgt_core::ClientError>) -> Result<TaskPipelineResponse> {
+    match result {
+        Ok(result) => Ok(result),
+        Err(jgt_core::ClientError::Unavailable(_) | jgt_core::ClientError::Timeout) => Ok(TaskPipelineResponse::Unavailable),
+        Err(jgt_core::ClientError::Status { status, .. }) if status.as_u16() == 401 || status.as_u16() == 403 => {
+            bail!("pipeline request denied ({status}); check the active worker session and its launch authorization")
+        }
+        Err(_) => Ok(TaskPipelineResponse::Unavailable),
     }
 }
 
@@ -323,12 +334,12 @@ pub async fn command(args: TaskArgs) -> Result<()> {
                 let timeout = std::time::Duration::from_secs(timeout_seconds);
                 let start = std::time::Instant::now();
                 poll_pipeline(
-                    || async { cx.client.get(&path).await.unwrap_or(TaskPipelineResponse::Unavailable) },
+                    || async { pipeline_request_result(cx.client.get(&path).await) },
                     || start.elapsed(),
                     tokio::time::sleep,
                     std::time::Duration::from_secs(interval_seconds),
                     timeout,
-                ).await
+                ).await?
             } else {
                 cx.client.get(&path).await?
             };
@@ -669,7 +680,7 @@ mod tests {
             let result = poll_pipeline(
                 || {
                     calls.set(calls.get() + 1);
-                    std::future::ready(observations.borrow_mut().pop_front().expect("unexpected poll"))
+                    std::future::ready(Ok(observations.borrow_mut().pop_front().expect("unexpected poll")))
                 },
                 || clock.get(),
                 |duration| {
@@ -678,7 +689,7 @@ mod tests {
                 },
                 Duration::from_secs(2),
                 Duration::from_secs(timeout),
-            ).await;
+            ).await.unwrap();
             (result, calls.get())
         }
 
@@ -704,7 +715,7 @@ mod tests {
             || async {
                 calls.set(calls.get() + 1);
                 if calls.get() == 1 {
-                    TaskPipelineResponse::Pending { head: Some("a".repeat(40)) }
+                    Ok(TaskPipelineResponse::Pending { head: Some("a".repeat(40)) })
                 } else {
                     std::future::pending().await
                 }
@@ -713,8 +724,25 @@ mod tests {
             tokio::time::sleep,
             Duration::from_millis(1),
             Duration::from_millis(20),
-        ).await;
+        ).await.unwrap();
         assert_eq!(result, TaskPipelineResponse::Timeout { head: Some("a".repeat(40)) });
+    }
+
+    #[tokio::test]
+    async fn pipeline_wait_reports_authorization_errors() {
+        use std::time::Duration;
+        let result = poll_pipeline(
+            || async { pipeline_request_result(Err(jgt_core::ClientError::Status {
+                status: 403.try_into().unwrap(), message: "sensitive response".into(),
+            })) },
+            || Duration::ZERO,
+            |_| async {},
+            Duration::from_secs(1), Duration::from_secs(10),
+        ).await.unwrap_err().to_string();
+        assert!(result.contains("403"));
+        assert!(result.contains("launch authorization"));
+        assert!(!result.contains("sensitive response"));
+        assert_eq!(pipeline_request_result(Err(jgt_core::ClientError::Timeout)).unwrap(), TaskPipelineResponse::Unavailable);
     }
 
     #[test]
