@@ -63,7 +63,11 @@ commit-only authorization above, run
 `jg-team-dev snapshot --task JGT-n --worktree "<worktree>" --plan`. The output gives the existing
 branch `base_commit` and one ordered tree per round. Stop with `blocked` if the plan is incomplete,
 the worktree changed since its last boundary, the branch `HEAD` differs from `base_commit`, or any
-round boundary is missing or ambiguous. Never fold those changes into one commit.
+round boundary is missing or ambiguous. A successful `--plan` already verifies the complete
+worktree, including untracked files, against the last boundary with a temporary index. Do not use
+`git write-tree` on the ordinary index as a worktree check: it omits unstaged changes. Never fold
+those changes into one commit. Check `git -C <worktree> ls-files --others --exclude-standard -- .team`
+is also empty; the ignore probe checks the rule without creating a `.team` directory.
 
 For a multi-repository task, `<worktree>` in that command is the container. The brief must name
 every child repository worktree path and its task branch. Match each `Repository: <name>` plan
@@ -129,7 +133,7 @@ the hub binds the existing worktree branch before dispatch; keep that branch for
      branch already exists in the worktree and nothing is renamed.
    - A task done in the main worktree: `git switch -c "<branch>"`, commit, then `git switch -` back.
    - Before committing, check `.team` is ignored and nothing under it is tracked or staged
-     (`git -C <worktree> check-ignore -q .team` and `git -C <worktree> ls-files .team` empty); if
+     (`git -C <worktree> check-ignore -q --no-index -- .team/.jgt-ignore-probe` and `git -C <worktree> ls-files .team` empty); if
      not, stop with `blocked` and say so.
    - Commit only on that branch, with a clear message in English (what changed and why), after the
      checks in *Secrets and .env files*. For each fix round, make exactly one commit whose message

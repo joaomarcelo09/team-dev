@@ -1028,6 +1028,8 @@ mod tests {
             )
         );
         assert!(primary.contains("GIT_INDEX_FILE"));
+        assert!(normalized.contains("check-ignore -q --no-index -- .team/.jgt-ignore-probe"));
+        assert!(normalized.contains("Do not use `git write-tree` on the ordinary index"));
     }
 
     #[test]

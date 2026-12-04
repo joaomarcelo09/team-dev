@@ -293,6 +293,27 @@ mod tests {
     }
 
     #[test]
+    fn plan_checks_unstaged_and_untracked_files_without_requiring_team_directory() {
+        let repo = Repo::new();
+        std::fs::write(repo.0.join(".git/info/exclude"), ".team/\n").unwrap();
+        assert!(!repo.0.join(".team").exists());
+        assert!(Command::new("git").arg("-C").arg(&repo.0).args([
+            "check-ignore", "-q", "--no-index", "--", ".team/.jgt-ignore-probe"
+        ]).status().unwrap().success());
+        let base = tree(&repo.0).unwrap();
+        repo.boundary(1, "start", &base);
+        std::fs::write(repo.0.join("file"), "changed but unstaged").unwrap();
+        std::fs::write(repo.0.join("new-file"), "untracked").unwrap();
+        let reviewed = tree(&repo.0).unwrap();
+        repo.boundary(1, "end", &reviewed);
+        assert_eq!(repo.run(&["write-tree"]), base, "ordinary index still points at HEAD");
+        assert_eq!(commit_plan(&repo.0, "JGT-7").unwrap().rounds[0].tree, reviewed);
+        assert_eq!(repo.run(&["diff", "--cached", "--name-only"]), "");
+        std::fs::write(repo.0.join("new-file"), "changed after review").unwrap();
+        assert!(commit_plan(&repo.0, "JGT-7").is_err());
+    }
+
+    #[test]
     fn validates_changed_and_empty_rounds() {
         let repo = Repo::new();
         let base = tree(&repo.0).unwrap();
