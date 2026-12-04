@@ -112,11 +112,11 @@ pub async fn sessions(all: bool) -> Result<()> {
         println!("No sessions yet. Start a team session from the app.");
         return Ok(());
     }
-    println!("{:<12} {:<12} {:<13} {:>6} {:>6}  NAME", "ID", "HARNESS", "STATUS", "UNREAD", "QUEUED");
+    println!("{:<26} {:<12} {:<13} {:>6} {:>6}  NAME", "ID", "HARNESS", "STATUS", "UNREAD", "QUEUED");
     for s in r.sessions {
         println!(
-            "{:<12} {:<12} {:<13} {:>6} {:>6}  {}",
-            &s.id[..10],
+            "{:<26} {:<12} {:<13} {:>6} {:>6}  {}",
+            s.id,
             s.harness.as_str(),
             s.status.as_str(),
             s.unread,

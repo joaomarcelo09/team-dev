@@ -1388,6 +1388,10 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
     } else {
         format!("[jg-team-dev] Worker **{title}** failed after {took} ({status}).")
     };
+    let head = match &worker {
+        Some(worker) => format!("{head}\nWorker session ID: {}", worker.id),
+        None => head,
+    };
     let text = digest(&head, &detail, &notes, result_file.as_deref());
     team::relay(
         &client,
@@ -1427,8 +1431,8 @@ pub async fn list(parent: Option<String>) -> Result<()> {
             SessionStatus::Ended => "ended",
         };
         println!(
-            "{:<10} {:<9} {}",
-            jgt_core::short_id(&s.external_id),
+            "{:<26} {:<9} {}",
+            s.id,
             state,
             s.display_name()
         );
