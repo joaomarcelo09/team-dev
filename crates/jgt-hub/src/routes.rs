@@ -547,8 +547,12 @@ async fn task_pipeline(
         }
         _ => return Err(denied()),
     }
-    let (outcome, head) = tokio::task::spawn_blocking(move || hub.task_pipeline_observation(&task.id, None))
+    let observation = tokio::task::spawn_blocking(move || hub.task_pipeline_diagnostic(&task.id, None))
         .await.map_err(|e| HubError::Internal(e.into()))?;
+    let (outcome, head) = match observation {
+        Ok(result) => result,
+        Err(reason) => return Ok(Json(TaskPipelineResponse::Blocked { reason: reason.into() })),
+    };
     use jgt_core::pipeline::PipelineOutcome;
     Ok(Json(match outcome {
         PipelineOutcome::Passed => TaskPipelineResponse::Passed { head },
@@ -815,7 +819,7 @@ mod tests {
         }).unwrap();
         let query = |session: &str| Query(PipelineQuery { workspace: Some(workspace.clone()), session: session.into() });
         let result = task_pipeline(State(hub.clone()), None, Path(task.id.clone()), query(&coordinator.id)).await.unwrap();
-        assert_eq!(result.0, TaskPipelineResponse::Unavailable);
+        assert!(matches!(result.0, TaskPipelineResponse::Blocked { .. }));
         assert!(matches!(task_pipeline(State(hub.clone()), None, Path(task.id.clone()), query(&plain_session.id)).await, Err(HubError::Forbidden(_))));
         assert!(matches!(task_pipeline(State(hub.clone()), None, Path("missing".into()), query(&coordinator.id)).await, Err(HubError::NotFound(_))));
         hub.delete_task(&task.id, None, &ActorRequest::User).unwrap();

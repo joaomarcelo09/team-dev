@@ -1128,12 +1128,41 @@ mod tests {
             "accept only `passed` or `no_checks` for merge",
             "return the `checks`, `head` and the generated `report_path`",
             "For `pending` or `timeout`, stop and report waiting",
-            "For `unavailable`, command errors, stale evidence, unknown or unparseable output",
+            "For `blocked`, stop immediately",
+            "Do not retry this result",
+            "For `unavailable`, report the transient observation failure",
             "After every push or provider rerun, obtain a new observation",
             "never bypass them",
             "raw log excerpt",
         ] {
             assert!(normalized.contains(requirement), "missing guide requirement: {requirement}");
+        }
+    }
+
+    #[test]
+    fn independent_handoff_and_default_approval_have_distinct_paths() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let worker = std::fs::read_to_string(root.join("skills/git-coder/SKILL.md")).unwrap();
+        let coordinator = std::fs::read_to_string(root.join("skills/coordinator/git.md")).unwrap();
+        let worker = worker.split_whitespace().collect::<Vec<_>>().join(" ");
+        let coordinator = coordinator.split_whitespace().collect::<Vec<_>>().join(" ");
+        for requirement in [
+            "For a fresh uncommitted plan, run `--plan` instead",
+            "do not run `--plan` again after the commits",
+            "do not query the pipeline yet",
+            "put `PR_LINK_REQUIRED` in the summary",
+            "report completed merge and deferred cleanup",
+            "Dirty, ambiguous or non-task worktrees and branches are unsafe cleanup blockers",
+        ] {
+            assert!(worker.contains(requirement), "missing worker requirement: {requirement}");
+        }
+        for requirement in [
+            "record it with `task_update` `pr_url`, and read the card back before starting a Git-coder",
+            "Treat this structured handoff before generic blocked handling",
+            "Move to Done only through the hub trusted merge check",
+            "For default teams, ask with `chat_ask` before a step whose switch is OFF",
+        ] {
+            assert!(coordinator.contains(requirement), "missing coordinator requirement: {requirement}");
         }
     }
 

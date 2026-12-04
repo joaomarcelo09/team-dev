@@ -7083,7 +7083,6 @@ mod board {
         git(&["update-ref", &format!("{prefix}/000001/rounds/000001-000001/end"), &initial_tree]);
         let mut patch = PatchTaskRequest::new(team.coordinator());
         patch.run_id = Some("ci-test-run".into());
-        patch.pr_url = Some(Some("https://example.test/org/project/pull/42".into()));
         team.hub.patch_task(&working.id, None, &patch).unwrap();
         let reviewed = team.pass(&working, ReviewDecision::Approved, vec![]);
         let mut task = team.mv_full(&reviewed, Done).unwrap().task;
@@ -7091,6 +7090,11 @@ mod board {
         let original_reviews = task.completed_review_rounds;
         let verifier = std::sync::Arc::new(FakeMergeVerifier::new(&team.ws, Ok(Some("org/project".into())), Ok(None)));
         team.hub.set_merge_verifier_for_test(verifier.clone());
+        assert!(matches!(team.hub.task_pipeline_observation(&task.id, None).0, PipelineOutcome::Unavailable));
+        let mut patch = PatchTaskRequest::new(team.coordinator());
+        patch.pr_url = Some(Some("https://example.test/org/project/pull/42".into()));
+        task = team.hub.patch_task(&task.id, None, &patch).unwrap();
+        assert_eq!(team.get(&task).pr_url, task.pr_url);
         let first_head = git(&["rev-parse", "HEAD"]);
         let first_report = format!(".team/runs/ci-test-run/worker-results/ci-failure-{}-{first_head}-0.md", task.key);
         *verifier.pipeline_state.lock().unwrap() = Some(CheckState::Pending);
@@ -7147,7 +7151,26 @@ mod board {
         }).unwrap();
         assert!(matches!(team.hub.task_pipeline_observation(&task.id, None).0, PipelineOutcome::Unavailable));
         let response: TaskPipelineResponse = client.get(&path).await.unwrap();
-        assert_eq!(response, TaskPipelineResponse::Unavailable);
+        assert!(matches!(response, TaskPipelineResponse::Blocked { reason } if reason.contains("reviewed tree")));
+        let reviewed_tree = git(&["rev-parse", "HEAD^{tree}"]);
+        team.hub.db.board::<_, rusqlite::Error>(|b| {
+            b.c.execute("UPDATE task_merge_bindings SET reviewed_tree = ?2 WHERE task_id = ?1", rusqlite::params![task.id, reviewed_tree])?;
+            Ok(())
+        }).unwrap();
+        let response: TaskPipelineResponse = client.get(&path).await.unwrap();
+        assert_eq!(response, TaskPipelineResponse::Passed { head: Some(git(&["rev-parse", "HEAD"])) });
+        assert!(team.mv_full(&task, Done).is_err());
+        assert_eq!(team.get(&task).status, ToMerge);
+        let mut expected = expected_merge_identity(&team, &task);
+        expected.branch = "ci-task".into();
+        let merged = std::sync::Arc::new(FakeMergeVerifier::new(
+            &team.ws, Ok(Some(expected.repository.clone())),
+            Ok(Some(PullRequestVerification { verified_for: expected.clone(), pull_request: observed_merge(&expected) })),
+        ));
+        *merged.tree.lock().unwrap() = Some(ReviewedTree::new(&reviewed_tree).unwrap());
+        team.hub.set_merge_verifier_for_test(merged);
+        assert_eq!(team.mv_full(&task, Done).unwrap().task.status, Done);
+        assert!(worktree.exists());
         server.abort();
         let _ = std::fs::remove_dir_all(folder);
     }
@@ -7366,7 +7389,10 @@ mod board {
         t.hub.db.board(|b| b.remember_pr(&task.id, expected.number)).unwrap();
         assert!(conflict(t.mv_full(&task, Done)).contains("earlier task cycle"));
         t.hub.db.board(|b| b.c.execute("DELETE FROM task_used_prs WHERE task_id = ?1", [&task.id]).map(|_| ())).unwrap();
+        let deferred_worktree = folder.join(".team/worktrees").join(task.key.to_lowercase());
+        std::fs::create_dir_all(&deferred_worktree).unwrap();
         assert_eq!(t.mv_full(&task, Done).unwrap().task.status, Done);
+        assert!(deferred_worktree.exists());
         let _ = std::fs::remove_dir_all(folder);
     }
 

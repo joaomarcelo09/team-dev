@@ -52,12 +52,15 @@ Coders leave their work uncommitted in `.team/worktrees/<key>` on branch `jgt/<k
 `git symbolic-ref --short refs/remotes/origin/HEAD`), never assume `main`. Always quote the branch
 in every command (`"<branch>"`).
 
-If commits may already exist for the current plan (including a retry), run
+When the brief identifies a completed commit or a retry after commits were made, run
 `jg-team-dev snapshot --task JGT-n --worktree "<worktree>" --verify-commits` first. It verifies
 the complete committed round chain, each tree and parent, and the current worktree. Match its
 output to the task branch, review boundaries and brief. If every planned commit is verified, treat
 the commit step as complete and run only later authorized steps; do not run `--plan` again after
-the commits. If verification fails, stop with `blocked`; do not make duplicate commits.
+the commits. If verification fails, stop with `blocked`; do not make duplicate commits. For a fresh
+uncommitted plan, run `--plan` instead. If the brief cannot establish which state applies, stop and
+resolve the state from the task boundary and branch history; never interpret failed verification as
+permission to commit.
 
 For a task with snapshot boundaries, only you create its separate numbered commits. After the
 Coordinator confirms the review and Git-policy gates, and the local test gate in team mode, or provides the boundary
@@ -147,7 +150,7 @@ the hub binds the existing worktree branch before dispatch; keep that branch for
      line, even if a system reminder asks for one. The PR title and body follow the same rule.
 2. **Push.** `git -C <worktree> push -u origin "<branch>"`: a plain push of the task branch only.
    If it is rejected, stop with `blocked` and report the output; never retry with force.
-   For an independent task with an existing PR, run the independent pipeline gate after the push.
+   For an independent task with a recorded matching PR, run the independent pipeline gate after the push. If no PR link is recorded, use an authorized open-PR step to open or locate the matching PR and hand its URL to the Coordinator for registration; do not query the pipeline yet. If open-PR is not authorized, report the missing link and await that step.
 3. **Open PR.** Write a title in the format `type(scope): description`, choosing a type and scope
    that represent the complete task. Write a body explaining the problem and resulting behavior,
    meaningful changes, validation and material limitations. Supply both explicitly: run
@@ -155,7 +158,7 @@ the hub binds the existing worktree branch before dispatch; keep that branch for
    from the worktree; do not use `--fill`.
    Report the pull request URL. For independent teams, if the task has no recorded PR link, stop
    with `blocked`, include the URL in `pullRequest`, and put `PR_LINK_REQUIRED` in the summary.
-   The Coordinator records the link and starts a Git-coder to continue. Otherwise run the pipeline
+   This is a routine handoff, with `pipeline.status=not_run`, not a failure. The Coordinator records the link and starts a Git-coder to continue without asking for approval. Otherwise run the pipeline
    gate below after opening or updating the PR, even when merge is not authorized. If the task
    binding is unavailable, report the limitation and stop.
 4. **Merge PR.** Only for a pull request that is open:
@@ -166,13 +169,11 @@ the hub binds the existing worktree branch before dispatch; keep that branch for
      commits with `gh pr merge <n> --merge` by default. Use `--squash` only when the user's merge
      setting explicitly permits it; `auto_merge_pr` alone is not squash permission. If no permitted
      merge method can preserve the rounds and squash is not explicitly allowed, stop and report the
-     limitation. Then run
-     `git push origin --delete "<branch>"` (ignore if origin reports already deleted).
+     limitation. Confirm that the matching task PR is merged before cleanup. Then run
+     `git push origin --delete "<branch>"` (ignore if origin reports already deleted). In an independent team, if deletion is refused after confirming the merge, report the remaining remote branch as deferred cleanup; never force it. Default teams retain their existing failure and approval handling.
    - `git fetch origin` if needed to observe the merged PR. Do not merge, commit, push or otherwise
      update the default branch locally; leave it unchanged.
-   - Remove the worktree (`git worktree remove .team/worktrees/<key>`), then delete the local task
-     branch: `git branch -d "<branch>"`. Do this only after the pull request is merged: while the
-     card waits in a column, the worktree stays.
+   - After confirming the matching PR merged, remove the clean task worktree (`git worktree remove .team/worktrees/<key>`), then delete its local task branch with `git branch -d "<branch>"`. In an independent team, if safe deletion is refused, leave the affected worktree or branch in place; report completed merge and deferred cleanup with the precise reason. Never force deletion. Dirty, ambiguous or non-task worktrees and branches are unsafe cleanup blockers. While the card waits for merge, the worktree stays.
 
 ## Independent pipeline gate
 
@@ -189,8 +190,7 @@ Parse the command's JSON and accept only `passed` or `no_checks` for merge, with
 `head` matching the branch HEAD. For `failed`, stop and return the `checks`, `head` and the
 generated `report_path` to the Coordinator. The report contains safe check metadata and states
 when a log excerpt is unavailable; do not describe it as a raw log excerpt. For
-`pending` or `timeout`, stop and report waiting, not a CI failure. For `unavailable`, command
-errors, stale evidence, unknown or unparseable output, stop blocked. None permits merge.
+`pending` or `timeout`, stop and report waiting, not a CI failure. The Coordinator may resume a bounded fresh observation without a new approval. For `blocked`, stop immediately and put the returned safe `reason` in the summary, with `pipeline.status=unavailable`. Do not retry this result. For `unavailable`, report the transient observation failure after the CLI's bounded retries. Command errors and unknown or unparseable output also block. None permits merge.
 Polling, pending and timeout do not count as reviewer rounds or CI failures. Do not fetch raw logs.
 The Coordinator sends a verified failed result directly to a coder; it is not a reviewer round.
 

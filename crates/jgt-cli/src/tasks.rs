@@ -36,7 +36,7 @@ pub enum TaskCommand {
     /// Observe the task pull request CI status.
     Pipeline {
         task: String,
-        /// Poll pending checks until they finish or the timeout expires.
+        /// Poll pending checks and retry temporarily unavailable observations within the timeout.
         #[arg(long)]
         wait: bool,
         /// Seconds between observations (requires --wait).
@@ -251,6 +251,7 @@ where
 {
     let start = now();
     let mut last_head = None;
+    let mut unavailable_count = 0;
     loop {
         let remaining = timeout.saturating_sub(now().saturating_sub(start));
         let result = match tokio::time::timeout(remaining, observe()).await {
@@ -260,15 +261,29 @@ where
         if let TaskPipelineResponse::Pending { head } = &result {
             last_head = head.clone();
         }
+        if matches!(result, TaskPipelineResponse::Unavailable) {
+            unavailable_count += 1;
+            if unavailable_count >= 3 {
+                return Ok(result);
+            }
+        } else {
+            unavailable_count = 0;
+        }
         if now().saturating_sub(start) >= timeout {
+            if matches!(result, TaskPipelineResponse::Unavailable) {
+                return Ok(result);
+            }
             return Ok(TaskPipelineResponse::Timeout { head: last_head });
         }
-        if !matches!(result, TaskPipelineResponse::Pending { .. }) {
+        if !matches!(result, TaskPipelineResponse::Pending { .. } | TaskPipelineResponse::Unavailable) {
             return Ok(result);
         }
         let remaining = timeout.saturating_sub(now().saturating_sub(start));
         sleep(interval.min(remaining)).await;
         if now().saturating_sub(start) >= timeout {
+            if matches!(result, TaskPipelineResponse::Unavailable) {
+                return Ok(result);
+            }
             return Ok(TaskPipelineResponse::Timeout { head: last_head });
         }
     }
@@ -281,7 +296,7 @@ fn pipeline_request_result(result: std::result::Result<TaskPipelineResponse, jgt
         Err(jgt_core::ClientError::Status { status, .. }) if status.as_u16() == 401 || status.as_u16() == 403 => {
             bail!("pipeline request denied ({status}); check the active worker session and its launch authorization")
         }
-        Err(_) => Ok(TaskPipelineResponse::Unavailable),
+        Err(_) => bail!("pipeline request failed; check the task, hub connection and worker session"),
     }
 }
 
@@ -347,6 +362,9 @@ pub async fn command(args: TaskArgs) -> Result<()> {
                 let task: Task = cx.client.get(&cx.path(&task, "")).await?;
                 println!("{}", pipeline_output(std::path::Path::new(&cx.workspace), &task, result)?);
             } else {
+                if matches!(result, TaskPipelineResponse::Unavailable) {
+                    eprintln!("Pipeline observation temporarily unavailable after bounded retries; check provider access and retry later.");
+                }
                 println!("{}", serde_json::to_string(&result)?);
             }
         }
@@ -700,10 +718,20 @@ mod tests {
         let failure = Failed { checks: vec!["build".into()], head: Some("a".into()) };
         assert_eq!(run(vec![pending("a"), failure.clone()], 10).await, (failure, 2));
         let no_checks = NoChecks { head: Some("a".into()) };
-        assert_eq!(run(vec![no_checks.clone()], 10).await, (no_checks, 1));
+        assert_eq!(run(vec![no_checks.clone()], 10).await, (no_checks.clone(), 1));
         assert_eq!(run(vec![pending("a"), pending("b")], 4).await, (Timeout { head: Some("b".into()) }, 2));
-        assert_eq!(run(vec![Unavailable], 10).await, (Unavailable, 1));
-        assert_eq!(run(vec![pending("a"), Unavailable], 10).await, (Unavailable, 2));
+        assert_eq!(run(vec![Unavailable, Unavailable, Unavailable], 10).await, (Unavailable, 3));
+        assert_eq!(run(vec![Unavailable, no_checks.clone()], 10).await, (no_checks, 2));
+        let failure = Failed { checks: vec!["build".into()], head: Some("a".into()) };
+        assert_eq!(run(vec![Unavailable, failure.clone()], 10).await, (failure, 2));
+        let passed = Passed { head: Some("b".into()) };
+        assert_eq!(run(vec![Unavailable, Unavailable, pending("a"), Unavailable, passed.clone()], 10).await, (passed, 5));
+        assert_eq!(run(vec![pending("a"), Unavailable, Unavailable, Unavailable], 10).await, (Unavailable, 4));
+        assert_eq!(run(vec![Unavailable, Unavailable], 4).await, (Unavailable, 2));
+        let blocked = Blocked { reason: "task HEAD tree does not match the reviewed tree".into() };
+        assert_eq!(run(vec![Unavailable, blocked.clone()], 10).await, (blocked, 2));
+        let blocked = Blocked { reason: "task worktree branch does not match its merge binding".into() };
+        assert_eq!(run(vec![blocked.clone()], 10).await, (blocked, 1));
     }
 
     #[tokio::test]

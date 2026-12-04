@@ -116,7 +116,7 @@ async fn git_worker_pipeline_uses_launched_external_identity() {
     hub.add_task_event(&task.id, None, &event).unwrap();
     let path = format!("/v1/tasks/{}/pipeline?session={}", task.id, worker.id);
     let result: jgt_core::api::TaskPipelineResponse = client.get(&path).await.unwrap();
-    assert!(matches!(result, jgt_core::api::TaskPipelineResponse::Unavailable));
+    assert!(matches!(result, jgt_core::api::TaskPipelineResponse::Blocked { .. }));
     let wrong = format!("/v1/tasks/{}/pipeline?session={}", task.id, parent.id);
     assert!(client.get::<jgt_core::api::TaskPipelineResponse>(&wrong).await.is_err());
     let other = fixture.task(&hub);

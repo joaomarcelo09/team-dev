@@ -473,5 +473,6 @@ pub enum TaskPipelineResponse {
     Pending { #[serde(default, skip_serializing_if = "Option::is_none")] head: Option<String> },
     NoChecks { #[serde(default, skip_serializing_if = "Option::is_none")] head: Option<String> },
     Unavailable,
+    Blocked { reason: String },
     Timeout { #[serde(default, skip_serializing_if = "Option::is_none")] head: Option<String> },
 }
