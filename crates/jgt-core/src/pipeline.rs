@@ -67,11 +67,20 @@ pub struct FailedCheck {
     pub log_excerpt: Option<LogExcerptRef>,
 }
 
-/// Only familiar, fixed labels can be classified without exposing provider-supplied secrets.
+/// Preserve ordinary check names while refusing potentially sensitive or unsafe provider text.
 pub fn safe_check_label(label: &str) -> &str {
-    match label {
-        "build" | "test" | "tests" | "lint" | "check" | "checks" | "ci" | "CI" | "Build" | "Test" | "Tests" | "Lint" => label,
-        _ => "[omitted label]",
+    let lower = label.to_ascii_lowercase();
+    // Provider names are untrusted and may contain credentials. Only show combinations of
+    // known CI words and numeric versions; arbitrary words are never echoed to chat or disk.
+    let safe_words = ["build", "test", "tests", "unit", "integration", "lint", "check", "checks", "ci", "pipeline", "job", "ubuntu", "linux", "windows", "macos", "latest", "stable", "nightly", "debug", "release", "rust", "cargo", "node", "python", "fmt", "clippy", "x86", "x64", "arm", "coverage", "security"];
+    if label.is_empty() || label.len() > 64
+        || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b" -_./()[]".contains(&b))
+        || ["secret", "token", "password", "credential", "private", "apikey", "api-key", "bearer"].iter().any(|s| lower.contains(s))
+        || lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty()).any(|s| !safe_words.contains(&s) && !s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        "[omitted label]"
+    } else {
+        label
     }
 }
 
@@ -139,6 +148,14 @@ pub fn aggregate(expected: &PipelineIdentity, observation: PipelineObservation) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_labels_preserve_useful_names_and_reject_sensitive_or_unsafe_text() {
+        assert_eq!(safe_check_label("unit tests / ubuntu-latest"), "unit tests / ubuntu-latest");
+        assert_eq!(safe_check_label("secret-token-123"), "[omitted label]");
+        assert_eq!(safe_check_label("test\nspoof"), "[omitted label]");
+        assert_eq!(safe_check_label(&"a".repeat(80)), "[omitted label]");
+    }
 
     fn identity() -> PipelineIdentity {
         PipelineIdentity {

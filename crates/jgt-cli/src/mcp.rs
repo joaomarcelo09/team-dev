@@ -1310,9 +1310,9 @@ mod tests {
         let b = Task::new("/w", 2, "later", TaskStatus::Backlog);
         assert_eq!(
             render_tasks(&[a.clone(), b]),
-            "- JGT-1 [Review] fix navbar (high) · round 2/1\n- JGT-2 [Backlog] later"
+            "- JGT-1 [Review] fix navbar (high) · round 2/3\n- JGT-2 [Backlog] later"
         );
-        assert_eq!(render_change(&a), "JGT-1 is in Review, round 2/1.");
+        assert_eq!(render_change(&a), "JGT-1 is in Review, round 2/3.");
         assert_eq!(
             task_path("/w", " JGT-1 ", "/move"),
             "/v1/tasks/JGT-1/move?workspace=%2Fw"

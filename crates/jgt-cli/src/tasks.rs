@@ -812,7 +812,7 @@ mod tests {
         assert!(!show(&t).contains("round"));
         t.status = TaskStatus::Backlog;
         t.review_rounds = 1;
-        assert!(show(&t).contains("round      2/1"));
+        assert!(show(&t).contains("round      2/3"));
     }
 
     #[test]

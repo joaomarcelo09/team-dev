@@ -1926,6 +1926,22 @@ fn schema_9_to_merge_tasks_move_to_to_push_on_upgrade() {
 }
 
 #[test]
+fn upgrade_restores_three_review_limit_on_existing_tasks() {
+    let dir = std::env::temp_dir().join(format!("jgt-round-limit-upgrade-{}", ulid::Ulid::generate()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("hub.db");
+    drop(Db::open(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("INSERT INTO tasks (id, workspace, number, title, status, position, round_limit, created_at, updated_at) VALUES ('t1', '/w', 1, 'existing', 'working', 0, 1, 1, 1)", []).unwrap();
+    conn.pragma_update(None, "user_version", 23).unwrap();
+    drop(conn);
+    let hub = hub_with(Db::open(&path).unwrap(), Config::default());
+    assert_eq!(hub.task("t1", None).unwrap().round_limit, 3);
+    drop(hub);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn completed_review_rounds_upgrade_counts_only_retained_results() {
     let dir = std::env::temp_dir().join(format!("jgt-review-upgrade-{}", ulid::Ulid::generate()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -3500,7 +3516,7 @@ mod board {
                 task.round_limit,
                 task.test_result.is_none()
             ),
-            (1, 1, true)
+            (1, 3, true)
         );
         assert_eq!(task.review_result, moved.review_result);
     }
@@ -3567,7 +3583,7 @@ mod board {
             let task = t.get(&task);
             assert_eq!(
                 (task.status, task.review_rounds, task.round_limit),
-                (Working, 1, 1)
+                (Working, 1, 3)
             );
             assert_eq!(task.test_result, None);
             assert_eq!(task.review_result, moved.review_result);
@@ -4591,7 +4607,7 @@ mod board {
         assert_eq!(done.review_rounds, 1);
         let reopened = t.user_move(&done, OnQueue);
         assert_eq!(reopened.status, OnQueue);
-        assert_eq!((reopened.review_rounds, reopened.round_limit), (0, 1));
+        assert_eq!((reopened.review_rounds, reopened.round_limit), (0, 3));
         assert_eq!(
             (
                 reopened.test_result,

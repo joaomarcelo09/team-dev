@@ -569,8 +569,8 @@ string_enum! {
     }
 }
 
-/// Verifications a task gets before moving to Done: one verification, no automatic fix round.
-pub const ROUND_LIMIT: i64 = 1;
+/// Maximum completed reviews before remaining findings become follow-up tasks.
+pub const ROUND_LIMIT: i64 = 3;
 
 /// Prefix of every task key (`JGT-12`).
 pub const TASK_KEY_PREFIX: &str = "JGT-";
@@ -729,7 +729,9 @@ impl Task {
     /// Whether the team may still start a fix round: the current verification is not
     /// the last one before Done.
     pub fn fix_round_left(&self) -> bool {
-        self.review_rounds + 1 < self.round_limit
+        // The displayed review limit does not authorize automatic fix rounds. That transition
+        // remains gated separately until the automatic workflow is enabled.
+        false
     }
 
     /// A task as the hub creates it, with every optional field empty (for tests).
@@ -1160,13 +1162,13 @@ mod tests {
     }
 
     #[test]
-    fn single_round_shows_only_when_sent_back() {
+    fn review_round_shows_only_when_sent_back() {
         let mut t = Task::new("/w", 1, "task", TaskStatus::Working);
-        assert_eq!(t.round_limit, 1);
+        assert_eq!(t.round_limit, 3);
         assert_eq!(t.review_rounds, 0);
         assert!(!t.shows_round());
         assert!(!t.fix_round_left());
-        assert_eq!(t.round(), (1, 1));
+        assert_eq!(t.round(), (1, 3));
 
         t.status = TaskStatus::Review;
         assert!(!t.shows_round());
@@ -1174,7 +1176,7 @@ mod tests {
         // Sent back by user
         t.review_rounds = 1;
         assert!(t.shows_round());
-        assert_eq!(t.round(), (2, 1));
+        assert_eq!(t.round(), (2, 3));
         assert!(!t.fix_round_left());
     }
 

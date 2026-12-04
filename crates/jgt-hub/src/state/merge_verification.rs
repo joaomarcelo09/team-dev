@@ -870,25 +870,29 @@ impl CliMergeVerifier {
         };
         verify_head()?;
         let project = encode_url_path_component(&repository.repository);
-        let pipelines = gitlab_pages(
-            self.runner.as_ref(),
-            &repository,
-            &format!(
-                "projects/{project}/merge_requests/{}/pipelines",
-                expected.number
-            ),
-        )?;
+        let pipelines_endpoint = format!("projects/{project}/merge_requests/{}/pipelines", expected.number);
+        let find_latest = || -> Result<Option<(u64, String)>, MergeVerificationError> {
+            let pipelines = gitlab_pages(self.runner.as_ref(), &repository, &pipelines_endpoint)?;
+            let has_pipelines = !pipelines.is_empty();
+            let mut ids = HashSet::new();
+            let mut latest = None;
+            for pipeline in pipelines {
+                let id = required_u64(&pipeline, "id")?;
+                if id == 0 || !ids.insert(id) { return Err(MergeVerificationError::ProviderError); }
+                if required_string(&pipeline, "sha")? == head {
+                    let status = required_string(&pipeline, "status")?.to_owned();
+                    if latest.as_ref().is_none_or(|(latest_id, _)| id > *latest_id) {
+                        latest = Some((id, status));
+                    }
+                }
+            }
+            if has_pipelines && latest.is_none() { return Err(MergeVerificationError::Unavailable); }
+            Ok(latest)
+        };
+        let latest = find_latest()?;
         let mut checks = Vec::new();
-        let mut pipeline_ids = HashSet::new();
-        for pipeline in pipelines {
-            let id = required_u64(&pipeline, "id")?;
-            if id == 0 || !pipeline_ids.insert(id) {
-                return Err(MergeVerificationError::ProviderError);
-            }
-            if required_string(&pipeline, "sha")? != head {
-                continue;
-            }
-            let state = gitlab_check_state(required_string(&pipeline, "status")?);
+        if let Some((id, status)) = &latest {
+            let state = gitlab_check_state(status);
             checks.push(PipelineCheck {
                 name: format!("pipeline {id}"),
                 head: head.into(),
@@ -920,6 +924,7 @@ impl CliMergeVerifier {
                 });
             }
         }
+        if find_latest()? != latest { return Err(MergeVerificationError::Unavailable); }
         verify_head()?;
         if self.resolver.resolve(&expected.workspace)? != Some(repository.clone()) {
             return Err(MergeVerificationError::Unavailable);
@@ -1818,7 +1823,7 @@ mod adapter_tests {
             )
         };
         assert_eq!(
-            run(vec![Ok(mr.clone()), Ok(page(vec![], 1, 0)), Ok(mr.clone())]),
+            run(vec![Ok(mr.clone()), Ok(page(vec![], 1, 0)), Ok(page(vec![], 1, 0)), Ok(mr.clone())]),
             PipelineOutcome::NoChecks
         );
         for (status, outcome) in [
@@ -1829,25 +1834,33 @@ mod adapter_tests {
             assert_eq!(
                 run(vec![
                     Ok(mr.clone()),
-                    Ok(page(vec![pipeline], 1, 1)),
+                    Ok(page(vec![pipeline.clone()], 1, 1)),
                     Ok(page(vec![], 1, 0)),
+                    Ok(page(vec![pipeline], 1, 1)),
                     Ok(mr.clone())
                 ]),
                 outcome
             );
         }
+        let superseded = serde_json::json!({"id": 1, "sha": head, "status": "failed"});
+        let current = serde_json::json!({"id": 2, "sha": head, "status": "success"});
+        assert_eq!(run(vec![Ok(mr.clone()), Ok(page(vec![superseded.clone(), current.clone()], 1, 2)), Ok(page(vec![], 1, 0)), Ok(page(vec![superseded.clone(), current.clone()], 1, 2)), Ok(mr.clone())]), PipelineOutcome::Passed);
+        let new_pending = serde_json::json!({"id": 3, "sha": head, "status": "running"});
+        assert_eq!(run(vec![Ok(mr.clone()), Ok(page(vec![current.clone()], 1, 1)), Ok(page(vec![], 1, 0)), Ok(page(vec![current, new_pending], 1, 2))]), PipelineOutcome::Unavailable);
         let pipeline = serde_json::json!({"id":1,"sha":head,"status":"failed"});
         let job = serde_json::json!({"id":2,"name":"unit tests","status":"failed"});
         let outcome = run(vec![
             Ok(mr.clone()),
-            Ok(page(vec![pipeline], 1, 1)),
+            Ok(page(vec![pipeline.clone()], 1, 1)),
             Ok(page(vec![job], 1, 1)),
+            Ok(page(vec![pipeline], 1, 1)),
             Ok(mr.clone()),
         ]);
         assert!(
             matches!(outcome, PipelineOutcome::Failed(checks) if checks.iter().any(|c| c.name == "unit tests"))
         );
         let old = serde_json::json!({"id":1,"sha":"b".repeat(40),"status":"success"});
+        assert_eq!(run(vec![Ok(mr.clone()), Ok(page(vec![old.clone()], 1, 1))]), PipelineOutcome::Unavailable);
         let mut first = Vec::new();
         for id in 1..=100 {
             let mut item = old.clone();
@@ -1858,9 +1871,11 @@ mod adapter_tests {
         assert_eq!(
             run(vec![
                 Ok(mr.clone()),
+                Ok(page(first.clone(), 1, 101)),
+                Ok(page(vec![last.clone()], 2, 101)),
+                Ok(page(vec![], 1, 0)),
                 Ok(page(first, 1, 101)),
                 Ok(page(vec![last], 2, 101)),
-                Ok(page(vec![], 1, 0)),
                 Ok(mr.clone())
             ]),
             PipelineOutcome::Passed
@@ -1878,7 +1893,7 @@ mod adapter_tests {
         );
         let stale = mr.replace(&head, &"b".repeat(40));
         assert_eq!(
-            run(vec![Ok(mr.clone()), Ok(page(vec![], 1, 0)), Ok(stale)]),
+            run(vec![Ok(mr.clone()), Ok(page(vec![], 1, 0)), Ok(page(vec![], 1, 0)), Ok(stale)]),
             PipelineOutcome::Unavailable
         );
     }
