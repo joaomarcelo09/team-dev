@@ -150,7 +150,7 @@ fn boundary_matches_worktree(task: &Task, boundary: &ReviewBoundary) -> HubResul
     Ok(())
 }
 
-fn reviewed_snapshot(task: &Task) -> Option<String> {
+pub(crate) fn reviewed_snapshot(b: &Board, task: &Task) -> Option<String> {
     let name = task
         .worktree
         .as_deref()
@@ -165,13 +165,28 @@ fn reviewed_snapshot(task: &Task) -> Option<String> {
     let path = Path::new(&task.workspace)
         .join(".team/worktrees")
         .join(name);
-    let plan = jgt_core::commit_plan::commit_plan(&path, &task.key).ok()?;
-    let rounds = jgt_core::commit_plan::epoch_rounds(&path, &task.key, plan.epoch).ok()?;
+    let epochs = jgt_core::commit_plan::epochs(&path, &task.key).ok()?;
+    let epoch = *epochs.last()?;
+    let rounds = jgt_core::commit_plan::epoch_rounds(&path, &task.key, epoch).ok()?;
     let last = rounds.values().last()?;
     if last.source_round != task.snapshot_round() {
         return None;
     }
-    last.end.clone()
+    let end = last.end.as_ref()?;
+    if jgt_core::commit_plan::commit_plan(&path, &task.key).is_ok() {
+        return Some(end.clone());
+    }
+    // A review-boundary commit can already have advanced HEAD beyond the plan's base. The
+    // recorded boundary must still name this exact task, round, branch, commit and snapshot;
+    // changes after that commit must not become authorized by the earlier review.
+    let review = task.review_result.as_ref()?;
+    let cycle = b.review_cycle(&task.id).ok()?;
+    let boundary = b.review_boundary(&task.id, cycle, review.round).ok()??;
+    boundary_matches_worktree(task, &boundary).ok()?;
+    if jgt_core::commit_plan::tree(&path).ok()?.as_str() != end {
+        return None;
+    }
+    Some(end.clone())
 }
 
 /// `meta.usage_limit` of a `worker_finished` event: (resets, until, resume brief path).
@@ -1420,7 +1435,7 @@ impl Hub {
                     b.clear_task_merge_binding(&task.id)?;
                     if (from == TaskStatus::Review || independent_ci_fix_return) && gate_skipped.is_none() {
                         let branch = bound_branch.as_ref().expect("Git work has a bound branch");
-                        let tree = reviewed_snapshot(&task);
+                        let tree = reviewed_snapshot(b, &task);
                         if independent_ci_fix_return && tree.is_none() {
                             return Err(HubError::Conflict("CI fix needs a matching fix snapshot before returning to Git".into()));
                         }

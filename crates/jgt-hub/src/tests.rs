@@ -7273,6 +7273,52 @@ mod board {
     }
 
     #[test]
+    fn reviewed_boundary_commit_remains_bound_to_the_reviewed_tree() {
+        let folder = temp_project("merge-committed-snapshot-binding");
+        let t = team_in(folder.to_str().unwrap());
+        set_team_type(&t, TeamType::Independent);
+        let task = t.working("committed snapshot");
+        let branch = "feature/jgt-1-reviewed";
+        let worktree = bound_worktree(&task, branch);
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&worktree).args(args).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let base = git(&["rev-parse", "HEAD"]);
+        let start = git(&["rev-parse", "HEAD^{tree}"]);
+        std::fs::write(worktree.join("file"), "reviewed").unwrap();
+        let end = jgt_core::commit_plan::tree(&worktree).unwrap();
+        let root = "refs/jgt/jgt-1/commit-plan/epochs/000001";
+        git(&["update-ref", &format!("{root}/base"), &base]);
+        git(&["update-ref", &format!("{root}/rounds/000001-000001/start"), &start]);
+        git(&["update-ref", &format!("{root}/rounds/000001-000001/end"), &end]);
+        let reviewed = t.pass(&task, ReviewDecision::Approved, vec![]);
+        git(&["add", "file"]);
+        git(&["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "reviewed"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        assert!(t.hub.db.board(|b| Ok::<_, rusqlite::Error>(super::super::state::board::reviewed_snapshot(b, &reviewed))).unwrap().is_none(), "an unrecorded commit must not be trusted");
+        let boundary = jgt_core::ReviewBoundary { task_id:task.id.clone(), cycle:1, round:1, branch:branch.into(), commit_id:head.clone(), repositories:Default::default() };
+        t.hub.record_review_boundary(&task.id, None, &t.coordinator(), &boundary).unwrap();
+        assert_eq!(t.hub.db.board(|b| Ok::<_, rusqlite::Error>(super::super::state::board::reviewed_snapshot(b, &reviewed))).unwrap(), Some(end.clone()));
+        std::fs::write(worktree.join("file"), "changed after review").unwrap();
+        assert!(t.hub.db.board(|b| Ok::<_, rusqlite::Error>(super::super::state::board::reviewed_snapshot(b, &reviewed))).unwrap().is_none());
+        std::fs::write(worktree.join("file"), "reviewed").unwrap();
+        std::fs::write(worktree.join("new-file"), "unreviewed").unwrap();
+        assert!(t.hub.db.board(|b| Ok::<_, rusqlite::Error>(super::super::state::board::reviewed_snapshot(b, &reviewed))).unwrap().is_none());
+        std::fs::remove_file(worktree.join("new-file")).unwrap();
+        let mut stale = reviewed.clone(); stale.review_rounds += 1;
+        assert!(t.hub.db.board(|b| Ok::<_, rusqlite::Error>(super::super::state::board::reviewed_snapshot(b, &stale))).unwrap().is_none());
+        git(&["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-qm", "later"]);
+        assert!(t.hub.db.board(|b| Ok::<_, rusqlite::Error>(super::super::state::board::reviewed_snapshot(b, &reviewed))).unwrap().is_none(), "a newer unreviewed HEAD must not inherit approval");
+        git(&["reset", "--hard", &head]);
+        let task = t.mv_full(&reviewed, Done).unwrap().task;
+        let binding = t.hub.db.board(|b| b.task_merge_binding(&task.id)).unwrap().unwrap();
+        assert_eq!(binding.reviewed_tree.as_deref(), Some(end.as_str()));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
     fn review_transition_binds_only_current_verified_snapshot() {
         let folder = temp_project("merge-snapshot-binding");
         let t = team_in(folder.to_str().unwrap());
