@@ -114,7 +114,7 @@ pub struct SkillSettings {
     /// the `reset_window` reset manages its context.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compact_window: Option<u64>,
-    /// Coordinator only: context size in tokens past which its Stop hook tells it to reset to a
+    /// Coordinator only: context size in tokens at which its lifecycle tells it to reset to a
     /// fresh Coordinator at the next safe point (JGT-65); 0 turns the automatic reset off. Defaults
     /// to [`COORDINATOR_RESET_WINDOW`], below `compact_window`, so compaction stays a safety net
     /// for a Coordinator that cannot reach a safe point in time.

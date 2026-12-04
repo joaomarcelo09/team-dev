@@ -20,6 +20,10 @@ const TAIL_BYTES: u64 = 512 * 1024;
 /// (`input_tokens + cache_creation_input_tokens + cache_read_input_tokens`). `None` when the file
 /// is missing or unreadable or its tail holds no usable usage.
 pub fn context_tokens(transcript: &Path) -> Option<u64> {
+    transcript_tail(transcript).and_then(|text| last_usage(&text))
+}
+
+fn transcript_tail(transcript: &Path) -> Option<String> {
     let mut file = std::fs::File::open(transcript).ok()?;
     let len = file.metadata().ok()?.len();
     let start = len.saturating_sub(TAIL_BYTES);
@@ -29,7 +33,38 @@ pub fn context_tokens(transcript: &Path) -> Option<u64> {
     let text = String::from_utf8_lossy(&bytes);
     // Reading from the middle of the file cuts the first line: drop it.
     let text = if start > 0 { text.split_once('\n').map_or("", |(_, rest)| rest) } else { &text };
-    last_usage(text)
+    Some(text.to_string())
+}
+
+/// Codex records a token_count event after API calls in its thread rollout. The last usage is
+/// the current request's context, unlike total_token_usage, which accumulates across the thread.
+pub fn codex_last_usage(jsonl: &str) -> Option<u64> {
+    jsonl.lines().rev().find_map(|line| {
+        let entry: Value = serde_json::from_str(line).ok()?;
+        if entry.get("type")?.as_str()? != "event_msg" || entry.pointer("/payload/type")?.as_str()? != "token_count" {
+            return None;
+        }
+        entry.pointer("/payload/info/last_token_usage/total_tokens")?.as_u64().filter(|tokens| *tokens > 0)
+    })
+}
+
+/// Find the rollout belonging to this thread under Codex's dated sessions directories.
+pub fn codex_context_tokens(sessions: &Path, thread: &str) -> Option<u64> {
+    if thread.is_empty() || !thread.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
+        return None;
+    }
+    fn find(dir: &Path, thread: &str, depth: usize) -> Option<PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let Ok(ty) = entry.file_type() else { continue };
+            if ty.is_dir() && depth > 0 {
+                if let Some(path) = find(&entry.path(), thread, depth - 1) { return Some(path); }
+            } else if ty.is_file() && entry.file_name().to_string_lossy().ends_with(&format!("-{thread}.jsonl")) {
+                return Some(entry.path());
+            }
+        }
+        None
+    }
+    transcript_tail(&find(sessions, thread, 3)?).and_then(|text| codex_last_usage(&text))
 }
 
 /// The context size of the last main-thread assistant entry with a non-zero usage in `jsonl`.
@@ -133,7 +168,7 @@ pub fn notice_text(tokens: u64, limit: u64, blockers: &[String], exe: &str) -> S
     );
     let how = format!(
         "write a short summary into `.team/tasks/task-<YYYYMMDD-HHMM>-<slug>.md` (goal, decisions, Board state, \
-         open decisions, next queued work), tell the user in one line, run `{exe} reset --summary <that file>` \
+         worktrees, open decisions, next queued work), tell the user in one line, run `{exe} reset --summary <that file>` \
          and end your turn."
     );
     if blockers.is_empty() {
@@ -155,6 +190,32 @@ mod tests {
     use super::*;
     use jgt_core::{TaskStatus, Waiting, WaitingKind};
 
+    #[test]
+    fn codex_uses_the_latest_request_not_the_cumulative_thread_usage() {
+        let events = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":300000},"last_token_usage":{"total_tokens":90000}}}}
+{"type":"event_msg","payload":{"type":"token_count","info":null}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":400000},"last_token_usage":{"total_tokens":50000}}}}
+{"type":"response_item","payload":{}}
+"#;
+        assert_eq!(codex_last_usage(events), Some(50_000));
+        assert_eq!(over_limit(codex_last_usage(events), Some(50_000)), Some(50_000));
+        assert_eq!(over_limit(codex_last_usage(events), None), None);
+        assert_eq!(over_limit(codex_last_usage(events), Some(0)), None);
+        assert_eq!(codex_last_usage("not json"), None);
+    }
+
+    #[test]
+    fn codex_finds_only_the_requested_rollout() {
+        let root = std::env::temp_dir().join(format!("jgt-codex-usage-{}", std::process::id()));
+        let dir = root.join("2026/12/04");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rollout-2026-12-04-abcd-1234.jsonl"),
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":80000}}}}"#).unwrap();
+        assert_eq!(codex_context_tokens(&root, "abcd-1234"), Some(80_000));
+        assert_eq!(codex_context_tokens(&root, "abcd-1235"), None);
+        assert_eq!(codex_context_tokens(&root, "../abcd-1234"), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     fn assistant(input: u64, created: u64, read: u64) -> String {
         serde_json::json!({
             "type": "assistant",
