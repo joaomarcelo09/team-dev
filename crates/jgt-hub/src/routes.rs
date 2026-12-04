@@ -521,11 +521,27 @@ async fn task_pipeline(
     let caller = hub.session(&q.session)?;
     match hub.actor(&actor, &task.workspace)? {
         Actor::Coordinator { .. } => {}
+        // Worker-start events carry the launcher's external ID, not the Hub session ID.
         Actor::Worker { .. } if caller.role.as_deref() == Some("git-coder")
-            && task.current_worker.as_deref() == Some(&caller.id) => {
+            && caller.status.is_connected()
+            && task.current_worker.as_deref() == Some(&caller.external_id) => {
             let parent = caller.parent_id.as_ref().ok_or_else(denied)?;
             let parent_actor = ActorRequest::Session { session: parent.clone() };
             if !matches!(hub.actor(&parent_actor, &task.workspace), Ok(Actor::Coordinator { .. })) {
+                return Err(denied());
+            }
+            if !hub.session(parent)?.status.is_connected() || task.archived
+                || task.status == jgt_core::TaskStatus::Done
+            {
+                return Err(denied());
+            }
+            let started = hub.task_events(&task.id, None)?.into_iter().rev().find(|event|
+                matches!(event.kind, jgt_core::TaskEventKind::WorkerStarted | jgt_core::TaskEventKind::WorkerFinished)
+                    && event.meta["worker"].as_str() == Some(&caller.external_id)
+            );
+            if !started.is_some_and(|event| event.kind == jgt_core::TaskEventKind::WorkerStarted
+                && matches!(event.actor, Actor::Coordinator { session } if session == *parent))
+            {
                 return Err(denied());
             }
         }

@@ -1,6 +1,6 @@
 use super::*;
 use crate::routes;
-use jgt_core::{HubClient, Session, Task, sandbox_token};
+use jgt_core::{HubClient, Session, Task, TaskEventKind, sandbox_token};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -84,6 +84,57 @@ fn set_status(hub: &Hub, id: &str, status: &str) {
 
 fn requester(socket: &Path, token: &str) -> HubClient {
     HubClient::new(socket.into()).with_token(Some(token.into()))
+}
+
+#[tokio::test]
+async fn git_worker_pipeline_uses_launched_external_identity() {
+    let fixture = Fixture::new();
+    let hub = fixture.open();
+    let task = fixture.task(&hub);
+    let socket = fixture.data.join("pipeline.sock");
+    let server = serve_hub(routes::sandbox_router(hub.clone()), &socket).await;
+    let coord_token = coordinator_token(&fixture.data, &fixture.project);
+    let coordinator = requester(&socket, &coord_token);
+    let parent: Session = coordinator.post("/v1/sessions/register", &register_req("parent", &fixture.project, Some("coordinator"), Some(coord_token.clone()))).await.unwrap();
+    let req = WorkerStartRequest {
+        token: coord_token, parent: parent.id.clone(), session_id: "git-worker".into(),
+        resume_worker: None, skill: "git-coder".into(), task: "fixture".into(),
+        brief_file: ".team/runs/check/brief".into(), cwd: ".".into(),
+        run_dir: ".team/runs/check".into(), worktree: None, task_id: Some(task.id.clone()),
+        review_round: None, model: None, effort: None,
+    };
+    coordinator.post::<_, WorkerStartResponse>("/v1/workers/start", &req).await.unwrap();
+    let token = fixture.register_credential(&req.session_id);
+    let client = requester(&socket, &token);
+    let mut registration = register_req(&req.session_id, &fixture.project, Some("git-coder"), Some(token));
+    registration.parent = Some(parent.id.clone());
+    let worker: Session = client.post("/v1/sessions/register", &registration).await.unwrap();
+    let resolved: Session = client.get("/v1/resolve?harness=claude-code&external_id=git-worker").await.unwrap();
+    assert_eq!(resolved.id, worker.id);
+    assert_ne!(worker.id, worker.external_id);
+    let event = TaskEventRequest { actor: ActorRequest::Session { session: parent.id.clone() }, kind: TaskEventKind::WorkerStarted, body: "started".into(), meta: serde_json::json!({"worker": req.session_id, "skill": "git-coder"}) };
+    hub.add_task_event(&task.id, None, &event).unwrap();
+    let path = format!("/v1/tasks/{}/pipeline?session={}", task.id, worker.id);
+    let result: jgt_core::api::TaskPipelineResponse = client.get(&path).await.unwrap();
+    assert!(matches!(result, jgt_core::api::TaskPipelineResponse::Unavailable));
+    let wrong = format!("/v1/tasks/{}/pipeline?session={}", task.id, parent.id);
+    assert!(client.get::<jgt_core::api::TaskPipelineResponse>(&wrong).await.is_err());
+    let other = fixture.task(&hub);
+    let wrong_task = format!("/v1/tasks/{}/pipeline?session={}", other.id, worker.id);
+    assert!(client.get::<jgt_core::api::TaskPipelineResponse>(&wrong_task).await.is_err());
+    let forged = TaskEventRequest { actor: ActorRequest::Session { session: worker.id.clone() }, ..event.clone() };
+    hub.add_task_event(&other.id, None, &forged).unwrap();
+    assert!(client.get::<jgt_core::api::TaskPipelineResponse>(&wrong_task).await.is_err());
+    hub.db.set_status(&parent.id, SessionStatus::Disconnected, None).unwrap();
+    assert!(client.get::<jgt_core::api::TaskPipelineResponse>(&path).await.is_err());
+    hub.db.set_status(&parent.id, SessionStatus::Active, None).unwrap();
+    hub.db.set_status(&worker.id, SessionStatus::Disconnected, None).unwrap();
+    assert!(client.get::<jgt_core::api::TaskPipelineResponse>(&path).await.is_err());
+    hub.db.set_status(&worker.id, SessionStatus::Active, None).unwrap();
+    let finished = TaskEventRequest { kind: TaskEventKind::WorkerFinished, ..event };
+    hub.add_task_event(&task.id, None, &finished).unwrap();
+    assert!(client.get::<jgt_core::api::TaskPipelineResponse>(&path).await.is_err());
+    server.abort();
 }
 
 #[tokio::test]
