@@ -4745,6 +4745,68 @@ mod board {
         assert!(moved.meta.get("gate_skipped").is_none());
     }
 
+    #[test]
+    fn review_boundary_maps_every_repository_even_with_equal_commits() {
+        for distinct in [false, true] {
+            let dir = temp_project(if distinct { "boundary-multi-distinct" } else { "boundary-multi-equal" });
+            let db = dir.join("hub.db");
+            let t = team_for_hub(hub_with(Db::open(&db).unwrap(), Config::default()), dir.to_str().unwrap());
+            let task = t.working("multi boundary");
+            t.pass(&task, ReviewDecision::Approved, vec![]);
+            let git = |path: &std::path::Path, args: &[&str]| {
+                let out = std::process::Command::new("git").arg("-C").arg(path).args(args).output().unwrap();
+                assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+                String::from_utf8_lossy(&out.stdout).trim().to_owned()
+            };
+            let first = dir.join("api");
+            std::fs::create_dir_all(&first).unwrap();
+            git(&first, &["init", "-q", "-b", "main"]);
+            git(&first, &["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-qm", "base"]);
+            git(&dir, &["clone", "-q", "api", "web"]);
+            let base = dir.join(".team/worktrees").join(task.key.to_lowercase());
+            std::fs::create_dir_all(&base).unwrap();
+            let branch = format!("jgt/{}", task.key.to_lowercase());
+            let mut commits = std::collections::BTreeMap::new();
+            for name in ["api", "web"] {
+                let source = dir.join(name);
+                let repo = base.join(name);
+                git(&source, &["worktree", "add", "-q", "-b", &branch, repo.to_str().unwrap()]);
+                if distinct && name == "web" {
+                    git(&repo, &["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-qm", "different"]);
+                }
+                let head = git(&repo, &["rev-parse", "HEAD"]);
+                let tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
+                let prefix = jgt_core::commit_plan::epoch_prefix(&task.key, 1);
+                git(&repo, &["update-ref", &format!("{prefix}base"), &head]);
+                for field in ["start", "end"] {
+                    git(&repo, &["update-ref", &format!("{prefix}rounds/000001-000001/{field}"), &tree]);
+                }
+                commits.insert(name.to_string(), head);
+            }
+            assert_eq!(commits["api"] == commits["web"], !distinct);
+            let boundary = jgt_core::ReviewBoundary { task_id: task.id.clone(), cycle: 1, round: 1, branch, commit_id: String::new(), repositories: commits };
+            let mut invalid = boundary.clone();
+            invalid.repositories.remove("web");
+            assert!(t.hub.record_review_boundary(&task.id, None, &t.coordinator(), &invalid).is_err());
+            invalid = boundary.clone();
+            invalid.repositories.insert("web".into(), "a".repeat(40));
+            assert!(t.hub.record_review_boundary(&task.id, None, &t.coordinator(), &invalid).is_err());
+            invalid = boundary.clone();
+            let web = invalid.repositories.remove("web").unwrap();
+            invalid.repositories.insert("other".into(), web);
+            assert!(t.hub.record_review_boundary(&task.id, None, &t.coordinator(), &invalid).is_err());
+            t.hub.record_review_boundary(&task.id, None, &t.coordinator(), &boundary).unwrap();
+            let restarted = hub_with(Db::open(&db).unwrap(), Config::default());
+            assert_eq!(restarted.review_boundary(&task.id, None, 1).unwrap().1, Some(boundary.clone()));
+            let prefix = jgt_core::commit_plan::epoch_prefix(&task.key, 1);
+            git(&base.join("web"), &["update-ref", "-d", &format!("{prefix}rounds/000001-000001/end")]);
+            assert!(t.hub.record_review_boundary(&task.id, None, &t.coordinator(), &boundary).is_err());
+            drop(restarted);
+            drop(t);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn review_boundary_api_checks_and_retries() {
         use jgt_core::{HubClient, ReviewBoundary};
@@ -4763,7 +4825,7 @@ mod board {
         assert_eq!(initial.cycle, 1);
         assert!(initial.boundary.is_none());
         let boundary = ReviewBoundary { task_id: task.id.clone(), cycle: 1, round: 1,
-            branch: t.hub.config().git.branch_name(&task.key, &task.title), commit_id: head.clone() };
+            branch: t.hub.config().git.branch_name(&task.key, &task.title), commit_id: head.clone(), repositories: Default::default() };
         let req = ReviewBoundaryRequest { actor: t.coordinator(), boundary: boundary.clone() };
         let denied = ReviewBoundaryRequest { actor: as_session(&t.coder), boundary: boundary.clone() };
         assert!(client.post::<_, ReviewBoundaryResponse>(&url, &denied).await.is_err());
@@ -4813,7 +4875,7 @@ mod board {
         let worktree = bound_worktree(&task, "feature/jgt-1");
         let head = boundary_fixture(&task, 1);
         t.pass(&task, ReviewDecision::Approved, vec![]);
-        let boundary = jgt_core::ReviewBoundary { task_id: task.id.clone(), cycle: 1, round: 1, branch: "feature/jgt-1".into(), commit_id: head };
+        let boundary = jgt_core::ReviewBoundary { task_id: task.id.clone(), cycle: 1, round: 1, branch: "feature/jgt-1".into(), commit_id: head, repositories: Default::default() };
         let mut config = t.hub.config();
         config.git.branch_pattern = "different/{key}".into();
         *t.hub.config.write().unwrap() = config;
@@ -4836,7 +4898,7 @@ mod board {
         let boundary = jgt_core::ReviewBoundary {
             task_id: task.id.clone(), cycle: 1, round: 1,
             branch: t.hub.config().git.branch_name(&task.key, &task.title),
-            commit_id: head,
+            commit_id: head, repositories: Default::default(),
         };
         t.hub.record_review_boundary(&task.id, None, &t.coordinator(), &boundary).unwrap();
         t.user_move(&task, Working);
@@ -4874,7 +4936,7 @@ mod board {
             assert_eq!(t.hub.review_boundary(&task.id, None, 1).unwrap(), (1, None));
             let head = boundary_fixture(&task, 1);
             let boundary = jgt_core::ReviewBoundary { task_id: task.id.clone(), cycle: 1, round: 1,
-                branch: t.hub.config().git.branch_name(&task.key, &task.title), commit_id: head };
+                branch: t.hub.config().git.branch_name(&task.key, &task.title), commit_id: head, repositories: Default::default() };
             let record = |value: &jgt_core::ReviewBoundary| t.hub.record_review_boundary(&task.id, None, &t.coordinator(), value);
             assert!(record(&boundary).is_err());
             t.pass(&task, ReviewDecision::Approved, vec![]);
@@ -4917,7 +4979,7 @@ mod board {
                 let boundary = jgt_core::ReviewBoundary {
                     task_id: task.id.clone(), cycle: 1, round,
                     branch: t.hub.config().git.branch_name(&task.key, &task.title),
-                    commit_id: head,
+                    commit_id: head, repositories: Default::default(),
                 };
                 t.hub.record_review_boundary(&task.id, None, &t.coordinator(), &boundary).unwrap();
                 let fixed = t.mv(&task, Working).unwrap();

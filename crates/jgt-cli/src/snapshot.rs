@@ -467,6 +467,23 @@ fn review_repository(workspace: &Path, task_dir: &Path, dir: &Path) -> Result<Pa
     Ok(dir)
 }
 
+fn repository_boundary<'a>(boundary: &'a jgt_core::ReviewBoundary, repos: &[PathBuf], repo: &Path, single: bool) -> Result<&'a str> {
+    if boundary.repositories.is_empty() {
+        if repos.len() != 1 { bail!("legacy review boundary cannot identify a multi-repository commit"); }
+        return Ok(&boundary.commit_id);
+    }
+    let name = |path: &Path| -> Result<String> {
+        if single { Ok(".".into()) } else { Ok(path.file_name().context("repository name")?.to_string_lossy().into_owned()) }
+    };
+    if !boundary.commit_id.is_empty() || boundary.repositories.len() != repos.len() {
+        bail!("review boundary repository mapping is incomplete or ambiguous");
+    }
+    for path in repos {
+        if !boundary.repositories.contains_key(&name(path)?) { bail!("review boundary repository mapping is incomplete"); }
+    }
+    Ok(boundary.repositories.get(&name(repo)?).context("review boundary has no commit for this repository")?)
+}
+
 /// The task cycle used to correlate an immutable boundary with the Board.
 pub(crate) fn checked_round(task: &Task) -> i64 {
     task.snapshot_round()
@@ -556,13 +573,17 @@ pub async fn run(args: SnapshotArgs) -> Result<()> {
         let response: ReviewBoundaryResponse = board.client.get(&path).await.context("reading the review boundary")?;
         let boundary = response.boundary.context("the latest review has no recorded commit boundary")?;
         if response.task_id != task.id || boundary.task_id != task.id || boundary.cycle != response.cycle
-            || boundary.round != round || boundary.commit_id != *base
+            || boundary.round != round
         {
             bail!("review boundary does not match the latest task review and commit");
         }
         let task_dir = task_worktree(Path::new(&board.workspace), Some(task), &key);
         let repo = review_repository(Path::new(&board.workspace), &task_dir, &dir)?;
         let workspace = Path::new(&board.workspace);
+        let repos = repositories(workspace, &task_dir)?;
+        let single = crate::worktree::repo_root(workspace).is_some();
+        let expected = repository_boundary(&boundary, &repos, &repo, single)?;
+        if expected != base { bail!("review boundary commit does not match this repository"); }
         let source = if crate::worktree::repo_root(workspace).is_some() { workspace.to_path_buf() } else { workspace.join(repo.file_name().context("repository name")?) };
         let name = task_dir.file_name().context("task worktree name")?.to_string_lossy();
         let legacy = format!("jgt/{name}");
@@ -725,7 +746,7 @@ mod tests {
         let commit_id = git(&dir, None, &["rev-parse", "HEAD"]).unwrap();
         boundary = Some(jgt_core::ReviewBoundary {
             task_id: "task-id".into(), cycle: 1, round: 1,
-            branch: "task".into(), commit_id,
+            branch: "task".into(), commit_id, repositories: Default::default(),
         });
         let recorded = serde_json::to_string(&boundary).unwrap();
         let restored: Option<jgt_core::ReviewBoundary> = serde_json::from_str(&recorded).unwrap();
@@ -767,6 +788,22 @@ mod tests {
             commit(&dir, &format!("CI fix {fix}"));
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn repository_boundaries_select_matching_commits() {
+        let repos = vec![PathBuf::from("/task/api"), PathBuf::from("/task/web")];
+        let mut boundary = jgt_core::ReviewBoundary { task_id: "task".into(), cycle: 1, round: 1, branch: "branch".into(), commit_id: String::new(), repositories: [("api".into(), "a".repeat(40)), ("web".into(), "b".repeat(40))].into_iter().collect() };
+        assert_eq!(repository_boundary(&boundary, &repos, &repos[0], false).unwrap(), "a".repeat(40));
+        assert_eq!(repository_boundary(&boundary, &repos, &repos[1], false).unwrap(), "b".repeat(40));
+        boundary.repositories.insert("web".into(), "a".repeat(40));
+        assert_eq!(repository_boundary(&boundary, &repos, &repos[1], false).unwrap(), "a".repeat(40));
+        boundary.repositories.remove("web");
+        assert!(repository_boundary(&boundary, &repos, &repos[0], false).is_err());
+        boundary.repositories.clear();
+        boundary.commit_id = "a".repeat(40);
+        assert!(repository_boundary(&boundary, &repos, &repos[0], false).is_err());
+        assert_eq!(repository_boundary(&boundary, &repos[..1], &repos[0], false).unwrap(), boundary.commit_id);
     }
 
     #[test]

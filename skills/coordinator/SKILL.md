@@ -274,8 +274,8 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
      cycle, round, branch and commit against the completed review and task worktree. If absent,
      wrong or stale, stop and report which boundary must be restored; never substitute a snapshot
      or another commit. Pass the previous findings and the exact command
-     `jg-team-dev snapshot --task JGT-n --worktree "<task worktree>" --diff --base-commit "<commit_id>"`
-     to the reviewer. For later changes-requested reviews, establish and persist their own boundary
+     `jg-team-dev snapshot --task JGT-n --worktree "<task repository worktree>" --diff --base-commit "<that repository commit_id>"`
+     for each repository to the reviewer. For later changes-requested reviews, establish and persist their own boundary
      before fixes using the same procedure in `git.md`.
      Only the git-coder makes Git writes. If current gates or tools do not authorize or support this
      boundary, stop and report the integration limitation; do not bypass the gates. If a CI fix is needed, use that

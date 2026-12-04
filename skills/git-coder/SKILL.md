@@ -41,7 +41,7 @@ ON or user approval) in the brief. Independent routing after approval does not a
 action. Do not push, open or merge a PR, or move the card. Follow the snapshot plan and all branch,
 tree, hook and secret checks below; the plan must end at the reviewed snapshot and the worktree must
 still match it. Report the full resulting commit ID, branch, review round and verified tree to the
-Coordinator for persistence. If the task branch differs from the configured boundary branch, or
+Coordinator for persistence. For a multi-repository task, report the repository folder, full commit ID and verified snapshot tree for every repository, including unchanged repositories and equal commit IDs. If the task branch differs from the configured boundary branch, or
 any plan or authorization is missing, stop with `blocked`. Do not rename a branch in this action.
 
 ## The steps

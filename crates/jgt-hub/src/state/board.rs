@@ -110,12 +110,24 @@ fn task_worktree_branch(task: &Task, expected: &str) -> HubResult<String> {
 }
 
 fn boundary_matches_worktree(task: &Task, boundary: &ReviewBoundary) -> HubResult<()> {
-    let mut matches = 0;
-    for (path, branch) in task_worktrees(task)? {
-        if branch != boundary.branch { continue; }
+    let repos = task_worktrees(task)?;
+    if boundary.repositories.is_empty() && repos.len() != 1 {
+        return Err(HubError::Conflict("multi-repository boundaries require a commit for every repository".into()));
+    }
+    if !boundary.repositories.is_empty() && (boundary.repositories.len() != repos.len() || !boundary.commit_id.is_empty()) {
+        return Err(HubError::Conflict("boundary repository mapping is incomplete or ambiguous".into()));
+    }
+    for (path, branch) in repos {
+        if branch != boundary.branch { return Err(HubError::Conflict("boundary branch does not match task repository".into())); }
+        let name = if Path::new(&task.workspace).join(".git").exists() { ".".to_string() } else {
+            path.file_name().ok_or_else(|| HubError::Conflict("invalid repository name".into()))?.to_string_lossy().into_owned()
+        };
+        let commit = if boundary.repositories.is_empty() { &boundary.commit_id } else {
+            boundary.repositories.get(&name).ok_or_else(|| HubError::Conflict("boundary repository mapping is missing".into()))?
+        };
         let output = std::process::Command::new("git").arg("-C").arg(&path).args(["rev-parse", "HEAD"]).output()
             .map_err(|_| HubError::Conflict("cannot check review commit".into()))?;
-        if output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == boundary.commit_id {
+        if output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == *commit {
             let epoch = jgt_core::commit_plan::epochs(&path, &task.key)
                 .ok().and_then(|epochs| epochs.last().copied())
                 .ok_or_else(|| HubError::Conflict("reviewed snapshot is missing".into()))?;
@@ -133,10 +145,8 @@ fn boundary_matches_worktree(task: &Task, boundary: &ReviewBoundary) -> HubResul
                 || last.end.as_deref() != Some(String::from_utf8_lossy(&tree.stdout).trim()) {
                 return Err(HubError::Conflict("review commit does not match the reviewed snapshot".into()));
             }
-            matches += 1;
-        }
+        } else { return Err(HubError::Conflict("review commit must be the current HEAD of its task repository".into())); }
     }
-    if matches != 1 { return Err(HubError::Conflict("review commit must be the current HEAD of exactly one task repository".into())); }
     Ok(())
 }
 
@@ -460,7 +470,8 @@ impl Hub {
         if !matches!(self.writer(actor, &task.workspace)?, Actor::Coordinator { .. }) {
             return Err(HubError::Forbidden("only the Coordinator can record a review boundary".into()));
         }
-        if !matches!(boundary.commit_id.len(), 40 | 64) || !boundary.commit_id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+        let commits: Vec<&String> = if boundary.repositories.is_empty() { vec![&boundary.commit_id] } else { boundary.repositories.values().collect() };
+        if commits.iter().any(|commit| !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())) {
             return Err(HubError::BadRequest("commit ID must be a full lowercase hexadecimal object ID".into()));
         }
         self.db.board(|b| {
@@ -476,8 +487,9 @@ impl Hub {
             if let Some(existing) = b.review_boundary(&task.id, cycle, boundary.round)? {
                 return if existing == *boundary { Ok(()) } else { Err(HubError::Conflict("a different boundary is already recorded for this round".into())) };
             }
+            let stored = if boundary.repositories.is_empty() { boundary.commit_id.clone() } else { serde_json::to_string(&boundary.repositories).map_err(|e| HubError::BadRequest(e.to_string()))? };
             b.c.execute("INSERT INTO task_review_boundaries (task_id, cycle, round, branch, commit_id) VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![boundary.task_id, cycle, boundary.round, boundary.branch, boundary.commit_id])?;
+                rusqlite::params![boundary.task_id, cycle, boundary.round, boundary.branch, stored])?;
             Ok(())
         })
     }

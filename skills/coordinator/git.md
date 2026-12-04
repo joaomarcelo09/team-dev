@@ -118,16 +118,11 @@ branch must match the bound branch returned by the boundary lookup; if it does n
 resolve the mismatch before dispatch. Require the git-coder to report the full commit ID, task
 branch and verified snapshot tree. Do not move the card to a Git column for this action.
 
-Persist the returned record with `task_update review_boundary={"task_id":"<id>","cycle":<cycle>,"round":<review round>,"branch":"<branch>","commit_id":"<full commit ID>"}`.
-Read it back with `task_get` and `boundary_round=<review round>` and verify every field. A missing,
-conflicting, wrong or stale record, failed commit, changed worktree, or mismatched branch stops the
-workflow with an actionable error; do not guess or silently use another boundary. The boundary API
-stores one branch and commit per review, so if multiple changed repositories need distinct commits,
-stop and report that per-repository review boundaries are unsupported. Do not record an incomplete
-multi-repository boundary.
+For a single repository, persist `task_update review_boundary={"task_id":"<id>","cycle":<cycle>,"round":<review round>,"branch":"<branch>","commit_id":"<full commit ID>"}`. For a multi-repository task, require a verified commit and tree for every repository and persist one record with `repositories` mapping each repository folder name to its full commit ID (omit `commit_id`). Include unchanged repositories and preserve distinct entries even when IDs are equal.
+Read it back with `task_get` and `boundary_round=<review round>` and verify every field and repository. A missing, conflicting, wrong or stale record, failed commit, changed worktree, or mismatched branch stops the workflow with an actionable error.
 
 For the next review, pass the previous findings and
-`jg-team-dev snapshot --task JGT-n --worktree "<task worktree>" --diff --base-commit "<commit_id>"`.
+`jg-team-dev snapshot --task JGT-n --worktree "<task repository worktree>" --diff --base-commit "<that repository commit_id>"` for each repository.
 Verify the recorded commit is still the reviewed task-branch ancestor and corresponds to the saved
 end tree before dispatch. A snapshot is not a commit boundary. Once the commit matches the saved
 tree, the next coding round starts a new snapshot epoch; final fix commits remain distinct.
