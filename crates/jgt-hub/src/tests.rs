@@ -1926,6 +1926,32 @@ fn schema_9_to_merge_tasks_move_to_to_push_on_upgrade() {
 }
 
 #[test]
+fn completed_review_rounds_upgrade_counts_only_retained_results() {
+    let dir = std::env::temp_dir().join(format!("jgt-review-upgrade-{}", ulid::Ulid::generate()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("hub.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(crate::db::SCHEMA).unwrap();
+        conn.execute_batch(crate::db::TASKS_SCHEMA).unwrap();
+        conn.execute_batch("ALTER TABLE tasks ADD COLUMN pr_url TEXT; ALTER TABLE tasks ADD COLUMN pipeline_status TEXT NOT NULL DEFAULT 'unknown'; ALTER TABLE tasks ADD COLUMN repository_prs TEXT NOT NULL DEFAULT '{}';").unwrap();
+        conn.execute("INSERT INTO tasks (id, workspace, number, title, status, position, review_rounds, review_result, created_at, updated_at) VALUES
+            ('t1', '/w', 1, 'failed tests', 'working', 0, 5, NULL, 1, 1),
+            ('t2', '/w', 2, 'reviewed', 'review', 0, 5, ?1, 1, 1)",
+            [r#"{"decision":"approved","round":6,"worker":"r","findings":[],"at":1}"#]).unwrap();
+        conn.pragma_update(None, "user_version", 16).unwrap();
+    }
+    for _ in 0..2 {
+        let hub = hub_with(Db::open(&path).unwrap(), Config::default());
+        assert_eq!(hub.task("t1", None).unwrap().completed_review_rounds, 0);
+        let reviewed = hub.task("t2", None).unwrap();
+        assert_eq!(reviewed.completed_review_rounds, 1);
+        assert_eq!(reviewed.review_history, vec![reviewed.review_result.unwrap()]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn schema_11_adds_display_metadata_without_changing_old_column_cards_or_history() {
     let dir = std::env::temp_dir().join(format!("jgt-upgrade12-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2583,6 +2609,7 @@ mod board {
                 actor: self.coordinator(),
                 test: None,
                     review: Some(ReviewResultInput {
+                scope: None,
                         decision,
                         worker: reviewer.id,
                         findings,
@@ -3368,6 +3395,10 @@ mod board {
         t.test(&task, TestStatus::Pass).unwrap();
         let task = t.mv(&task, Review).unwrap();
         assert_eq!(task.review_result, None, "the old review is gone");
+        let history = t.get(&task).review_history;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].decision, ReviewDecision::Changes);
+        assert_eq!(history[0].findings.len(), 1);
         let task = t
             .review(&task, ReviewDecision::Approved, vec![minor()])
             .unwrap();
@@ -3537,6 +3568,38 @@ mod board {
     }
 
     #[test]
+    fn review_scope_validation_and_persistence() {
+        use jgt_core::{ReviewScope, ReviewScopeKind};
+        let folder = temp_project("review-scope");
+        let db_path = folder.join("board.db");
+        let t = team_with_host_verifier_in(WS, &folder, &db_path);
+        let task = t.working("scoped review");
+        t.mv(&task, Testing).unwrap();
+        t.test(&task, TestStatus::Pass).unwrap();
+        t.mv(&task, Review).unwrap();
+        let record = |scope| t.hub.record_results(&task.id, None, &ResultRequest {
+            actor: t.coordinator(), test: None,
+            review: Some(ReviewResultInput { decision: ReviewDecision::Approved,
+                worker: t.reviewer.id.clone(), findings: vec![], scope: Some(scope) }),
+        });
+        for kind in [ReviewScopeKind::Limited, ReviewScopeKind::FixOnly] {
+            bad_request(record(ReviewScope { kind: kind.clone(), reviewed: " ".into(), limitations: "not reviewed".into() }));
+            bad_request(record(ReviewScope { kind, reviewed: "fixes".into(), limitations: " ".into() }));
+        }
+        assert!(t.get(&task).review_result.is_none());
+        let scope = ReviewScope { kind: ReviewScopeKind::FixOnly, reviewed: "fixes since abc".into(), limitations: "other changes not reviewed".into() };
+        assert_eq!(record(scope.clone()).unwrap().review_result.unwrap().scope, Some(scope.clone()));
+        drop(t);
+        let db = Db::open(&db_path).unwrap();
+        let reopened = db.board(|b| b.task(&task.id)).unwrap().unwrap();
+        assert_eq!(reopened.review_result.unwrap().scope, Some(scope.clone()));
+        let history = db.board(|b| b.review_history(&task.id)).unwrap();
+        assert_eq!(history[0].scope, Some(scope));
+        drop(db);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn review_findings_need_critical_flag_and_category() {
         let t = team();
         let task = t.working("x");
@@ -3612,6 +3675,7 @@ mod board {
                 actor: t.coordinator(),
                 test: None,
                 review: Some(ReviewResultInput {
+                    scope: None,
                     decision: ReviewDecision::Approved,
                     worker: worker.id.clone(),
                     findings: vec![],
@@ -3692,6 +3756,7 @@ mod board {
             actor: t.coordinator(),
             test: None,
             review: Some(ReviewResultInput {
+                scope: None,
                 decision: ReviewDecision::Approved,
                 worker: t.reviewer.id.clone(),
                 findings: vec![],
@@ -3745,6 +3810,7 @@ mod board {
             actor: t.coordinator(),
             test: None,
             review: Some(ReviewResultInput {
+                scope: None,
                 decision: ReviewDecision::Approved,
                 worker: reviewer_prefix.to_string(),
                 findings: vec![],
@@ -3788,6 +3854,7 @@ mod board {
             actor: t.coordinator(),
             test: None,
             review: Some(ReviewResultInput {
+                scope: None,
                 decision: ReviewDecision::Approved,
                 worker: shared_prefix.to_string(),
                 findings: vec![],
@@ -3818,6 +3885,7 @@ mod board {
             actor: t.coordinator(),
             test: None,
             review: Some(ReviewResultInput {
+                scope: None,
                 decision: ReviewDecision::Approved,
                 worker: "01UNKNOWN000000000".to_string(),
                 findings: vec![],
@@ -3845,6 +3913,7 @@ mod board {
             actor: t.coordinator(),
             test: None,
             review: Some(ReviewResultInput {
+                scope: None,
                 decision: ReviewDecision::Approved,
                 worker: "short".to_string(),
                 findings: vec![],
@@ -3890,6 +3959,7 @@ mod board {
             actor: t.coordinator(),
             test: None,
             review: Some(ReviewResultInput {
+                scope: None,
                 decision: ReviewDecision::Approved,
                 worker: stranger_prefix.to_string(),
                 findings: vec![],
@@ -4189,6 +4259,7 @@ mod board {
                 actor: t.coordinator(),
                 test: None,
                 review: Some(ReviewResultInput {
+                    scope: None,
                     decision: ReviewDecision::Approved,
                     worker: worker.id.clone(),
                     findings: vec![],
@@ -4228,6 +4299,270 @@ mod board {
             .rfind(|e| e.kind == TaskEventKind::Moved)
             .unwrap();
         assert!(moved.meta.get("gate_skipped").is_none());
+    }
+
+    #[tokio::test]
+    async fn review_boundary_api_checks_and_retries() {
+        use jgt_core::{HubClient, ReviewBoundary};
+        let dir = temp_project("boundary-api");
+        let path = dir.join("hub.db");
+        let t = team_for_hub(hub_with(Db::open(&path).unwrap(), Config::default()), dir.to_str().unwrap());
+        let task = t.working("boundary api");
+        t.pass(&task, ReviewDecision::Approved, vec![]);
+        let socket = dir.join("hub.sock");
+        let server = serve_hub(crate::routes::router(t.hub.clone()), &socket).await;
+        let client = HubClient::new(socket);
+        let url = format!("/v1/tasks/{}/review-boundary", task.id);
+        let get = format!("{url}?round=1");
+        let initial: ReviewBoundaryResponse = client.get(&get).await.unwrap();
+        assert_eq!(initial.cycle, 1);
+        assert!(initial.boundary.is_none());
+        let boundary = ReviewBoundary { task_id: task.id.clone(), cycle: 1, round: 1,
+            branch: t.hub.config().git.branch_name(&task.key, &task.title), commit_id: "a".repeat(40) };
+        let req = ReviewBoundaryRequest { actor: t.coordinator(), boundary: boundary.clone() };
+        let denied = ReviewBoundaryRequest { actor: as_session(&t.coder), boundary: boundary.clone() };
+        assert!(client.post::<_, ReviewBoundaryResponse>(&url, &denied).await.is_err());
+        for invalid in [
+            ReviewBoundary { task_id: "other".into(), ..boundary.clone() },
+            ReviewBoundary { cycle: 2, ..boundary.clone() },
+            ReviewBoundary { round: 2, ..boundary.clone() },
+            ReviewBoundary { branch: "wrong".into(), ..boundary.clone() },
+            ReviewBoundary { commit_id: "abc".into(), ..boundary.clone() },
+        ] {
+            assert!(client.post::<_, ReviewBoundaryResponse>(&url, &ReviewBoundaryRequest { actor: t.coordinator(), boundary: invalid }).await.is_err());
+        }
+        for _ in 0..2 {
+            let saved: ReviewBoundaryResponse = client.post(&url, &req).await.unwrap();
+            assert_eq!(saved.boundary, Some(boundary.clone()));
+        }
+        let conflict = ReviewBoundaryRequest { actor: t.coordinator(), boundary: ReviewBoundary { commit_id: "b".repeat(40), ..boundary.clone() } };
+        assert!(client.post::<_, ReviewBoundaryResponse>(&url, &conflict).await.is_err());
+        server.abort();
+        let restarted = hub_with(Db::open(&path).unwrap(), Config::default());
+        let server = serve_hub(crate::routes::router(restarted), &dir.join("hub.sock")).await;
+        let saved: ReviewBoundaryResponse = client.get(&get).await.unwrap();
+        assert_eq!(saved.boundary, Some(boundary));
+        t.user_move(&task, Done);
+        t.user_move(&task, OnQueue);
+        let reopened: ReviewBoundaryResponse = client.get(&get).await.unwrap();
+        assert_eq!(reopened.cycle, 2);
+        assert!(reopened.boundary.is_none());
+        assert!(client.post::<_, ReviewBoundaryResponse>(&url, &req).await.is_err());
+        server.abort();
+        drop(t);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn review_boundary_migrates_legacy_tasks() {
+        let dir = temp_project("boundary-legacy");
+        let path = dir.join("hub.db");
+        let ws = dir.to_str().unwrap();
+        let t = team_for_hub(hub_with(Db::open(&path).unwrap(), Config::default()), ws);
+        let task = t.working("legacy");
+        t.pass(&task, ReviewDecision::Approved, vec![]);
+        t.hub.db.board(|b| b.c.execute_batch("DROP TABLE task_review_boundaries; PRAGMA user_version = 18;" )).unwrap();
+        drop(t);
+        let restarted = hub_with(Db::open(&path).unwrap(), Config::default());
+        assert_eq!(restarted.review_boundary(&task.id, None, 1).unwrap(), (1, None));
+        assert_eq!(restarted.task(&task.id, None).unwrap().review_history.len(), 1);
+        drop(restarted);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn review_boundary_survives_restart_and_is_isolated_on_reopen() {
+        for mode in [TeamType::Default, TeamType::Independent] {
+            let dir = temp_project(&format!("boundary-{}", mode.as_str()));
+            let path = dir.join("hub.db");
+            let ws = dir.to_str().unwrap();
+            let t = team_for_hub(hub_with(Db::open(&path).unwrap(), Config::default()), ws);
+            set_team_type(&t, mode);
+            let task = t.working("boundary");
+            assert_eq!(t.hub.review_boundary(&task.id, None, 1).unwrap(), (1, None));
+            let boundary = jgt_core::ReviewBoundary { task_id: task.id.clone(), cycle: 1, round: 1,
+                branch: t.hub.config().git.branch_name(&task.key, &task.title), commit_id: "a".repeat(40) };
+            let record = |value: &jgt_core::ReviewBoundary| t.hub.record_review_boundary(&task.id, None, &t.coordinator(), value);
+            assert!(record(&boundary).is_err());
+            t.pass(&task, ReviewDecision::Approved, vec![]);
+            for changed in [
+                jgt_core::ReviewBoundary { task_id: "other".into(), ..boundary.clone() },
+                jgt_core::ReviewBoundary { cycle: 2, ..boundary.clone() },
+                jgt_core::ReviewBoundary { round: 2, ..boundary.clone() },
+                jgt_core::ReviewBoundary { branch: "wrong".into(), ..boundary.clone() },
+                jgt_core::ReviewBoundary { commit_id: "abc".into(), ..boundary.clone() },
+                jgt_core::ReviewBoundary { commit_id: "g".repeat(40), ..boundary.clone() },
+            ] { assert!(record(&changed).is_err()); }
+            record(&boundary).unwrap();
+            record(&boundary).unwrap();
+            assert!(record(&jgt_core::ReviewBoundary { commit_id: "b".repeat(40), ..boundary.clone() }).is_err());
+            let restarted = hub_with(Db::open(&path).unwrap(), Config::default());
+            assert_eq!(restarted.review_boundary(&task.id, None, 1).unwrap(), (1, Some(boundary.clone())));
+            drop(restarted);
+            t.user_move(&task, Done);
+            t.user_move(&task, OnQueue);
+            assert_eq!(t.hub.review_boundary(&task.id, None, 1).unwrap(), (2, None));
+            assert!(record(&boundary).is_err());
+            drop(t);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn three_completed_reviews_pass_with_findings_in_both_modes() {
+        for mode in [TeamType::Default, TeamType::Independent] {
+            let dir = temp_project(&format!("three-review-rule-{}", mode.as_str()));
+            let path = dir.join("hub.db");
+            let ws = dir.to_str().unwrap();
+            let t = team_for_hub(hub_with(Db::open(&path).unwrap(), Config::default()), ws);
+            set_team_type(&t, mode);
+            let task = t.working("three reviews");
+            for round in 1..=3 {
+                let mut second = high();
+                second.problem = "another problem".into();
+                let reviewed = t.pass(&task, ReviewDecision::Changes, vec![critical(), second]);
+                assert_eq!(reviewed.completed_review_rounds, round);
+                if round < 3 {
+                    assert!(conflict(t.mv(&task, Done)).contains("reviewer requested changes"));
+                    assert_eq!(t.hub.tasks(ws, false).unwrap().len(), 1);
+                    t.user_move(&task, Working);
+                }
+            }
+            let reopened_db = hub_with(Db::open(&path).unwrap(), Config::default());
+            assert_eq!(reopened_db.task(&task.id, None).unwrap().completed_review_rounds, 3);
+            drop(reopened_db);
+            t.hub.db.board(|b| b.c.execute_batch(
+                "CREATE TRIGGER reject_follow_up BEFORE INSERT ON tasks WHEN (SELECT COUNT(*) FROM tasks WHERE parent_id = NEW.parent_id) > 0 BEGIN SELECT RAISE(ABORT, 'follow-up failed'); END;"
+            )).unwrap();
+            assert!(t.mv(&task, Done).is_err());
+            assert_eq!(t.get(&task).status, Review);
+            assert_eq!(t.hub.tasks(ws, false).unwrap().len(), 1);
+            t.hub.db.board(|b| b.c.execute_batch("DROP TRIGGER reject_follow_up")).unwrap();
+            let moved = t.mv(&task, Done).unwrap();
+            assert!(moved.status.is_past_review());
+            assert_eq!(moved.review_result.as_ref().unwrap().decision, ReviewDecision::Changes);
+            let issues: Vec<_> = t.hub.tasks(ws, false).unwrap().into_iter()
+                .filter(|issue| issue.parent_id.as_deref() == Some(&task.id)).collect();
+            assert_eq!(issues.len(), 2);
+            for (problem, category, severity) in [("a problem", "security", "true"), ("another problem", "behavior", "high")] {
+                let issue = issues.iter().find(|issue| issue.description.contains(problem)).unwrap();
+                assert_eq!(issue.status, Backlog);
+                for detail in ["src/lib.rs:1", "fix it", category, "critical", severity] {
+                    assert!(issue.description.contains(detail), "missing {detail}");
+                }
+            }
+            let events = t.events(&task);
+            let event = events.iter().rev().find(|e| e.kind == TaskEventKind::Moved).unwrap();
+            assert_eq!(event.meta["review_pass_rule"], "three_completed_reviews");
+            assert_eq!(event.meta["original_review_decision"], "changes");
+            assert_eq!(event.meta["completed_review_rounds"], 3);
+            assert!(t.mv(&moved, moved.status).is_err());
+            assert_eq!(t.hub.tasks(ws, false).unwrap().iter().filter(|i| i.parent_id.as_deref() == Some(&task.id)).count(), 2);
+            let reopened = t.user_move(&moved, OnQueue);
+            assert_eq!(reopened.completed_review_rounds, 0);
+            t.mv(&reopened, Working).unwrap();
+            let first = t.pass(&task, ReviewDecision::Changes, vec![high()]);
+            assert_eq!(first.completed_review_rounds, 1);
+            assert!(conflict(t.mv(&task, Done)).contains("reviewer requested changes"));
+            drop(t);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn completed_review_rounds_count_distinct_results_in_both_modes() {
+        for mode in [TeamType::Default, TeamType::Independent] {
+            let dir = temp_project(&format!("completed-reviews-{}", mode.as_str()));
+            let path = dir.join("hub.db");
+            let ws = dir.to_str().unwrap();
+            let t = team_for_hub(hub_with(Db::open(&path).unwrap(), Config::default()), ws);
+            set_team_type(&t, mode);
+            let task = t.working("reviews");
+            t.mv(&task, Testing).unwrap();
+            t.test(&task, TestStatus::Fail).unwrap();
+            assert_eq!(t.user_move(&task, Working).completed_review_rounds, 0);
+            for expected in 1..=3 {
+                let decision = if expected == 3 { ReviewDecision::Approved } else { ReviewDecision::Changes };
+                let findings = || if expected == 3 { vec![] } else { vec![high()] };
+                let reviewed = t.pass(&task, decision, findings());
+                assert_eq!(reviewed.completed_review_rounds, expected);
+                assert_eq!(reviewed.review_history.len(), expected as usize);
+                let history = reviewed.review_history.clone();
+                let result = reviewed.review_result.unwrap();
+                let retry = t.hub.record_results(&task.id, None, &ResultRequest {
+                    actor: t.coordinator(),
+                    test: None,
+                    review: Some(ReviewResultInput {
+                scope: None,
+                        decision,
+                        worker: result.worker.clone(),
+                        findings: findings(),
+                    }),
+                });
+                assert_eq!(retry.unwrap().review_result, Some(result.clone()));
+                assert_eq!(t.get(&task).completed_review_rounds, expected);
+                assert_eq!(t.get(&task).review_history, history);
+                if expected < 3 { t.user_move(&task, Working); }
+            }
+            let reopened_db = hub_with(Db::open(&path).unwrap(), Config::default());
+            assert_eq!(reopened_db.task(&task.id, None).unwrap().completed_review_rounds, 3);
+            assert_eq!(reopened_db.task(&task.id, None).unwrap().review_history.len(), 3);
+            drop(reopened_db);
+            let done = t.user_move(&task, Done);
+            assert_eq!(done.completed_review_rounds, 3);
+            let reopened = t.user_move(&done, OnQueue);
+            assert_eq!(reopened.completed_review_rounds, 0);
+            assert!(reopened.review_history.is_empty());
+            t.mv(&reopened, Working).unwrap();
+            assert_eq!(t.pass(&reopened, ReviewDecision::Approved, vec![]).completed_review_rounds, 1);
+            drop(t);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn review_retries_preserve_history_and_reject_conflicts_in_both_modes() {
+        use jgt_core::{ReviewScope, ReviewScopeKind};
+        for mode in [TeamType::Default, TeamType::Independent] {
+            let dir = temp_project(&format!("review-retries-{}", mode.as_str()));
+            let path = dir.join("hub.db");
+            let t = team_for_hub(hub_with(Db::open(&path).unwrap(), Config::default()), dir.to_str().unwrap());
+            set_team_type(&t, mode);
+            let task = t.working("review retries");
+            let reviewed = t.pass(&task, ReviewDecision::Changes, vec![high()]);
+            let original = reviewed.review_result.unwrap();
+            let request = |worker: String, decision, findings, scope| ResultRequest {
+                actor: t.coordinator(), test: None,
+                review: Some(ReviewResultInput { worker, decision, findings, scope }),
+            };
+            let retry = || request(original.worker.clone(), ReviewDecision::Changes, vec![high()], None);
+            assert_eq!(t.hub.record_results(&task.id, None, &retry()).unwrap().review_result, Some(original.clone()));
+            let scope = ReviewScope { kind: ReviewScopeKind::Limited, reviewed: "fixes".into(), limitations: "rest".into() };
+            let other = if mode == TeamType::Default {
+                session(&t.hub, "other-reviewer", "reviewer", &t.ws, Some(&t.coord.id)).id
+            } else {
+                t.reviewer.id.clone()
+            };
+            for conflicting in [
+                request(original.worker.clone(), ReviewDecision::Approved, vec![], None),
+                request(original.worker.clone(), ReviewDecision::Changes, vec![high()], Some(scope)),
+                request(other, ReviewDecision::Changes, vec![high()], None),
+            ] {
+                assert!(t.hub.record_results(&task.id, None, &conflicting).is_err());
+            }
+            let current = t.get(&task);
+            assert_eq!(current.review_result, Some(original.clone()));
+            assert_eq!(current.review_history, vec![original.clone()]);
+            assert_eq!(current.completed_review_rounds, 1);
+            let reopened = hub_with(Db::open(&path).unwrap(), Config::default());
+            let persisted = reopened.task(&task.id, None).unwrap();
+            assert_eq!(persisted.review_result, Some(original.clone()));
+            assert_eq!(persisted.review_history, vec![original]);
+            assert_eq!(persisted.completed_review_rounds, 1);
+            drop(reopened);
+            drop(t);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

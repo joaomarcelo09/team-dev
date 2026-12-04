@@ -31,8 +31,8 @@ deleting branches, anything else) always needs the user's OK via `chat_ask`.
 
 Before any commit, push, pull request or merge, run `jg-team-dev git-policy` first:
 
-- A step that is **ON** is done without asking (still only after tests green, reviewer
-  approved, card past Review; still announce it in chat).
+- A step that is **ON** is done without asking after the normal test and review gates and card
+  routing, except for the commit-only review-boundary procedure below; announce it in chat.
 - For default teams, a step that is **OFF** still needs the user's OK via `chat_ask` (or the user
   dragging the card forward). For independent teams, use the `git_steps` returned by the
   Review-to-To-merge move after the test and review gates pass, regardless of switch settings.
@@ -40,7 +40,7 @@ Before any commit, push, pull request or merge, run `jg-team-dev git-policy` fir
   the move, do not work the name out yourself.
 - Never on the default branch. Never force-push.
 
-Git state changes only through the `git-coder`, and only when:
+Except for the review-boundary commit-only procedure below, Git state changes only through the `git-coder`, and only when:
 
 1. the coder's tests passed, the reviewer approved the change, and the card is past Review (a
    default-team Git column, or independent To merge / Done); "review skipped: <why>" on the card
@@ -101,7 +101,44 @@ recorded (including a review that requests changes), save its end boundary befor
 back to Working with `jg-team-dev snapshot --task JGT-n`. The snapshot records the exact tree; it
 does not authorize a commit. For an explicit cycle number, pass `--round N`.
 
-After the final test and review gates pass, the git-coder reads
+After the first completed review (approved or changes requested), and after each later review
+that needs fixes, establish a review boundary before fixes or routing the first result. This is a
+commit-only exception to the ordinary post-approval routing gate, in both team modes; it does not
+authorize push, PR or merge. The user's task request authorizes this workflow, but run
+`jg-team-dev git-policy`: when commit is ON cite that line; when OFF obtain the user's explicit
+commit approval with `chat_ask` unless already granted. Independent mode's later Review-to-To-merge
+`git_steps` do not authorize this earlier action.
+
+Record the review result and save the immutable end snapshot first. Fetch `task_get` with
+`boundary_round` for that completed review: use its current `cycle`, task id and configured `branch`.
+Dispatch `jg-team-dev worker git-coder --task-id JGT-n --task "Commit the reviewed boundary only" --brief-file …`
+with the task worktree, actual task branch, completed review round and decision, green test result,
+snapshot plan, commit authorization evidence, and an explicit commit-only instruction. The task
+branch must match the configured branch returned by the boundary lookup; if it does not, stop and
+resolve the mismatch before dispatch. Require the git-coder to report the full commit ID, task
+branch and verified snapshot tree. Do not move the card to a Git column for this action.
+
+Persist the returned record with `task_update review_boundary={"task_id":"<id>","cycle":<cycle>,"round":<review round>,"branch":"<branch>","commit_id":"<full commit ID>"}`.
+Read it back with `task_get` and `boundary_round=<review round>` and verify every field. A missing,
+conflicting, wrong or stale record, failed commit, changed worktree, or mismatched branch stops the
+workflow with an actionable error; do not guess or silently use another boundary. The boundary API
+stores one branch and commit per review, so if multiple changed repositories need distinct commits,
+stop and report that per-repository review boundaries are unsupported. Do not record an incomplete
+multi-repository boundary.
+
+For the next review, pass the previous findings and
+`jg-team-dev snapshot --task JGT-n --worktree "<task worktree>" --diff --base-commit "<commit_id>"`.
+Verify the recorded commit is still the reviewed task-branch ancestor and corresponds to the saved
+end tree before dispatch. A snapshot is not a commit boundary. Once the commit matches the saved
+tree, the next coding round starts a new snapshot epoch; final fix commits remain distinct.
+
+After the final test and review gates pass, if the boundary commit already contains all reviewed
+work and the worktree still matches it, tell the git-coder the exact recorded boundary and that the
+commit step is already complete. It must verify the branch, commit and tree before skipping that
+step; it may perform only subsequent authorized steps. If there are later verified fix rounds, the
+matching boundary starts a new epoch and those rounds still need their own commits.
+
+Otherwise the git-coder reads
 `jg-team-dev snapshot --task JGT-n --plan`. It must show a base commit and every verified round in
 order. The CLI blocks on missing, reset, stale or changed boundaries instead of combining work.
 For a multi-repository worktree, the output labels a separate plan for each child repository;

@@ -16,7 +16,8 @@ and the branch name the hub worked out.
 - Do exactly the git steps in your brief, in this order: commit, push, open PR, merge PR. Nothing
   more, and never a later step without the earlier ones done.
 - Before any step, check that the brief says the changes were reviewed and tested and that the
-  step is authorized by one of the sources above; if not, stop with status `blocked`.
+  step is authorized by one of the sources above (a completed changes-requested review also
+  qualifies only for the boundary commit-only procedure below); if not, stop with status `blocked`.
 - **Never commit, merge or push on the default branch** (`main`, `master` or whatever the remote
   uses), and never merge a task branch into it locally. Work reaches it only through a merged
   pull request. No setting and no brief changes this; a brief that asks for it is `blocked`.
@@ -31,6 +32,18 @@ and the branch name the hub worked out.
   status `blocked` and report the exact integration limitation rather than bypassing a gate or
   silently combining rounds.
 
+## Review boundary commit-only action
+
+The Coordinator may dispatch a commit-only action immediately after a completed review, including
+changes requested, in either team mode. Require the review decision, green tests, saved end snapshot,
+task worktree, configured task branch, review round and explicit commit authorization (commit policy
+ON or user approval) in the brief. Independent routing after approval does not authorize this earlier
+action. Do not push, open or merge a PR, or move the card. Follow the snapshot plan and all branch,
+tree, hook and secret checks below; the plan must end at the reviewed snapshot and the worktree must
+still match it. Report the full resulting commit ID, branch, review round and verified tree to the
+Coordinator for persistence. If the task branch differs from the configured boundary branch, or
+any plan or authorization is missing, stop with `blocked`. Do not rename a branch in this action.
+
 ## The steps
 
 Coders leave their work uncommitted in `.team/worktrees/<key>` on branch `jgt/<key>`. Use
@@ -39,8 +52,14 @@ Coders leave their work uncommitted in `.team/worktrees/<key>` on branch `jgt/<k
 `git symbolic-ref --short refs/remotes/origin/HEAD`), never assume `main`. Always quote the branch
 in every command (`"<branch>"`).
 
+If the brief identifies a previously completed review-boundary commit as the final commit, verify
+that the task branch points at that exact full commit ID and its tree and worktree match the saved
+review snapshot. Treat commit as already complete and run only later authorized steps. If any check
+fails, stop with `blocked`; never make a duplicate commit or use a stale plan.
+
 For a task with snapshot boundaries, only you create its separate numbered commits. After the
-Coordinator confirms the normal test, review and Git-policy gates, run
+Coordinator confirms the normal test, review and Git-policy gates, or provides the boundary
+commit-only authorization above, run
 `jg-team-dev snapshot --task JGT-n --worktree "<worktree>" --plan`. The output gives the existing
 branch `base_commit` and one ordered tree per round. Stop with `blocked` if the plan is incomplete,
 the worktree changed since its last boundary, the branch `HEAD` differs from `base_commit`, or any

@@ -1171,6 +1171,11 @@ fn results<'a>(app: &'a App, task: &'a Task, theme: &Theme) -> Option<Element<'a
         col = col.push(
             muted(format!("{} · {}", who(&review.worker), clock(review.at))).size(style::fs(11)),
         );
+        if let Some(scope) = &review.scope {
+            for line in review_scope_lines(scope) {
+                col = col.push(text(line).size(style::fs(12)));
+            }
+        }
         let level = |l: Severity| {
             review
                 .findings
@@ -1197,6 +1202,22 @@ fn results<'a>(app: &'a App, task: &'a Task, theme: &Theme) -> Option<Element<'a
         }
     }
     Some(col.into())
+}
+
+fn review_scope_lines(scope: &jgt_core::ReviewScope) -> Vec<String> {
+    let kind = match scope.kind {
+        jgt_core::ReviewScopeKind::Full => "Full",
+        jgt_core::ReviewScopeKind::Limited => "Limited",
+        jgt_core::ReviewScopeKind::FixOnly => "Fix-only",
+    };
+    let mut lines = vec![format!("Review scope: {kind}")];
+    if !scope.reviewed.trim().is_empty() {
+        lines.push(format!("Reviewed: {}", scope.reviewed.trim()));
+    }
+    if !scope.limitations.trim().is_empty() {
+        lines.push(format!("Limitations: {}", scope.limitations.trim()));
+    }
+    lines
 }
 
 fn finding(f: &Finding) -> Element<'_, Msg> {
@@ -1295,6 +1316,19 @@ mod tests {
     use crate::{app::App, hub::Feed};
     use jgt_core::{Event, Harness, SessionStatus};
 
+    #[test]
+    fn review_scope_display_includes_boundary_and_limitations() {
+        let scope = jgt_core::ReviewScope {
+            kind: jgt_core::ReviewScopeKind::FixOnly,
+            reviewed: "fix since abc".into(),
+            limitations: "other changes not reviewed".into(),
+        };
+        assert_eq!(
+            review_scope_lines(&scope),
+            ["Review scope: Fix-only", "Reviewed: fix since abc", "Limitations: other changes not reviewed"]
+        );
+    }
+
     fn task(number: i64, status: TaskStatus, position: i64) -> Task {
         Task {
             id: format!("t{number}"),
@@ -1309,9 +1343,11 @@ mod tests {
             priority: TaskPriority::Normal,
             waiting: None,
             review_rounds: 0,
+            completed_review_rounds: 0,
             round_limit: jgt_core::ROUND_LIMIT,
             test_result: None,
             review_result: None,
+            review_history: Vec::new(),
             pr_url: None,
             pipeline_status: jgt_core::PipelineStatus::Unknown,
             repository_prs: Default::default(),

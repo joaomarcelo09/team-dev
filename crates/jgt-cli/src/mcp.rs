@@ -12,6 +12,7 @@ use jgt_core::{
     api::{
         ActorRequest, AgentMessageRequest, CreateTaskRequest, MessagesResponse, MoveResponse,
         MoveTaskRequest, PatchSessionRequest, PatchTaskRequest, QuestionRequest, ResultRequest,
+        ReviewBoundaryRequest, ReviewBoundaryResponse,
         TaskEventRequest, TaskEventsResponse, TasksResponse, WaitingInput,
     },
     client::encode_query,
@@ -114,6 +115,9 @@ pub struct TaskListArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TaskGetArgs {
+    /// Include the current cycle and boundary for this completed review round.
+    #[serde(default)]
+    pub boundary_round: Option<i64>,
     /// The task key (JGT-12). Default: the task you were started on.
     #[serde(default)]
     pub key: Option<String>,
@@ -167,6 +171,9 @@ pub struct RepositoryPrMetadataArg {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TaskUpdateArgs {
+    /// Record a completed review boundary: task_id, cycle, round, branch, commit_id.
+    #[serde(default)]
+    pub review_boundary: Option<serde_json::Value>,
     /// The task key (JGT-12).
     pub key: String,
     /// The Details: plan, files, what must not change, acceptance criteria (markdown). Never the
@@ -188,6 +195,8 @@ pub struct TaskUpdateArgs {
     /// "category": "security"|"secret"|"performance"|"patterns"|"docs"|"behavior"|null, "location": "…",
     /// "problem": "…", "required_action": "…"}]}. Recorded in Review. Findings severity is blocking|high|medium|low
     /// (critical also accepted); an approved review carries only medium/low findings; "changes" needs a blocking/high (or critical) finding.
+    /// Optional scope: {"kind":"full"|"limited"|"fix_only", "reviewed":"…", "limitations":"…"}.
+    /// Limited and fix-only approvals require nonempty reviewed scope and limitations.
     #[serde(default)]
     pub review_result: Option<serde_json::Value>,
     /// The run folder name (`.team/runs/<run-id>/`).
@@ -752,6 +761,13 @@ impl JgtMcp {
             Err(e) => return tool_error(describe(&e)),
         };
         let mut text = show(&task);
+        if let Some(round) = args.boundary_round {
+            let path = format!("{}&round={round}", task_path(&workspace, &task.id, "/review-boundary"));
+            match self.client.get::<ReviewBoundaryResponse>(&path).await {
+                Ok(boundary) => text.push_str(&format!("\n## Review boundary\n{}\n", serde_json::to_string(&boundary).unwrap_or_default())),
+                Err(e) => return tool_error(describe(&e)),
+            }
+        }
         if let Ok(r) = self
             .client
             .get::<TaskEventsResponse>(&task_path(&workspace, &task.id, "/events"))
@@ -782,6 +798,20 @@ impl JgtMcp {
             Err(e) => return tool_error(e),
         };
         let mut task = None;
+        if let Some(value) = args.review_boundary {
+            let boundary: jgt_core::ReviewBoundary = match serde_json::from_value(value) {
+                Ok(boundary) => boundary,
+                Err(e) => return tool_error(format!("review_boundary: {e}")),
+            };
+            let req = ReviewBoundaryRequest { actor: actor.clone(), boundary };
+            if let Err(e) = self.client.post::<_, ReviewBoundaryResponse>(&task_path(&workspace, &args.key, "/review-boundary"), &req).await {
+                return tool_error(describe(&e));
+            }
+            match self.client.get::<Task>(&task_path(&workspace, &args.key, "")).await {
+                Ok(t) => task = Some(t),
+                Err(e) => return tool_error(describe(&e)),
+            }
+        }
         let mut req = PatchTaskRequest::new(actor.clone());
         req.details = args.details;
         req.run_id = args.run_id;
@@ -1052,6 +1082,23 @@ fn review_skipped<'a>(task: &Task, events: &'a [jgt_core::TaskEvent]) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_boundary_is_exposed_in_task_schemas() {
+        let tools = JgtMcp::tool_router().list_all();
+        for (name, field) in [("task_get", "boundary_round"), ("task_update", "review_boundary")] {
+            let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+            assert!(tool.input_schema.get("properties").unwrap().get(field).is_some());
+        }
+    }
+
+    #[test]
+    fn review_scope_survives_mcp_result_serialization() {
+        let value = serde_json::json!({"decision":"approved", "worker":"reviewer", "findings":[],
+            "scope":{"kind":"fix_only", "reviewed":"fix since abc", "limitations":"rest not reviewed"}});
+        let input: jgt_core::api::ReviewResultInput = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(input).unwrap(), value);
+    }
 
     #[test]
     fn the_board_tools_are_listed() {

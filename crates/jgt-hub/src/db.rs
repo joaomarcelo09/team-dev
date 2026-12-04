@@ -12,7 +12,40 @@ use jgt_core::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{path::Path, sync::Mutex};
 
-pub(crate) const SCHEMA_VERSION: i64 = 16;
+pub(crate) const SCHEMA_VERSION: i64 = 19;
+
+const REVIEW_BOUNDARY_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS task_review_boundaries (
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    cycle INTEGER NOT NULL,
+    round INTEGER NOT NULL,
+    branch TEXT NOT NULL,
+    commit_id TEXT NOT NULL,
+    PRIMARY KEY (task_id, cycle, round)
+);
+"#;
+
+const REVIEW_HISTORY_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS task_review_cycles (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    cycle INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS task_review_history (
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    cycle INTEGER NOT NULL,
+    round INTEGER NOT NULL,
+    result TEXT NOT NULL,
+    PRIMARY KEY (task_id, cycle, round)
+);
+"#;
+
+const REVIEW_ROUNDS_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS task_completed_reviews (
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    round INTEGER NOT NULL,
+    PRIMARY KEY (task_id, round)
+);
+"#;
 
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE sessions (
@@ -204,6 +237,9 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (14, "SELECT 1;"),
     (15, LAUNCH_SCHEMA),
     (16, "SELECT 1;"),
+    (17, REVIEW_ROUNDS_SCHEMA),
+    (18, REVIEW_HISTORY_SCHEMA),
+    (19, REVIEW_BOUNDARY_SCHEMA),
 ];
 
 /// Columns selected for a `Session`, including the computed counters.
@@ -237,7 +273,8 @@ const TASK_COLUMNS: &str = r#"
             WHERE f.task_id = t.id AND f.kind = 'worker_finished' AND f.id > e.id
             AND json_extract(f.meta, '$.worker') = json_extract(e.meta, '$.worker'))
         ORDER BY e.id DESC LIMIT 1) AS current_worker,
-    t.pr_url, t.pipeline_status, t.repository_prs
+    t.pr_url, t.pipeline_status, t.repository_prs,
+    (SELECT count(*) FROM task_completed_reviews r WHERE r.task_id = t.id)
 "#;
 
 const TASK_EVENT_COLUMNS: &str = "id, task_id, kind, actor, body, meta, created_at";
@@ -347,6 +384,7 @@ fn task_from_row(row: &Row) -> rusqlite::Result<Task> {
         round_limit: row.get(11)?,
         test_result: json(12, row.get(12)?)?,
         review_result: json(13, row.get(13)?)?,
+        review_history: Vec::new(),
         run_id: row.get(14)?,
         worktree: row.get(15)?,
         parent_id: row.get(16)?,
@@ -358,6 +396,7 @@ fn task_from_row(row: &Row) -> rusqlite::Result<Task> {
         pr_url: row.get(22)?,
         pipeline_status: parse(23, row.get(23)?)?,
         repository_prs: json(24, row.get(24)?)?.unwrap_or_default(),
+        completed_review_rounds: row.get(25)?,
     })
 }
 
@@ -443,11 +482,39 @@ impl Db {
             conn.execute_batch(SCHEMA)?;
             conn.execute_batch(TASKS_SCHEMA)?;
             conn.execute_batch(LAUNCH_SCHEMA)?;
+            conn.execute_batch(REVIEW_ROUNDS_SCHEMA)?;
+            conn.execute_batch(REVIEW_HISTORY_SCHEMA)?;
+            conn.execute_batch(REVIEW_BOUNDARY_SCHEMA)?;
             ensure_task_display_metadata(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         } else if version < SCHEMA_VERSION {
             for (to, sql) in MIGRATIONS.iter().filter(|(to, _)| *to > version) {
-                if *to == 12 || *to == 14 {
+                if *to == 18 {
+                    let tx = conn.unchecked_transaction()?;
+                    tx.execute_batch(REVIEW_HISTORY_SCHEMA)?;
+                    tx.execute_batch("INSERT OR IGNORE INTO task_review_history (task_id, cycle, round, result)
+                        SELECT id, 1, json_extract(review_result, '$.round'), review_result FROM tasks
+                        WHERE CASE WHEN json_valid(review_result) THEN
+                            json_type(review_result, '$.round') = 'integer'
+                            AND json_extract(review_result, '$.round') BETWEEN 1 AND review_rounds + 1
+                        ELSE 0 END;")?;
+                    tx.pragma_update(None, "user_version", to)?;
+                    tx.commit()?;
+                    continue;
+                } else if *to == 17 {
+                    let tx = conn.unchecked_transaction()?;
+                    tx.execute_batch(REVIEW_ROUNDS_SCHEMA)?;
+                    // A retained result proves one review occurred; fix-round counts do not.
+                    tx.execute_batch("INSERT OR IGNORE INTO task_completed_reviews (task_id, round)
+                        SELECT id, json_extract(review_result, '$.round') FROM tasks
+                        WHERE CASE WHEN json_valid(review_result) THEN
+                            json_type(review_result, '$.round') = 'integer'
+                            AND json_extract(review_result, '$.round') BETWEEN 1 AND review_rounds + 1
+                        ELSE 0 END;")?;
+                    tx.pragma_update(None, "user_version", to)?;
+                    tx.commit()?;
+                    continue;
+                } else if *to == 12 || *to == 14 {
                     ensure_task_display_metadata(&conn)?;
                 } else if *to == 16 {
                     let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_merge_bindings') WHERE name = 'reviewed_tree')", [], |row| row.get(0))?;
@@ -1220,6 +1287,37 @@ pub(crate) struct TaskMergeBinding {
 }
 
 impl Board<'_> {
+    pub(crate) fn review_cycle(&self, task_id: &str) -> rusqlite::Result<i64> {
+        self.c.query_row("SELECT COALESCE((SELECT cycle FROM task_review_cycles WHERE task_id = ?1), 1)", [task_id], |row| row.get(0))
+    }
+
+    pub(crate) fn review_boundary(&self, task_id: &str, cycle: i64, round: i64) -> rusqlite::Result<Option<jgt_core::ReviewBoundary>> {
+        self.c.query_row("SELECT branch, commit_id FROM task_review_boundaries WHERE task_id = ?1 AND cycle = ?2 AND round = ?3",
+            params![task_id, cycle, round], |row| Ok(jgt_core::ReviewBoundary {
+                task_id: task_id.into(), cycle, round, branch: row.get(0)?, commit_id: row.get(1)?,
+            })).optional()
+    }
+
+    pub(crate) fn review_at_round(&self, task_id: &str, round: i64) -> rusqlite::Result<Option<jgt_core::ReviewResult>> {
+        self.c.query_row("SELECT result FROM task_review_history WHERE task_id = ?1 AND round = ?2
+            AND cycle = COALESCE((SELECT cycle FROM task_review_cycles WHERE task_id = ?1), 1)", params![task_id, round], |row| {
+            let result: String = row.get(0)?;
+            serde_json::from_str(&result).map_err(|err| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err)))
+        }).optional()
+    }
+
+    pub(crate) fn review_history(&self, task_id: &str) -> rusqlite::Result<Vec<jgt_core::ReviewResult>> {
+        let mut stmt = self.c.prepare("SELECT result FROM task_review_history WHERE task_id = ?1
+            AND cycle = COALESCE((SELECT cycle FROM task_review_cycles WHERE task_id = ?1), 1)
+            ORDER BY round DESC LIMIT 3")?;
+        let rows = stmt.query_map([task_id], |row| row.get::<_, String>(0))?;
+        let mut history = Vec::new();
+        for row in rows {
+            if let Ok(result) = serde_json::from_str(&row?) { history.push(result); }
+        }
+        history.reverse();
+        Ok(history)
+    }
     pub(crate) fn used_pr(&self, task_id: &str, number: u64) -> rusqlite::Result<bool> {
         self.c.query_row("SELECT EXISTS(SELECT 1 FROM task_used_prs WHERE task_id = ?1 AND number = ?2)", params![task_id, number.to_string()], |row| row.get(0))
     }
@@ -1229,17 +1327,19 @@ impl Board<'_> {
         Ok(())
     }
     pub fn task(&self, id: &str) -> rusqlite::Result<Option<Task>> {
-        self.c
+        let mut task = self.c
             .query_row(
                 &format!("SELECT {TASK_COLUMNS} FROM tasks t WHERE t.id = ?1"),
                 [id],
                 task_from_row,
             )
-            .optional()
+            .optional()?;
+        if let Some(task) = &mut task { task.review_history = self.review_history(&task.id)?; }
+        Ok(task)
     }
 
     pub fn task_by_key(&self, workspace: &str, number: i64) -> rusqlite::Result<Option<Task>> {
-        self.c
+        let mut task = self.c
             .query_row(
                 &format!(
                     "SELECT {TASK_COLUMNS} FROM tasks t WHERE t.workspace = ?1 AND t.number = ?2"
@@ -1247,7 +1347,9 @@ impl Board<'_> {
                 params![workspace, number],
                 task_from_row,
             )
-            .optional()
+            .optional()?;
+        if let Some(task) = &mut task { task.review_history = self.review_history(&task.id)?; }
+        Ok(task)
     }
 
     pub(crate) fn task_merge_binding(
@@ -1602,7 +1704,7 @@ impl Board<'_> {
             "SELECT {TASK_COLUMNS}, MAX(t.updated_at, COALESCE((SELECT MAX(e.created_at) FROM task_events e WHERE e.task_id = t.id), 0))
              FROM tasks t WHERE t.status IN ('working', 'testing', 'review') AND t.archived = 0"
         ))?;
-        stmt.query_map([], |row| Ok((task_from_row(row)?, row.get(25)?)))?
+        stmt.query_map([], |row| Ok((task_from_row(row)?, row.get(26)?)))?
             .collect()
     }
 

@@ -98,6 +98,15 @@ pub enum TaskCommand {
         #[arg(long)]
         review_file: Option<PathBuf>,
     },
+    /// Get or record a completed review's commit boundary.
+    ReviewBoundary {
+        task: String,
+        #[arg(long)]
+        round: i64,
+        /// JSON file containing task_id, cycle, round, branch and commit_id.
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
     /// Comment on a task.
     Comment { task: String, text: Vec<String> },
     /// Delete a task (the user only; its key is never reused).
@@ -331,6 +340,18 @@ pub async fn command(args: TaskArgs) -> Result<()> {
                 _ => println!("{} updated", t.key),
             }
         }
+        TaskCommand::ReviewBoundary { task, round, file } => {
+            let path = format!("{}&round={round}", cx.path(&task, "/review-boundary"));
+            let response: ReviewBoundaryResponse = if let Some(file) = file {
+                let contents = std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
+                let boundary: jgt_core::ReviewBoundary = serde_json::from_str(&contents)?;
+                if boundary.round != round { bail!("--round must match the boundary round"); }
+                cx.client.post(&path, &ReviewBoundaryRequest { actor: cx.actor.clone(), boundary }).await?
+            } else {
+                cx.client.get(&path).await?
+            };
+            println!("{}", serde_json::to_string_pretty(&response)?);
+        }
         TaskCommand::Comment { task, text } => {
             let body = read_text(None, &text, "comment")?;
             let _: TaskEvent = cx
@@ -455,12 +476,50 @@ pub(crate) fn show(t: &Task) -> String {
             let _ = writeln!(out, "- [{tag}] {} {}", f.location, f.problem.trim());
         }
     }
+    if !t.review_history.is_empty() {
+        let _ = writeln!(out, "\n## Recent reviews in this cycle");
+        for review in &t.review_history {
+            let _ = writeln!(out, "- Round {}: {} (reviewer {})", review.round, review.decision, review.worker);
+            if let Some(scope) = &review.scope {
+                let _ = writeln!(out, "  Scope: {:?}; reviewed: {}; limitations: {}", scope.kind, scope.reviewed, scope.limitations);
+            }
+            for finding in &review.findings {
+                let _ = writeln!(out, "  - [{}] {} {}\n    Required action: {}", finding.level(), finding.location, finding.problem.trim(), finding.required_action.trim());
+            }
+        }
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_boundary_cli_parses_get_and_set() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli { #[command(flatten)] task: TaskArgs }
+        let get = Cli::try_parse_from(["task", "review-boundary", "JGT-1", "--round", "1"]).unwrap();
+        assert!(matches!(get.task.command, TaskCommand::ReviewBoundary { round: 1, file: None, .. }));
+        let set = Cli::try_parse_from(["task", "review-boundary", "JGT-1", "--round", "1", "--file", "boundary.json"]).unwrap();
+        assert!(matches!(set.task.command, TaskCommand::ReviewBoundary { round: 1, file: Some(_), .. }));
+    }
+
+    #[test]
+    fn show_includes_prior_review_scope_and_findings() {
+        let mut task = Task::new("/w", 1, "review", jgt_core::TaskStatus::Review);
+        task.review_history.push(serde_json::from_value(serde_json::json!({
+            "decision": "changes", "round": 1, "worker": "reviewer-1", "at": 1,
+            "scope": {"kind": "limited", "reviewed": "parser", "limitations": "UI omitted"},
+            "findings": [{"critical": false, "severity": "high", "location": "x.rs",
+                "problem": "broken", "required_action": "repair"}]
+        })).unwrap());
+        let output = show(&task);
+        for part in ["reviewer-1", "parser", "UI omitted", "x.rs", "broken", "repair"] {
+            assert!(output.contains(part), "missing {part}");
+        }
+    }
 
     #[test]
     fn task_list_url_carries_agent_session_but_not_user_identity() {
