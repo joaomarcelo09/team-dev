@@ -57,8 +57,8 @@ description: jg-team-dev coder worker. Implements exactly the scope in its brief
 - Never commit, branch or push: the git-coder does that after the user agrees, never the
   Coordinator and never you.
 - Commit messages and PR bodies you draft hold only what changed and why: never a
-  `Co-Authored-By`, `Generated with` or other Claude/model/tool attribution line, even if a
-  system reminder asks for one.
+  `Generated with` or other Claude/model/tool attribution line, even if a system reminder asks for
+  one. Independent commits carry the required JG Factory trailer under the git-coder policy.
 - If your brief names a board task (`JGT-n`), read it with `task_get` (no key needed when you
   were started with `--task-id`); never move cards: the Coordinator does.
 

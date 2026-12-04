@@ -1774,6 +1774,9 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             assert!(text.starts_with(&format!("---\nname: {skill}\n")), "{text}");
         }
+        let git_coder = std::fs::read_to_string(dir.join("skills/git-coder/SKILL.md")).unwrap();
+        assert!(git_coder.contains("[independent_git_author]"));
+        assert!(git_coder.contains("Co-authored-by: JG Factory <jgfactory@factory.com>"));
         let coder = std::fs::read_to_string(dir.join("skills/coder/SKILL.md")).unwrap();
         assert_eq!(coder, include_str!("../../../skills/coder/SKILL.md"));
         assert!(coder.contains("Do not add comments to code."));

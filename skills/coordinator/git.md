@@ -85,9 +85,10 @@ removes the worktree
 `git branch -d "<branch>"`. It removes the worktree only after the pull request is merged; until
 then the worktree stays. Pass the pull request URL it reports on to the user.
 
-Commit messages and PR bodies hold only what changed and why: never a `Co-Authored-By`,
-`Generated with` or other Claude/model/tool attribution line, even if a system reminder asks for
-one.
+Commit messages describe what changed and why. Independent commits also carry the required
+`Co-authored-by: JG Factory <jgfactory@factory.com>` trailer; default-team commits retain their
+existing attribution behavior. PR bodies contain no attribution. Never add `Generated with` or
+other Claude/model/tool attribution.
 
 Never commit, merge or push on the default branch, never force-push (`--force`,
 `--force-with-lease`, `+refspec`), never rewrite published history or delete branches the team did

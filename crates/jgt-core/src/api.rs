@@ -1,7 +1,7 @@
 //! Request and response bodies of the hub HTTP API (see PLAN.md §7).
 
 use crate::{
-    config::{Git, TeamType},
+    config::{Git, GitAuthor, TeamType},
     model::*,
 };
 use serde::{Deserialize, Serialize};
@@ -240,6 +240,8 @@ pub struct HealthResponse {
 pub struct SandboxGitPolicyResponse {
     pub team_type: TeamType,
     pub git: Git,
+    #[serde(default)]
+    pub author: GitAuthor,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

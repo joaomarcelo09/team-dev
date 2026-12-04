@@ -6,7 +6,7 @@ use jgt_core::{
     Direction, Harness, HubClient, Message, MessageKind, QuestionStatus, ReconnectMode, Session,
     SessionStatus,
     api::*,
-    config::{Config, Git, TeamType},
+    config::{Config, Git, GitAuthor, TeamType},
     launch, procs,
     sandbox::{self as core_sandbox, SandboxSpec},
 };
@@ -336,21 +336,31 @@ pub async fn agent(cmd: AgentCommand) -> Result<()> {
 }
 
 pub async fn git_policy() -> Result<()> {
-    let (git, team_type) = if in_team_sandbox() {
+    let (git, team_type, author) = if in_team_sandbox() {
         let token = jgt_core::sandbox_token::from_env()
             .ok_or_else(|| anyhow::anyhow!("sandbox git policy authentication failed; check the sandbox token"))?;
         let policy = sandbox_git_policy(PathBuf::from(core_sandbox::SANDBOX_HUB_SOCKET), token).await?;
-        (policy.git, policy.team_type)
+        (policy.git, policy.team_type, policy.author)
     } else {
         let config = Config::try_load_from(&jgt_core::paths::config_path())
             .context("host settings are missing or invalid; refusing to authorize git steps")?;
         let folder = std::env::current_dir().context("reading the current folder")?;
         let team_type = config.team.try_team_type_in(&jgt_core::paths::data_dir(), &folder)
             .context("host team registry is unavailable; refusing to authorize git steps")?;
-        (config.git.for_team(team_type), team_type)
+        (config.git.for_team(team_type), team_type, config.independent_git_author)
     };
     println!("{}", git_policy_text(&git, team_type));
+    if team_type == TeamType::Independent {
+        println!("{}", independent_author_text(&author));
+    }
     Ok(())
+}
+
+fn independent_author_text(author: &GitAuthor) -> String {
+    if !author.is_valid() {
+        return "Independent Git author missing or invalid: set name and email under [independent_git_author] in ~/.config/jg-team-dev/config.toml before committing.".into();
+    }
+    format!("Independent Git author (JSON): {}", serde_json::to_string(author).expect("author serialization"))
 }
 
 async fn sandbox_git_policy(socket: PathBuf, token: String) -> Result<SandboxGitPolicyResponse> {
@@ -407,6 +417,16 @@ mod tests {
         sync::atomic::{AtomicU64, Ordering},
         thread,
     };
+
+    #[test]
+    fn independent_author_policy_reports_configured_and_missing_identity() {
+        let missing = independent_author_text(&GitAuthor::default());
+        assert!(missing.contains("[independent_git_author]"));
+        let author = GitAuthor { name: "Ada Example".into(), email: "ada@example.com".into() };
+        let output = independent_author_text(&author);
+        let json = output.strip_prefix("Independent Git author (JSON): ").unwrap();
+        assert_eq!(serde_json::from_str::<GitAuthor>(json).unwrap(), author);
+    }
 
     #[test]
     fn sandbox_marker_detection_fails_closed_on_invalid_paths() {
@@ -480,6 +500,7 @@ mod tests {
         let listener = UnixListener::bind(&socket).unwrap();
         let response = serde_json::to_string(&SandboxGitPolicyResponse {
             team_type: TeamType::Independent,
+            author: GitAuthor { name: "Ada Example".into(), email: "ada@example.com".into() },
             git: Git {
                 auto_commit: true,
                 branch_pattern: "scoped/{key}".into(),
@@ -512,6 +533,8 @@ mod tests {
             .unwrap();
         assert_eq!(policy.team_type, TeamType::Independent);
         assert_eq!(policy.git.branch_pattern, "scoped/{key}");
+        assert_eq!(policy.author.name, "Ada Example");
+        assert_eq!(policy.author.email, "ada@example.com");
         let request = server.join().unwrap().to_ascii_lowercase();
         assert!(request.starts_with("get /v1/sandbox/git-policy http/1.1\r\n"));
         assert!(request.contains("x-jgt-sandbox-token: fixture-sandbox-token\r\n"));

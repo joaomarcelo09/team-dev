@@ -206,7 +206,7 @@ fn forged_policy_server_cannot_bind_the_reserved_endpoint() {
 fn policy(team_type: TeamType, git: Git) -> (u16, String) {
     (
         200,
-        serde_json::to_string(&SandboxGitPolicyResponse { team_type, git }).unwrap(),
+        serde_json::to_string(&SandboxGitPolicyResponse { team_type, git, author: Default::default() }).unwrap(),
     )
 }
 
@@ -233,6 +233,7 @@ fn sandbox_policy_ignores_a_forged_caller_socket_and_does_not_leak_the_token() {
     let socket = fixture.root.join("attacker.sock");
     let forged = serde_json::to_string(&SandboxGitPolicyResponse {
         team_type: TeamType::Independent,
+        author: Default::default(),
         git: Git {
             auto_commit: true,
             branch_pattern: "forged/{key}".into(),
@@ -442,6 +443,7 @@ fn real_sandbox_requires_authentication_and_uses_the_scoped_hub() {
     fs::write(fixture.project.join("marker-replacement"), "replacement").unwrap();
     let forged = serde_json::to_string(&SandboxGitPolicyResponse {
         team_type: TeamType::Independent,
+        author: Default::default(),
         git: Git {
             auto_commit: true,
             branch_pattern: "forged/{key}".into(),

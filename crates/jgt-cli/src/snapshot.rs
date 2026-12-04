@@ -1074,6 +1074,22 @@ mod tests {
     }
 
     #[test]
+    fn independent_author_and_trailer_survive_separate_round_commits() {
+        let dir = repo("author-rounds");
+        for (number, subject) in [(1, "feat(app): initial"), (2, "fix(app): round 2 - review"), (3, "fix(app): round 3 - ci")] {
+            std::fs::write(dir.join("file"), number.to_string()).unwrap();
+            sh(&dir, &["add", "file"]);
+            sh(&dir, &["commit", "-q", "--author=Ada Example <ada@example.com>", "-m", subject, "-m", "Co-authored-by: JG Factory <jgfactory@factory.com>"]);
+        }
+        for revision in ["HEAD", "HEAD~1", "HEAD~2"] {
+            assert_eq!(git(&dir, None, &["show", "-s", "--format=%an <%ae>", revision]).unwrap().trim(), "Ada Example <ada@example.com>");
+            assert_eq!(git(&dir, None, &["show", "-s", "--format=%(trailers:key=Co-authored-by)", revision]).unwrap().trim(), "Co-authored-by: JG Factory <jgfactory@factory.com>");
+        }
+        assert_eq!(git(&dir, None, &["rev-list", "--count", "HEAD"]).unwrap().trim(), "3");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn git_coder_copies_match_and_forbid_silent_squash() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let primary = std::fs::read_to_string(root.join("skills/git-coder/SKILL.md")).unwrap();

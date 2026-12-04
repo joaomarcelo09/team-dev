@@ -211,6 +211,10 @@ auto_push = false          # push the task branch to the remote without asking (
 auto_open_pr = false       # open a pull request for the pushed branch (default: false)
 auto_merge_pr = false      # merge the pull request once its checks pass (default: false)
 
+[independent_git_author]
+name = "Your Name"
+email = "you@example.com"
+
 [commands]
 # opencode = "/path/to/opencode"   # when it is not on PATH (e.g. an nvm install)
 # antigravity = "/path/to/agy"
@@ -240,7 +244,10 @@ setting. Opening and merging pull requests needs a git remote and the GitHub CLI
 in. Inspect the live policy at any time with `jg-team-dev git-policy`: it prints the four
 switches, the branch pattern and the "never" line. In an independent team (sandbox on) all four
 switches are ON whatever `[git]` says (the branch pattern is kept), and the Board routes its cards
-the same way.
+the same way. Set `[independent_git_author]` in the host config to the intended Git author name
+and email before an independent team commits. Missing or invalid values block commits with guidance.
+Each independent commit also includes the `Co-authored-by: JG Factory <jgfactory@factory.com>`
+trailer. Default teams continue to use their normal Git identity and attribution.
 
 Older configs migrate on load: `auto_merge = true` becomes `auto_open_pr = true` (which now talks
 to GitHub) unless `auto_open_pr` is already set, and the old main-branch switch is read and dropped; the

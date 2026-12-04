@@ -381,14 +381,14 @@ impl Hub {
         else {
             return Ok(None);
         };
-        let git = match Config::try_load_from(&self.config_path) {
+        let config = match Config::try_load_from(&self.config_path) {
             Ok(config) => {
                 if mark_settings_initialized(&self.data_dir).is_err() {
                     self.config_seen.store(true, Ordering::Relaxed);
                     return Err(host_settings_policy_error());
                 }
                 self.config_seen.store(true, Ordering::Relaxed);
-                config.git
+                config
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound
                 && !self.config_seen.load(Ordering::Relaxed)
@@ -397,7 +397,7 @@ impl Hub {
                 match Config::try_create_default_if_missing(&self.config_path) {
                     Ok(config) if mark_settings_initialized(&self.data_dir).is_ok() => {
                         self.config_seen.store(true, Ordering::Relaxed);
-                        config.git
+                        config
                     }
                     _ => {
                         self.config_seen.store(true, Ordering::Relaxed);
@@ -412,7 +412,7 @@ impl Hub {
                 return Err(host_settings_policy_error());
             }
         };
-        Ok(Some(SandboxGitPolicyResponse { team_type, git: git.for_team(team_type) }))
+        Ok(Some(SandboxGitPolicyResponse { team_type, git: config.git.for_team(team_type), author: if team_type == jgt_core::config::TeamType::Independent { config.independent_git_author } else { Default::default() } }))
     }
 
     /// The host-side data folder: team registry and sandbox tokens.

@@ -359,6 +359,8 @@ async fn the_sandbox_git_policy_is_authorized_scoped_and_live() {
     config.git.auto_open_pr = true;
     config.git.auto_merge_pr = false;
     let configured_git = config.git.clone();
+    config.independent_git_author.name = "Ada Example".into();
+    config.independent_git_author.email = "ada@example.com".into();
     std::fs::write(data_dir.join("config.toml"), toml::to_string(&config).unwrap()).unwrap();
 
     let independent_project = data_dir.join("independent-project");
@@ -402,6 +404,7 @@ async fn the_sandbox_git_policy_is_authorized_scoped_and_live() {
         .await
         .unwrap();
     assert_eq!(independent_policy.team_type, TeamType::Independent);
+    assert_eq!(independent_policy.author, config.independent_git_author);
     assert_eq!(independent_policy.git.branch_pattern, configured_git.branch_pattern);
     assert!(independent_policy.git.auto_commit);
     assert!(independent_policy.git.auto_push);
@@ -414,6 +417,7 @@ async fn the_sandbox_git_policy_is_authorized_scoped_and_live() {
         .await
         .unwrap();
     assert_eq!(default_policy.team_type, TeamType::Default);
+    assert!(!default_policy.author.is_valid());
     assert_eq!(default_policy.git, configured_git);
 
     // A request arriving on the ordinary host socket has no sandbox origin and cannot read policy.
