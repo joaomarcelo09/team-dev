@@ -387,28 +387,41 @@ impl Team {
     /// The team type for `folder`, from the host-side registry. A project with no registry entry
     /// adopts its project root's `[team] type` once when that type is `independent` (the one-time
     /// migration for teams created before the registry); after that the project config cannot
-    /// change the type (the sandbox can write it).
+    /// change the type (the sandbox can write it). Registry errors fail closed to independent.
     pub fn team_type(&self, folder: &Path) -> TeamType {
-        self.team_type_in(&crate::paths::data_dir(), folder)
+        match self.try_team_type(folder) {
+            Ok(team_type) => team_type,
+            Err(error) => {
+                eprintln!("jg-team-dev: could not resolve the team type for {}: {error}", folder.display());
+                TeamType::Independent
+            }
+        }
     }
 
     /// [`team_type`](Self::team_type) with the data directory passed in, so tests never read or
     /// write the host's team registry.
     pub fn team_type_in(&self, data_dir: &Path, folder: &Path) -> TeamType {
-        let project = crate::registry::project_root(data_dir, folder);
-        if let Some(team_type) = crate::registry::team_type(data_dir, &project) {
-            return team_type;
+        match self.try_team_type_in(data_dir, folder) {
+            Ok(team_type) => team_type,
+            Err(error) => {
+                eprintln!("jg-team-dev: could not resolve the team type for {}: {error}", folder.display());
+                TeamType::Independent
+            }
         }
-        // One-time migration for a team created before the registry existed: only an independent
-        // project is adopted. A default project is recorded when the host starts it
-        // (`register`), so a workspace name an agent can influence cannot add a project here.
-        let team_type = project_type(&project);
-        if team_type == TeamType::Independent
-            && let Err(error) = crate::registry::set_team_type(data_dir, &project, team_type)
-        {
-            eprintln!("jg-team-dev: could not record the team type for {}: {error}", project.display());
-        }
-        team_type
+    }
+
+    /// Resolves the host-side type and returns registry failures to launch callers so they can
+    /// stop before starting an agent.
+    pub fn try_team_type(&self, folder: &Path) -> std::io::Result<TeamType> {
+        self.try_team_type_in(&crate::paths::data_dir(), folder)
+    }
+
+    /// [`try_team_type`](Self::try_team_type) with a private data directory for tests.
+    pub fn try_team_type_in(&self, data_dir: &Path, folder: &Path) -> std::io::Result<TeamType> {
+        // One-time migration for a team created before the registry existed. The initialized
+        // marker distinguishes a fresh host from a lost registry. Ownership and migration happen
+        // under the same registry lock so a nested default cannot race an independent parent.
+        crate::registry::resolve_team_type_for_path(data_dir, folder, project_type)
     }
 
     /// Records `folder`'s team type on the host when it has no registry entry. The host calls
@@ -419,13 +432,7 @@ impl Team {
 
     /// [`register`](Self::register) with the data directory passed in.
     pub fn register_in(&self, data_dir: &Path, folder: &Path) -> std::io::Result<TeamType> {
-        let project = crate::registry::project_root(data_dir, folder);
-        if let Some(team_type) = crate::registry::team_type(data_dir, &project) {
-            return Ok(team_type);
-        }
-        let team_type = project_type(&project);
-        crate::registry::set_team_type(data_dir, &project, team_type)?;
-        Ok(team_type)
+        crate::registry::register_team_type_for_path(data_dir, folder, project_type)
     }
 
     /// Writes `team_type` to the host registry, and to the project config for display.
@@ -436,8 +443,8 @@ impl Team {
     /// [`set_team_type`](Self::set_team_type) with the data directory passed in, so tests never
     /// write the host's team registry.
     pub fn set_team_type_in(&self, data_dir: &Path, folder: &Path, team_type: TeamType) -> std::io::Result<()> {
-        let project = crate::registry::project_root(data_dir, folder);
-        crate::registry::set_team_type(data_dir, &project, team_type)?;
+        let project =
+            crate::registry::set_team_type_for_path(data_dir, folder, team_type, project_type)?;
         // The project config is only a display copy now. Its write cannot change the sandbox
         // decision, so a read-only project folder does not fail the switch.
         if let Err(error) = write_project_type(&project, team_type) {
@@ -805,6 +812,22 @@ impl Default for GitCaps {
 }
 
 impl Git {
+    /// The switches a team of `team_type` works with: an independent team (sandbox on) does every
+    /// git step on its own, whatever `[git]` says; its branch pattern is kept. A default team uses
+    /// `[git]` as it is.
+    pub fn for_team(&self, team_type: TeamType) -> Git {
+        match team_type {
+            TeamType::Independent => Git {
+                auto_commit: true,
+                branch_pattern: self.branch_pattern.clone(),
+                auto_push: true,
+                auto_open_pr: true,
+                auto_merge_pr: true,
+            },
+            TeamType::Default => self.clone(),
+        }
+    }
+
     /// Whether the team does the step of the git column `status` on its own.
     pub fn switch(&self, status: TaskStatus) -> bool {
         match status {
@@ -985,6 +1008,79 @@ impl Config {
         Self::load_from(&crate::paths::config_path())
     }
 
+    /// Reads persisted settings without following symlinks or replacing unreadable or invalid data with defaults.
+    pub fn try_load_from(path: &Path) -> std::io::Result<Config> {
+        use std::io::Read;
+
+        let metadata = std::fs::symlink_metadata(path)?;
+        if !metadata.file_type().is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "settings are not a regular file"));
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "settings are not a regular file"));
+        }
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        let value: toml::Value = toml::from_str(&text).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let git = value.get("git").and_then(toml::Value::as_table).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "settings are missing the git policy"))?;
+        for name in ["auto_commit", "auto_push", "auto_open_pr", "auto_merge_pr"] {
+            if git.get(name).and_then(toml::Value::as_bool).is_none() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("settings have an incomplete git policy: {name}")));
+            }
+        }
+        toml::from_str(&text).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    }
+
+    /// Persists defaults only when no settings file exists, without replacing a concurrent writer.
+    pub fn try_create_default_if_missing(path: &Path) -> std::io::Result<Config> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let config = Config::default();
+        let text = toml::to_string_pretty(&config).map_err(std::io::Error::other)?;
+        let mut temp_path = path.as_os_str().to_os_string();
+        temp_path.push(format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let temp_path = PathBuf::from(temp_path);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let result = (|| {
+            let mut file = options.open(&temp_path)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            match std::fs::hard_link(&temp_path, path) {
+                Ok(()) => {
+                    std::fs::File::open(parent)?.sync_all()?;
+                    Ok(config)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Self::try_load_from(path),
+                Err(error) => Err(error),
+            }
+        })();
+        let _ = std::fs::remove_file(temp_path);
+        result
+    }
+
     pub fn load_from(path: &Path) -> Config {
         match std::fs::read_to_string(path) {
             Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
@@ -996,12 +1092,26 @@ impl Config {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = crate::paths::config_path();
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(path, text)
+        let temp = path.with_extension(format!("tmp-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let result = (|| {
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&temp, &path)?;
+            if let Some(parent) = path.parent() { std::fs::File::open(parent)?.sync_all()?; }
+            Ok(())
+        })();
+        if result.is_err() { let _ = std::fs::remove_file(&temp); }
+        result
     }
 }
 
@@ -1009,6 +1119,28 @@ impl Config {
 mod tests {
     use super::*;
     use crate::model::COORDINATOR;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "jgt-team-config-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn the_most_specific_setting_wins() {
@@ -1259,11 +1391,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&other);
         std::fs::create_dir_all(&other).unwrap();
         assert_eq!(team.team_type_in(&data_dir, &other), TeamType::Default);
-        assert_eq!(crate::registry::team_type(&data_dir, &other), None);
+        assert_eq!(crate::registry::team_type(&data_dir, &other).unwrap(), None);
         team.register_in(&data_dir, &other).unwrap();
-        assert_eq!(crate::registry::team_type(&data_dir, &other), Some(TeamType::Default));
+        assert_eq!(crate::registry::team_type(&data_dir, &other).unwrap(), Some(TeamType::Default));
         let _ = std::fs::remove_dir_all(&other);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_valid_legacy_independent_setting_is_migrated_once() {
+        let temp = TempDir::new();
+        let data_dir = temp.0.join("data");
+        let project = temp.0.join("project");
+        std::fs::create_dir_all(project.join(".team")).unwrap();
+        std::fs::write(project.join(".team/config.toml"), "[team]\ntype = \"independent\"\n").unwrap();
+
+        let team = Config::default().team;
+        assert_eq!(team.try_team_type_in(&data_dir, &project).unwrap(), TeamType::Independent);
+        assert_eq!(crate::registry::team_type(&data_dir, &project).unwrap(), Some(TeamType::Independent));
+        assert!(data_dir.join("teams.toml.initialized").is_file());
+    }
+
+    #[test]
+    fn loss_of_an_initialized_registry_fails_closed_after_config_downgrade() {
+        let temp = TempDir::new();
+        let data_dir = temp.0.join("data");
+        let project = temp.0.join("project");
+        std::fs::create_dir_all(project.join(".team")).unwrap();
+        let config_path = project.join(".team/config.toml");
+        std::fs::write(&config_path, "[team]\ntype = \"independent\"\n").unwrap();
+
+        let team = Config::default().team;
+        assert_eq!(team.register_in(&data_dir, &project).unwrap(), TeamType::Independent);
+        std::fs::write(&config_path, "[team]\ntype = \"default\"\n").unwrap();
+        std::fs::remove_file(crate::registry::file(&data_dir)).unwrap();
+
+        assert_eq!(
+            team.try_team_type_in(&data_dir, &project).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert!(crate::sandbox::try_is_independent_in(&data_dir, &project).is_err());
+    }
+
+    #[test]
+    fn a_sandbox_writable_default_setting_cannot_downgrade_a_registered_team() {
+        let temp = TempDir::new();
+        let data_dir = temp.0.join("data");
+        let project = temp.0.join("project");
+        std::fs::create_dir_all(project.join(".team")).unwrap();
+        let config_path = project.join(".team/config.toml");
+        std::fs::write(&config_path, "[team]\ntype = \"independent\"\n").unwrap();
+
+        let team = Config::default().team;
+        assert_eq!(team.register_in(&data_dir, &project).unwrap(), TeamType::Independent);
+        std::fs::write(&config_path, "[team]\ntype = \"default\"\n").unwrap();
+
+        assert_eq!(team.try_team_type_in(&data_dir, &project).unwrap(), TeamType::Independent);
+    }
+
+    #[test]
+    fn a_corrupt_registry_cannot_be_replaced_by_project_config() {
+        let temp = TempDir::new();
+        let data_dir = temp.0.join("data");
+        let project = temp.0.join("project");
+        std::fs::create_dir_all(project.join(".team")).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(project.join(".team/config.toml"), "[team]\ntype = \"default\"\n").unwrap();
+        std::fs::write(crate::registry::file(&data_dir), "[teams\n").unwrap();
+
+        assert_eq!(
+            Config::default().team.try_team_type_in(&data_dir, &project).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert!(crate::sandbox::try_is_independent_in(&data_dir, &project).is_err());
     }
 
     #[test]
@@ -1339,7 +1539,7 @@ mod tests {
         assert_eq!(independent["team"]["wip_limit"].as_integer(), Some(2));
         assert_eq!(independent["team"]["skills"]["coder"]["model"].as_str(), Some("sonnet"));
         assert_eq!(independent["team"]["type"].as_str(), Some("independent"));
-        assert_eq!(crate::registry::team_type(&data_dir, &root), Some(TeamType::Independent));
+        assert_eq!(crate::registry::team_type(&data_dir, &root).unwrap(), Some(TeamType::Independent));
 
         team.set_team_type_in(&data_dir, &root, TeamType::Default).unwrap();
         assert_eq!(team.team_type_in(&data_dir, &root), TeamType::Default);
@@ -1348,7 +1548,7 @@ mod tests {
         assert_eq!(default["team"]["wip_limit"].as_integer(), Some(2));
         assert_eq!(default["team"]["skills"]["coder"]["model"].as_str(), Some("sonnet"));
         assert_eq!(default["team"]["type"].as_str(), Some("default"));
-        assert_eq!(crate::registry::team_type(&data_dir, &root), Some(TeamType::Default));
+        assert_eq!(crate::registry::team_type(&data_dir, &root).unwrap(), Some(TeamType::Default));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1596,6 +1796,22 @@ mod tests {
         assert!(warnings.iter().any(|w| w.contains("Claude Code or Codex only")), "{warnings:?}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn git_for_team_turns_every_step_on_for_an_independent_team_only() {
+        let user = Git { branch_pattern: "feat/{key}".into(), auto_push: true, ..Git::default() };
+        assert_eq!(user.for_team(TeamType::Default), user);
+        assert_eq!(
+            user.for_team(TeamType::Independent),
+            Git {
+                auto_commit: true,
+                branch_pattern: "feat/{key}".into(),
+                auto_push: true,
+                auto_open_pr: true,
+                auto_merge_pr: true,
+            }
+        );
     }
 
     #[test]

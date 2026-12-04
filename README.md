@@ -238,7 +238,9 @@ makes the card wait in its column for your OK:
 The team never writes directly to the default branch, and force-push is never allowed, under any
 setting. Opening and merging pull requests needs a git remote and the GitHub CLI (`gh`), logged
 in. Inspect the live policy at any time with `jg-team-dev git-policy`: it prints the four
-switches, the branch pattern and the "never" line.
+switches, the branch pattern and the "never" line. In an independent team (sandbox on) all four
+switches are ON whatever `[git]` says (the branch pattern is kept), and the Board routes its cards
+the same way.
 
 Older configs migrate on load: `auto_merge = true` becomes `auto_open_pr = true` (which now talks
 to GitHub) unless `auto_open_pr` is already set, and the old main-branch switch is read and dropped; the

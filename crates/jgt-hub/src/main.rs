@@ -51,6 +51,12 @@ async fn main() -> Result<()> {
     }
 
     let db_path = paths::db_path();
+    let new_install = !db_path.exists() && !jgt_core::registry::file(&paths::data_dir()).exists();
+    jgt_core::registry::prepare_new_install(&paths::data_dir(), &db_path)
+        .context("checking host team registry initialization")?;
+    if new_install && !paths::config_path().exists() {
+        Config::try_create_default_if_missing(&paths::config_path()).context("initializing new host settings")?;
+    }
     let db = db::Db::open(&db_path).with_context(|| format!("opening {}", db_path.display()))?;
     // Waiters from a previous run are gone; their hooks re-park when they reconnect.
     let reset = db.reset_listening()?;

@@ -17,7 +17,8 @@ Design for running a team's Coordinator and workers with `--allow-everything` in
 
 ```
 bwrap \
-  --unshare-all --share-net --die-with-parent \
+  --unshare-all --unshare-user --disable-userns --assert-userns-disabled \
+  --share-net --die-with-parent \
   --ro-bind /usr /usr \
   --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 --symlink usr/sbin /sbin \
   --ro-bind /etc/resolv.conf /etc/resolv.conf \
@@ -166,7 +167,8 @@ and mark it disconnected when the process ends.
 - The other commands a Coordinator uses from inside (`workers`, `sessions`, `run start/finish`,
   git-policy) do not touch the data directory: the first two use the hub, `run` the project's
   `.team` folder and git-policy the config and git, so they keep working inside the sandbox
-  unchanged.
+  unchanged. For an independent team, git-policy (and the hub's Board routing) treats every git
+  step as ON, whatever the user's `[git]` switches say; the branch pattern is kept.
 - There is no unwrapped fallback: if `bwrap` is missing, unprivileged namespaces do not work, or
   the sandbox spec cannot be built, the launch fails and the Coordinator does not start.
 
@@ -236,17 +238,22 @@ logs, briefs or chat.
 - A token the harness refreshes inside the sandbox stays inside the tmpfs `$HOME` and does not reach
   the host. Writing the read-only mounted copy itself fails, so a refresh that replaces that file
   must happen outside the sandbox; otherwise the next session starts from the host copy again.
-- **git and gh:** one scoped token, limited to the team's repository (a fine-grained GitHub token
-  with contents and pull-request access, or a deploy key). This is **still open** (separate
-  follow-up): it is not implemented yet, and it must never be the user's own login.
-- If a model credential file is missing it is skipped; if the scoped token is missing, team creation
-  in independent mode asks the user how to provide it. The Coordinator never goes looking for
-  secrets.
+- **Git and provider CLI:** the user manually provisions a token restricted by the provider to the
+  registered repository. After starting the team once to register its origin, pipe the token to
+  `jg-team-dev git-token --project /absolute/project/path` on the host. Never place the token in a
+  command argument, task brief, project file, or chat. The host stores it in a private directory;
+  only an independent `git-coder` gets a read-only token mount. Missing or invalid credentials
+  block that worker. The provider must enforce the token's repository scope; JG Team cannot prove
+  that a token the user supplied is actually restricted. The worker can read and exfiltrate the
+  token, so use a dedicated token with the minimum contents and pull-request permissions.
+- A Git worker currently requires a single registered GitHub.com or GitLab.com repository with
+  an unchanged `origin`. Other workers do not receive this token. Missing model credentials are
+  still skipped; the corresponding harness reports that it is not logged in.
 
 ## Network
 
 `--share-net`: the sandbox needs the model API, GitHub and package registries. `bwrap` cannot filter
-by host, so this is all or nothing. Once the scoped git/gh token exists, it limits what an agent can
+by host, so this is all or nothing. The scoped token limits what an agent can
 exfiltrate from a repository; today the mounted model-login copies are readable and can be sent out
 (see [Credentials](#credentials)). A host allowlist (a local proxy) is a possible later step and out
 of scope.
@@ -259,8 +266,13 @@ None from `bwrap`. Optional, outside this design: wrap the whole command in
 ## Dependency check
 
 `bubblewrap` is the only new dependency. Creating or switching a team to independent mode checks that
-`bwrap` is on `PATH` and that unprivileged user namespaces work (`bwrap --unshare-all --ro-bind / /
-true`), and shows the install hint (`pacman -S bubblewrap`, `apt install bubblewrap`) when not.
+`bwrap` is on `PATH` and that it can create an unprivileged user namespace while disabling and
+asserting that descendants cannot create user namespaces (`bwrap --unshare-all --unshare-user
+--disable-userns --assert-userns-disabled --ro-bind / / true`). `--disable-userns` requires the
+explicit `--unshare-user`. Every sandbox launch uses these restrictions, so older bubblewrap builds
+that do not support them fail closed instead of running a weaker sandbox. This requirement applies
+to independent sandbox launches; ordinary unsandboxed launches are unchanged. When the check fails,
+the install hint is `pacman -S bubblewrap` or `apt install bubblewrap`.
 
 ## Threat model
 
@@ -403,8 +415,7 @@ conversation. The transcripts are under `<data dir>/state/<project>-<hash>/claud
 JGT-117 (the command that builds the line), JGT-118 (run the Coordinator and workers inside it),
 JGT-121 (git steps always allowed), JGT-124 (team type switch).
 
-Still open: the team-scoped git/gh token (separate follow-up); model logins are the user's copied
-credential files, not a separate team login.
+Model logins are the user's copied credential files, not a separate team login.
 # Worker questions
 
 Independent-team workers can call `worker_ask` with a task question and wait up to an hour

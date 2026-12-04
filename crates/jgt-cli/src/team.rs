@@ -10,7 +10,7 @@ use jgt_core::{
         EndRequest, HealthResponse, PatchSessionRequest, ResetRequest, ResetResponse,
         SessionsResponse,
     },
-    config::Config,
+    config::{Config, TeamType},
     launch, paths, procs,
     repository_identity::{RepositoryIdentity, RepositoryIdentityStore},
     short_id,
@@ -27,6 +27,23 @@ use std::{
 
 pub const COORDINATOR_POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub const COORDINATOR_POLL_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn register_host_team(config: &Config, data_dir: &Path, folder: &Path) -> Result<TeamType> {
+    config
+        .team
+        .register_in(data_dir, folder)
+        .with_context(|| format!("reading the host team registry for {}", folder.display()))
+}
+
+fn reset_team_type(config: &Config, data_dir: &Path, folder: &Path, tagged_project: Option<&Path>) -> Result<TeamType> {
+    if tagged_project.is_some() {
+        return Ok(TeamType::Independent);
+    }
+    config
+        .team
+        .try_team_type_in(data_dir, folder)
+        .with_context(|| format!("reading the host team registry for {}", folder.display()))
+}
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -778,16 +795,10 @@ pub async fn start(folder: Option<PathBuf>) -> Result<()> {
     // The host records the project before any launch, so a later reconnect knows it even when the
     // team is a default (unwrapped) team.
     let config = Config::load();
-    if let Err(error) = config.team.register(&folder) {
-        eprintln!(
-            "jg-team-dev: could not record the team type for {}: {error}",
-            folder.display()
-        );
-    }
-    let sandboxed = jgt_core::sandbox::is_independent(&folder);
+    let sandboxed = register_host_team(&config, &paths::data_dir(), &folder)? == TeamType::Independent;
     let preflight = if sandboxed {
         let data_dir = paths::data_dir();
-        let project = jgt_core::registry::project_root(&data_dir, &folder);
+        let project = jgt_core::registry::project_root(&data_dir, &folder)?;
         let (coordinator, sessions_checked, result) = repository_identity_preflight(
             &client,
             &data_dir,
@@ -1061,7 +1072,7 @@ async fn start_host_replacement(
     let summary = summary_path(&folder, summary)?;
 
     // Start the fresh Coordinator first: if that fails, the current one stays in charge.
-    let sandboxed = tagged_project.is_some() || jgt_core::sandbox::is_independent(&folder);
+    let sandboxed = reset_team_type(config, &paths::data_dir(), &folder, tagged_project.as_deref())? == TeamType::Independent;
     let note = handover_note(summary.as_deref());
     let plan = launch::start_coordinator_plan(&folder, files, config, Some(&note), sandboxed).map_err(anyhow::Error::msg)?;
     let config_for_spawn = config.clone();
@@ -1618,6 +1629,50 @@ mod tests {
             None
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn start_registry_gate_rejects_loss_after_initialization() {
+        let dir = temp("start-registry-loss");
+        let data_dir = dir.join("data");
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let config = Config::default();
+        assert_eq!(register_host_team(&config, &data_dir, &project).unwrap(), TeamType::Default);
+        std::fs::remove_file(jgt_core::registry::file(&data_dir)).unwrap();
+
+        assert!(register_host_team(&config, &data_dir, &project).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn untagged_host_reset_registry_gate_rejects_corruption() {
+        let dir = temp("reset-registry-corrupt");
+        let data_dir = dir.join("data");
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let config = Config::default();
+        assert_eq!(
+            config.team.register_in(&data_dir, &project).unwrap(),
+            TeamType::Default
+        );
+        std::fs::write(jgt_core::registry::file(&data_dir), "[teams\n").unwrap();
+
+        assert!(reset_team_type(&config, &data_dir, &project, None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tagged_host_reset_remains_sandboxed_if_registry_is_lost() {
+        let dir = temp("tagged-reset-registry-loss");
+        let data_dir = dir.join("data");
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        Config::default().team.set_team_type_in(&data_dir, &project, TeamType::Independent).unwrap();
+        std::fs::remove_file(jgt_core::registry::file(&data_dir)).unwrap();
+
+        assert_eq!(reset_team_type(&Config::default(), &data_dir, &project, Some(&project)).unwrap(), TeamType::Independent);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

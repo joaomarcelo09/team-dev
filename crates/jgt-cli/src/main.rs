@@ -8,6 +8,7 @@ mod commands;
 mod hooks;
 mod mcp;
 mod runs;
+mod scoped_git;
 mod settings;
 mod snapshot;
 mod tasks;
@@ -52,6 +53,20 @@ enum Command {
     /// Runs a Coordinator on Codex, one turn at a time (started by `start` and reconnect).
     #[command(hide = true)]
     CodexCoordinator(codex_coordinator::CodexCoordinatorArgs),
+    /// Store a repository-scoped Git token read from standard input (host only).
+    GitToken {
+        /// Registered team project; defaults to the current directory.
+        #[arg(long)]
+        project: Option<std::path::PathBuf>,
+    },
+    /// Internal sandbox entry point for a Git worker.
+    #[command(hide = true)]
+    ScopedGitRun {
+        #[arg(long)] host: String,
+        #[arg(long)] repository: String,
+        #[arg(long)] provider: String,
+        #[arg(last = true, required = true)] command: Vec<std::ffi::OsString>,
+    },
     /// Run a command in the project's bubblewrap sandbox.
     Sandbox {
         /// Project folder. Defaults to the current folder's team folder.
@@ -155,6 +170,8 @@ async fn main() {
         Command::Workers { parent } => workers::list(parent).await,
         Command::WorkerRun(args) => workers::run(args).await,
         Command::CodexCoordinator(args) => codex_coordinator::run(args).await,
+        Command::GitToken { project } => scoped_git::install(project),
+        Command::ScopedGitRun { host, repository, provider, command } => scoped_git::run(host, repository, provider, command),
         Command::Snapshot(args) => snapshot::run(args).await,
         Command::Run(cmd) => runs::command(cmd).await,
         Command::Task(args) => tasks::command(args).await,
@@ -168,7 +185,7 @@ async fn main() {
         Command::Reconnect { session, terminal } => commands::reconnect(&session, terminal).await,
         Command::Open { session } => commands::open(session.as_deref()).await,
         Command::Agent(cmd) => commands::agent(cmd).await,
-        Command::GitPolicy => commands::git_policy(),
+        Command::GitPolicy => commands::git_policy().await,
     };
     if let Err(e) = result {
         eprintln!("jg-team-dev: {e:#}");

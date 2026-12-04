@@ -102,7 +102,14 @@ fn shared_routes(hub: SharedHub) -> Router {
 }
 
 pub fn sandbox_router(hub: SharedHub) -> Router {
-    shared_routes(hub.clone()).layer(axum::middleware::from_fn_with_state(hub, require_sandbox_token))
+    shared_routes(hub.clone()).route("/v1/sandbox/git-policy", get(sandbox_git_policy).with_state(hub.clone())).layer(axum::middleware::from_fn_with_state(hub, require_sandbox_token))
+}
+
+async fn sandbox_git_policy(
+    State(hub): State<SharedHub>,
+    Extension(SandboxOrigin(launch, _)): Extension<SandboxOrigin>,
+) -> ApiResult<SandboxGitPolicyResponse> {
+    Ok(Json(hub.git_policy(&launch.project)?))
 }
 
 async fn health(State(hub): State<SharedHub>) -> ApiResult<HealthResponse> {
@@ -113,10 +120,8 @@ async fn config(State(hub): State<SharedHub>) -> Json<jgt_core::config::Config> 
     Json(hub.config())
 }
 
-async fn reload_config(State(hub): State<SharedHub>) -> Json<jgt_core::config::Config> {
-    let config = jgt_core::config::Config::load();
-    *hub.config.write().unwrap_or_else(|e| e.into_inner()) = config.clone();
-    Json(config)
+async fn reload_config(State(hub): State<SharedHub>) -> ApiResult<jgt_core::config::Config> {
+    Ok(Json(hub.reload_config_checked()?))
 }
 
 #[derive(Deserialize)]
@@ -749,11 +754,13 @@ mod tests {
         let data_dir = std::env::temp_dir().join(format!("jgt-list-route-data-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data_dir);
         std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(data_dir.join("config.toml"), toml::to_string(&Config::default()).unwrap()).unwrap();
         let hub = Hub::with_data_dir(
             Db::open(Path::new(":memory:")).unwrap(),
             Config::default(),
             data_dir.clone(),
         );
+        jgt_core::registry::set_team_type(&data_dir, Path::new(&workspace), TeamType::Default).unwrap();
         let coordinator = hub
             .register(&RegisterRequest {
                 harness: Harness::ClaudeCode,

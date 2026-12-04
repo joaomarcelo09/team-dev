@@ -1,6 +1,9 @@
 //! Request and response bodies of the hub HTTP API (see PLAN.md §7).
 
-use crate::model::*;
+use crate::{
+    config::{Git, TeamType},
+    model::*,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,6 +231,12 @@ pub struct HealthResponse {
     pub sessions: i64,
     pub connected: i64,
     pub ui_connected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SandboxGitPolicyResponse {
+    pub team_type: TeamType,
+    pub git: Git,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

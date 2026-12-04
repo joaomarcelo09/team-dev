@@ -229,16 +229,32 @@ pub fn worker_run_plan(exe: PathBuf, spec: &WorkerRunSpec<'_>, data_dir: &Path) 
 
 /// Builds the command that resumes `session`.
 pub fn plan(session: &Session, mode: ReconnectMode, prompt: Option<&str>, config: &Config) -> Result<LaunchPlan, String> {
+    plan_in(session, mode, prompt, config, &crate::paths::data_dir())
+}
+
+fn plan_in(
+    session: &Session,
+    mode: ReconnectMode,
+    prompt: Option<&str>,
+    config: &Config,
+    data_dir: &Path,
+) -> Result<LaunchPlan, String> {
     let tagged = session.sandbox_project.as_deref().map(PathBuf::from);
     let session = match tagged.as_deref() {
         Some(project) => with_sandbox_cwd(session.clone(), project),
         None => session.clone(),
     };
-    let sandboxed = tagged.is_some()
-        || session
-            .cwd
-            .as_deref()
-            .is_some_and(|cwd| crate::sandbox::is_independent(Path::new(cwd)));
+    let sandboxed = match tagged.as_deref() {
+        Some(_) => true,
+        None => {
+            crate::registry::validate(data_dir).map_err(|error| format!("reading the host team registry: {error}"))?;
+            match session.cwd.as_deref() {
+                Some(cwd) => crate::sandbox::try_is_independent_in(data_dir, Path::new(cwd))
+                    .map_err(|error| format!("resolving the team type: {error}"))?,
+                None => false,
+            }
+        }
+    };
     plan_for_team(&session, mode, prompt, config, sandboxed, tagged.as_deref())
 }
 
@@ -405,7 +421,11 @@ pub fn spawn(plan: &LaunchPlan) -> Result<String, String> {
 /// Starts `plan` inside the team sandbox when `folder` belongs to an independent team, and
 /// exactly like [`spawn`] otherwise.
 pub fn spawn_in_team(plan: &LaunchPlan, config: &Config, folder: &Path) -> Result<String, String> {
-    let Some(wrapped) = crate::sandbox::wrap_plan(plan, config, folder)? else {
+    spawn_in_team_in(plan, config, folder, &crate::paths::data_dir())
+}
+
+fn spawn_in_team_in(plan: &LaunchPlan, config: &Config, folder: &Path, data_dir: &Path) -> Result<String, String> {
+    let Some(wrapped) = crate::sandbox::wrap_plan_in(plan, config, folder, data_dir)? else {
         return spawn(plan);
     };
     spawn_wrapped(plan, wrapped)
@@ -653,7 +673,7 @@ pub async fn reconnect(client: &crate::HubClient, session: &Session, mode: Recon
     let config = Config::load();
     let mut session = ticket.session;
     let tagged_project = session.sandbox_project.as_deref().map(PathBuf::from);
-    let project = reconnect_project_in(&crate::paths::data_dir(), &session);
+    let project = reconnect_project_in(&crate::paths::data_dir(), &session)?;
     if tagged_project.is_some()
         && let Some(project) = project.as_deref()
     {
@@ -698,18 +718,52 @@ fn with_sandbox_cwd(mut session: Session, project: &Path) -> Session {
 /// The sandbox project a reconnect must run inside, if any. A session tagged by its launch token
 /// is pinned to that project; otherwise the reported cwd decides, so a folder outside every
 /// registered independent project keeps the old unwrapped reconnect and needs no registry entry.
-fn reconnect_project_in(data_dir: &Path, session: &Session) -> Option<PathBuf> {
+fn reconnect_project_in(data_dir: &Path, session: &Session) -> Result<Option<PathBuf>, String> {
     if let Some(project) = session.sandbox_project.as_deref() {
-        return Some(PathBuf::from(project));
+        return Ok(Some(PathBuf::from(project)));
     }
-    let folder = Path::new(session.cwd.as_deref()?).canonicalize().ok()?;
-    crate::sandbox::is_independent_in(data_dir, &folder)
-        .then(|| crate::registry::project_root(data_dir, &folder))
+    crate::registry::validate(data_dir).map_err(|error| format!("reading the host team registry: {error}"))?;
+    let Some(cwd) = session.cwd.as_deref() else { return Ok(None) };
+    let Ok(folder) = Path::new(cwd).canonicalize() else { return Ok(None) };
+    let team_type = Config::default()
+        .team
+        .try_team_type_in(data_dir, &folder)
+        .map_err(|error| format!("resolving the team type: {error}"))?;
+    if team_type == crate::config::TeamType::Independent {
+        Ok(Some(
+            crate::registry::project_root(data_dir, &folder)
+                .map_err(|error| format!("resolving the owning project: {error}"))?,
+        ))
+    } else {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "jgt-launch-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn worker_run_plan_carries_the_worker_arguments_and_its_log() {
@@ -884,7 +938,7 @@ mod tests {
         // The project itself and a worktree inside it always reconnect through its sandbox.
         for folder in [&project, &worktree] {
             let session = reconnecting_session(Some(folder.to_str().unwrap()));
-            assert_eq!(reconnect_project_in(&data_dir, &session), Some(project.canonicalize().unwrap()));
+            assert_eq!(reconnect_project_in(&data_dir, &session).unwrap(), Some(project.canonicalize().unwrap()));
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -905,7 +959,7 @@ mod tests {
         let mut session = reconnecting_session(Some(foreign.to_str().unwrap()));
         session.sandbox_project = Some(project.to_string_lossy().into_owned());
 
-        assert_eq!(reconnect_project_in(&data_dir, &session), Some(project.clone()));
+        assert_eq!(reconnect_project_in(&data_dir, &session).unwrap(), Some(project.clone()));
         let pinned = with_sandbox_cwd(session, &project);
         assert_eq!(pinned.cwd.as_deref(), Some(project.to_string_lossy().as_ref()));
 
@@ -941,7 +995,7 @@ mod tests {
         // without a folder all keep the pre-sandbox reconnect, with no registry entry required.
         for folder in [Some(&default_project), Some(&unregistered), Some(&missing), None] {
             let session = reconnecting_session(folder.map(|f| f.to_str().unwrap()));
-            assert_eq!(reconnect_project_in(&data_dir, &session), None);
+            assert_eq!(reconnect_project_in(&data_dir, &session).unwrap(), None);
         }
 
         // That unwrapped plan is the old one: `--bg` on the host, never a bwrap command.
@@ -952,6 +1006,69 @@ mod tests {
         assert!(plan.args.iter().any(|arg| arg == "--bg"));
         assert!(crate::sandbox::wrap_plan_in(&plan, &config, &unregistered, &data_dir).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconnect_resolution_fails_on_corrupt_or_lost_registry_state() {
+        for corrupt in [false, true] {
+            let temp = TempDir::new();
+            let project = temp.0.join("project");
+            let data_dir = temp.0.join("data");
+            std::fs::create_dir_all(&project).unwrap();
+            crate::registry::set_team_type(&data_dir, &project, crate::config::TeamType::Independent).unwrap();
+            if corrupt {
+                std::fs::write(crate::registry::file(&data_dir), "[teams\n").unwrap();
+            } else {
+                std::fs::remove_file(crate::registry::file(&data_dir)).unwrap();
+            }
+
+            let session = reconnecting_session(Some(project.to_str().unwrap()));
+            assert!(reconnect_project_in(&data_dir, &session).is_err());
+        }
+    }
+
+    #[test]
+    fn reconnect_plan_rejects_a_lost_registry_without_a_session_folder() {
+        let temp = TempDir::new();
+        let project = temp.0.join("project");
+        let data_dir = temp.0.join("data");
+        std::fs::create_dir_all(&project).unwrap();
+        crate::registry::set_team_type(&data_dir, &project, crate::config::TeamType::Default).unwrap();
+        std::fs::remove_file(crate::registry::file(&data_dir)).unwrap();
+        let session = reconnecting_session(None);
+        let config = Config::default();
+
+        assert!(plan_in(&session, ReconnectMode::Background, None, &config, &data_dir).is_err());
+    }
+
+    #[test]
+    fn host_spawn_never_executes_an_unwrapped_plan_when_registry_state_fails() {
+        for corrupt in [false, true] {
+            let temp = TempDir::new();
+            let project = temp.0.join("project");
+            let data_dir = temp.0.join("data");
+            let marker = temp.0.join("launched");
+            std::fs::create_dir_all(&project).unwrap();
+            crate::registry::set_team_type(&data_dir, &project, crate::config::TeamType::Independent).unwrap();
+            if corrupt {
+                std::fs::write(crate::registry::file(&data_dir), "[teams\n").unwrap();
+            } else {
+                std::fs::remove_file(crate::registry::file(&data_dir)).unwrap();
+            }
+            let plan = LaunchPlan {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".into(), format!("touch {}", marker.display())],
+                cwd: Some(project.clone()),
+                path_prepend: None,
+                wait: true,
+                log: None,
+                env: vec![],
+                env_remove: vec![],
+            };
+
+            assert!(spawn_in_team_in(&plan, &Config::default(), &project, &data_dir).is_err());
+            assert!(!marker.exists());
+        }
     }
 
     #[test]

@@ -17,6 +17,22 @@ use std::{
 /// of the sandbox's own environment.
 pub const FORCED_PROJECT_ENV: &str = "JGT_SANDBOX_PROJECT";
 
+/// Read-only sandbox identity, mounted at the root outside project and home mounts.
+pub const SANDBOX_MARKER: &str = "/.jgt-team-dev-sandbox";
+
+/// Host-owned sandbox hub endpoint for authenticated policy requests. It is mounted read-only
+/// at the root so the sandbox cannot replace it through a writable project or home mount.
+pub const SANDBOX_HUB_SOCKET: &str = "/.jgt-team-dev-sandbox-hub.sock";
+const SANDBOX_HUB_PLACEHOLDER: &str = "/usr/bin/true";
+
+const BWRAP_NAMESPACE_ARGS: [&str; 4] = [
+    "--unshare-all",
+    "--unshare-user",
+    "--disable-userns",
+    "--assert-userns-disabled",
+];
+const BWRAP_INSTALL_HINT: &str = "Install bubblewrap with `pacman -S bubblewrap` or `apt install bubblewrap`; this sandbox requires `--unshare-user`, `--disable-userns`, and `--assert-userns-disabled`.";
+
 /// Inputs for building a bubblewrap command.
 #[derive(Clone, Debug, Default)]
 pub struct SandboxSpec {
@@ -29,12 +45,15 @@ pub struct SandboxSpec {
     /// Additional read-only paths, bound at the same path. Missing paths are skipped
     /// (`--ro-bind-try`). Empty by default.
     pub extra_read_only_mounts: Vec<PathBuf>,
-    /// Optional sandbox hub socket to expose read-write at its real path. Only the hub's second
-    /// listener belongs here: the host/default socket is never mounted into a sandbox. A missing
-    /// socket is skipped (`--bind-try`).
+    /// Optional sandbox hub socket to expose read-write at its real path for normal hub traffic,
+    /// and read-only at [`SANDBOX_HUB_SOCKET`] for policy requests. Only the hub's second listener
+    /// belongs here: the host/default socket is never mounted into a sandbox. When provided, the
+    /// policy mount is required; without a hub, a read-only non-socket placeholder reserves it.
     pub hub_socket: Option<PathBuf>,
     /// The private source for this launch's read-only session credential.
     pub session_credential: Option<PathBuf>,
+    /// Read-only repository credential, present only for an independent Git worker.
+    pub git_credential: Option<PathBuf>,
     /// Credential files `(source, target)`, bound read-only into the fake home. `team_spec` fills
     /// `source` with the team's private copy and `target` with the harness's path under the fake
     /// home; the real home is never a source. Missing sources are skipped (`--ro-bind-try`).
@@ -99,7 +118,17 @@ pub fn is_independent(folder: &Path) -> bool {
 /// [`is_independent`] with the data directory passed in, so tests never read or write the host's
 /// team registry.
 pub fn is_independent_in(data_dir: &Path, folder: &Path) -> bool {
-    Config::default().team.team_type_in(data_dir, folder) == TeamType::Independent
+    try_is_independent_in(data_dir, folder).unwrap_or(true)
+}
+
+/// Resolves the independent mode for a host launch without hiding registry errors.
+pub fn try_is_independent(folder: &Path) -> std::io::Result<bool> {
+    try_is_independent_in(&paths::data_dir(), folder)
+}
+
+/// [`try_is_independent`] with a private data directory for tests.
+pub fn try_is_independent_in(data_dir: &Path, folder: &Path) -> std::io::Result<bool> {
+    Ok(Config::default().team.try_team_type_in(data_dir, folder)? == TeamType::Independent)
 }
 
 /// The sandbox spec for `folder`'s team when it is independent, or `None` for a default team.
@@ -113,7 +142,7 @@ pub fn team_spec(
     program: &Path,
     exe: &Path,
 ) -> Result<Option<SandboxSpec>, String> {
-    if !is_independent(folder) {
+    if !try_is_independent(folder).map_err(|error| format!("resolving the team type: {error}"))? {
         return Ok(None);
     }
     let home = home_from_env()?;
@@ -143,7 +172,10 @@ fn team_spec_with_paths(
     exe: &Path,
     forced: bool,
 ) -> Result<Option<SandboxSpec>, String> {
-    if !forced && !is_independent_in(data_dir, folder) {
+    if !forced
+        && !try_is_independent_in(data_dir, folder)
+            .map_err(|error| format!("resolving the team type: {error}"))?
+    {
         return Ok(None);
     }
 
@@ -450,7 +482,10 @@ fn wrap_plan_in_mode(
     forced: bool,
     exe: &Path,
 ) -> Result<Option<SandboxCommand>, String> {
-    if !forced && !is_independent_in(data_dir, folder) {
+    if !forced
+        && !try_is_independent_in(data_dir, folder)
+            .map_err(|error| format!("resolving the team type: {error}"))?
+    {
         return Ok(None);
     }
     let home = home_from_env()?;
@@ -501,6 +536,23 @@ fn wrap_plan_in_mode(
         .push((crate::sandbox_token::MOUNT_ENV.into(), "1".into()));
 
     let mut launch = SandboxLaunch::from(plan);
+    if setting(crate::team::ROLE_ENV) == Some("git-coder") {
+        let target = Path::new(crate::git_credentials::MOUNT);
+        if target.starts_with(&spec.project) || target.starts_with(&spec.home)
+            || spec.extra_read_only_mounts.iter().any(|p| target.starts_with(p))
+        { return Err("sandbox mounts overlap the reserved Git credential path".into()); }
+        let (source, identity) = crate::git_credentials::source(data_dir, &spec.project)
+            .map_err(|e| format!("independent Git worker requires a valid repository-scoped token: {e}"))?;
+        spec.git_credential = Some(source);
+        let provider = match identity.provider() {
+            crate::repository_identity::RepositoryProvider::GitHub => "github",
+            crate::repository_identity::RepositoryProvider::GitLab => "gitlab",
+        };
+        let mut args = vec!["scoped-git-run".into(), "--host".into(), identity.hostname().into(), "--repository".into(), identity.repository().into(), "--provider".into(), provider.into(), "--".into(), launch.program.to_string_lossy().into_owned()];
+        args.extend(launch.args);
+        launch.program = exe.to_path_buf();
+        launch.args = args;
+    }
     launch
         .env
         .retain(|(name, _)| name != crate::sandbox_token::ENV);
@@ -587,10 +639,11 @@ fn add_read_only_dir(mounts: &mut Vec<PathBuf>, dir: &Path, project: &Path) {
 
 /// Wraps `launch` in a `bwrap` command built from `spec`.
 ///
-/// Pure: nothing is read or written, and missing optional mounts are left to `--*-try` so
-/// bubblewrap skips them. Extra mount sources that would expose the real home or `/` are refused.
+/// Pure: nothing is read or written. Missing optional mounts are left to `--*-try` so bubblewrap
+/// skips them; the trusted policy socket is required when provided. Extra mount sources that
+/// would expose the real home or `/` are refused.
 pub fn wrap(launch: &SandboxLaunch, spec: &SandboxSpec) -> Result<SandboxCommand, String> {
-    validate_mount_sources(spec)?;
+    validate_mounts(spec)?;
 
     let mut sandbox = spec.clone();
     // `build_args` ends in `--`; the launch is appended after it.
@@ -680,7 +733,12 @@ fn validate_team_dir(project: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_mount_sources(spec: &SandboxSpec) -> Result<(), String> {
+/// Validates mount sources and keeps writable mounts away from the sandbox identity.
+pub fn validate_mounts(spec: &SandboxSpec) -> Result<(), String> {
+    for target in [&spec.project, &spec.home] {
+        validate_marker_target(target)?;
+        validate_hub_socket_target(target)?;
+    }
     for source in spec
         .extra_read_only_mounts
         .iter()
@@ -688,8 +746,17 @@ fn validate_mount_sources(spec: &SandboxSpec) -> Result<(), String> {
     {
         validate_mount_source(source, spec.real_home.as_deref())?;
     }
+    for target in &spec.extra_read_only_mounts {
+        validate_hub_socket_target(target)?;
+    }
+    if let Some(socket) = &spec.hub_socket {
+        validate_marker_target(socket)?;
+        validate_hub_socket_target(socket)?;
+    }
     for (source, target) in spec.session_state.iter().chain(&spec.credential_files) {
         validate_mount_source(source, spec.real_home.as_deref())?;
+        validate_marker_target(target)?;
+        validate_hub_socket_target(target)?;
         if !target.starts_with(&spec.home) {
             return Err(format!(
                 "sandbox mount target {} must be inside the fake home {}",
@@ -697,6 +764,38 @@ fn validate_mount_sources(spec: &SandboxSpec) -> Result<(), String> {
                 spec.home.display()
             ));
         }
+    }
+    Ok(())
+}
+
+fn validate_hub_socket_target(target: &Path) -> Result<(), String> {
+    let socket = Path::new(SANDBOX_HUB_SOCKET);
+    if socket.starts_with(target) || target.starts_with(socket) {
+        return Err(format!(
+            "sandbox mount target {} overlaps the reserved sandbox hub socket",
+            target.display()
+        ));
+    }
+    Ok(())
+}
+
+fn validate_marker_target(target: &Path) -> Result<(), String> {
+    if !target.is_absolute()
+        || target
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+    {
+        return Err(format!(
+            "sandbox mount target {} must be absolute and contain no `..`",
+            target.display()
+        ));
+    }
+    let marker = Path::new(SANDBOX_MARKER);
+    if marker.starts_with(target) || target.starts_with(marker) {
+        return Err(format!(
+            "sandbox mount target {} overlaps the reserved sandbox marker",
+            target.display()
+        ));
     }
     Ok(())
 }
@@ -760,10 +859,11 @@ fn replace_chdir(args: &mut [OsString], cwd: &Path) -> Result<(), String> {
 pub fn build_args(spec: &SandboxSpec) -> Vec<OsString> {
     let mut args = Vec::new();
     args.extend(
-        ["--unshare-all", "--share-net", "--die-with-parent"]
+        BWRAP_NAMESPACE_ARGS
             .into_iter()
             .map(OsString::from),
     );
+    args.extend(["--share-net", "--die-with-parent"].into_iter().map(OsString::from));
 
     push_mount(&mut args, "--ro-bind", "/usr", "/usr");
     args.extend(
@@ -836,9 +936,27 @@ pub fn build_args(spec: &SandboxSpec) -> Vec<OsString> {
             socket.as_os_str(),
             socket.as_os_str(),
         );
+        push_mount(
+            &mut args,
+            "--ro-bind",
+            socket.as_os_str(),
+            SANDBOX_HUB_SOCKET,
+        );
+    } else {
+        // Keep the reserved endpoint occupied even without a hub. Otherwise code running in the
+        // sandbox could create a local socket there and impersonate the trusted host hub.
+        push_mount(
+            &mut args,
+            "--ro-bind",
+            SANDBOX_HUB_PLACEHOLDER,
+            SANDBOX_HUB_SOCKET,
+        );
     }
     if let Some(source) = &spec.session_credential {
         push_mount(&mut args, "--ro-bind", source.as_os_str(), OsStr::new(crate::sandbox_token::MOUNT));
+    }
+    if let Some(source) = &spec.git_credential {
+        push_mount(&mut args, "--ro-bind", source.as_os_str(), OsStr::new(crate::git_credentials::MOUNT));
     }
     for (source, target) in &spec.credential_files {
         push_mount(
@@ -848,6 +966,15 @@ pub fn build_args(spec: &SandboxSpec) -> Vec<OsString> {
             target.as_os_str(),
         );
     }
+
+    // The public `true` executable is already visible read-only. Mount it at the filesystem root
+    // so no writable project or home ancestor can be renamed to hide or replace the marker.
+    push_mount(
+        &mut args,
+        "--ro-bind",
+        SANDBOX_HUB_PLACEHOLDER,
+        SANDBOX_MARKER,
+    );
 
     args.extend(["--chdir".into(), project.to_os_string()]);
     args.push("--clearenv".into());
@@ -860,13 +987,15 @@ pub fn build_args(spec: &SandboxSpec) -> Vec<OsString> {
     args
 }
 
-/// Checks that bubblewrap is installed and unprivileged user namespaces work.
+/// Checks that bubblewrap can create the sandbox and disable nested user namespaces.
 pub fn check() -> Result<(), String> {
-    const INSTALL_HINT: &str =
-        "Install bubblewrap with `pacman -S bubblewrap` or `apt install bubblewrap`.";
+    check_with_bwrap(OsStr::new("bwrap"))
+}
 
-    let output = Command::new("bwrap")
-        .args(["--unshare-all", "--ro-bind", "/", "/", "true"])
+fn check_with_bwrap(bwrap: &OsStr) -> Result<(), String> {
+    let output = Command::new(bwrap)
+        .args(BWRAP_NAMESPACE_ARGS)
+        .args(["--ro-bind", "/", "/", "true"])
         .output()
         .map_err(|error| {
             let reason = if error.kind() == std::io::ErrorKind::NotFound {
@@ -874,7 +1003,7 @@ pub fn check() -> Result<(), String> {
             } else {
                 format!("could not run bwrap: {error}")
             };
-            format!("{reason}. {INSTALL_HINT}")
+            format!("{reason}. {BWRAP_INSTALL_HINT}")
         })?;
 
     if output.status.success() {
@@ -889,7 +1018,7 @@ pub fn check() -> Result<(), String> {
         detail.to_string()
     };
     Err(format!(
-        "bubblewrap cannot create an unprivileged user namespace: {reason}. {INSTALL_HINT}"
+        "bubblewrap cannot enforce the required sandbox namespace restriction: {reason}. {BWRAP_INSTALL_HINT}"
     ))
 }
 
@@ -914,6 +1043,7 @@ fn push_setenv(args: &mut Vec<OsString>, name: &OsStr, value: &OsStr) {
 mod tests {
     use super::*;
     use std::{
+        os::unix::fs::PermissionsExt,
         sync::atomic::{AtomicU64, Ordering},
     };
 
@@ -948,6 +1078,7 @@ mod tests {
             extra_read_only_mounts: vec![root.join("toolchain")],
             hub_socket: Some(root.join("hub.sock")),
             session_credential: None,
+            git_credential: None,
             credential_files: vec![(
                 root.join("credential.json"),
                 root.join("home/.claude/.credentials.json"),
@@ -963,6 +1094,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn scoped_git_mount_is_absent_unless_explicitly_requested() {
+        let root = Path::new("/tmp/jgt-git-mount-test");
+        let mut sandbox = spec(root);
+        assert!(!build_args(&sandbox).iter().any(|a| a == crate::git_credentials::MOUNT));
+        sandbox.git_credential = Some(root.join("git-token"));
+        let args = build_args(&sandbox);
+        assert!(args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == root.join("git-token").as_os_str() && w[2] == crate::git_credentials::MOUNT));
+    }
+
     fn launch(root: &Path) -> SandboxLaunch {
         SandboxLaunch {
             program: root.join("bin/claude"),
@@ -970,6 +1111,11 @@ mod tests {
             env: vec![],
             cwd: Some(root.join("project")),
         }
+    }
+
+    fn write_script(path: &Path, contents: &str) {
+        std::fs::write(path, contents).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]
@@ -1048,6 +1194,9 @@ mod tests {
 
         let expected = vec![
             "--unshare-all".into(),
+            "--unshare-user".into(),
+            "--disable-userns".into(),
+            "--assert-userns-disabled".into(),
             "--share-net".into(),
             "--die-with-parent".into(),
             "--ro-bind".into(),
@@ -1099,10 +1248,16 @@ mod tests {
             extra,
             "--bind-try".into(),
             socket.clone(),
-            socket,
+            socket.clone(),
+            "--ro-bind".into(),
+            socket.clone(),
+            SANDBOX_HUB_SOCKET.into(),
             "--ro-bind-try".into(),
             credential,
             credential_target,
+            "--ro-bind".into(),
+            SANDBOX_HUB_PLACEHOLDER.into(),
+            SANDBOX_MARKER.into(),
             "--chdir".into(),
             project,
             "--clearenv".into(),
@@ -1126,6 +1281,51 @@ mod tests {
             "arg with spaces".into(),
         ];
         assert_eq!(build_args(&spec), expected);
+    }
+
+    #[test]
+    fn check_fails_closed_when_bubblewrap_cannot_disable_nested_user_namespaces() {
+        let temp = TempDir::new();
+        let unsupported = temp.0.join("unsupported-bwrap");
+        write_script(
+            &unsupported,
+            r#"#!/bin/sh
+state=0
+for arg in "$@"; do
+  case "$arg" in
+    --unshare-user)
+      [ "$state" -eq 0 ] || exit 3
+      state=1
+      ;;
+    --disable-userns)
+      [ "$state" -eq 1 ] || exit 3
+      state=2
+      ;;
+    --assert-userns-disabled)
+      [ "$state" -eq 2 ] || exit 3
+      echo 'unrecognized option --assert-userns-disabled' >&2
+      exit 2
+      ;;
+  esac
+done
+exit 4
+"#,
+        );
+
+        let error = check_with_bwrap(unsupported.as_os_str()).unwrap_err();
+
+        assert!(error.contains("unrecognized option --assert-userns-disabled"), "{error}");
+        assert!(error.contains("--disable-userns"), "{error}");
+
+        let unavailable = temp.0.join("unavailable-bwrap");
+        write_script(
+            &unavailable,
+            "#!/bin/sh\necho 'nested user namespace restriction failed' >&2\nexit 1\n",
+        );
+
+        let error = check_with_bwrap(unavailable.as_os_str()).unwrap_err();
+
+        assert!(error.contains("nested user namespace restriction failed"), "{error}");
     }
 
     #[test]
@@ -1220,15 +1420,43 @@ mod tests {
 
         let wrapped = wrap(&launch, &spec).unwrap();
 
-        // None of these paths exists, so the `-try` flags are what keep bwrap from failing.
+        // Optional paths are absent, but the trusted policy mount stays required.
         assert!(has_mount(&wrapped.args, "--bind", state, state_target));
         assert!(has_mount(&wrapped.args, "--ro-bind-try", extra, extra));
         assert!(has_mount(&wrapped.args, "--bind-try", socket, socket));
         assert!(has_mount(
             &wrapped.args,
+            "--ro-bind",
+            socket,
+            Path::new(SANDBOX_HUB_SOCKET)
+        ));
+        assert!(has_mount(
+            &wrapped.args,
             "--ro-bind-try",
             credential,
             credential_target
+        ));
+    }
+
+    #[test]
+    fn reserves_a_non_socket_policy_endpoint_when_no_hub_is_supplied() {
+        let temp = TempDir::new();
+        let mut spec = spec(&temp.0);
+        spec.hub_socket = None;
+
+        let args = build_args(&spec);
+
+        assert!(has_mount(
+            &args,
+            "--ro-bind",
+            Path::new(SANDBOX_HUB_PLACEHOLDER),
+            Path::new(SANDBOX_HUB_SOCKET)
+        ));
+        assert!(!has_mount(
+            &args,
+            "--ro-bind-try",
+            Path::new(SANDBOX_HUB_PLACEHOLDER),
+            Path::new(SANDBOX_HUB_SOCKET)
         ));
     }
 
@@ -1350,6 +1578,57 @@ mod tests {
         )];
         let error = wrap(&launch, &spec).unwrap_err();
         assert!(error.contains("fake home"), "{error}");
+    }
+
+    #[test]
+    fn refuses_writable_mounts_that_overlap_the_sandbox_marker() {
+        let temp = TempDir::new();
+        let launch = launch(&temp.0);
+        for target in [
+            "/",
+            SANDBOX_MARKER,
+            "/.jgt-team-dev-sandbox/child",
+            "/tmp/../.jgt-team-dev-sandbox",
+        ] {
+            let mut project_spec = spec(&temp.0);
+            project_spec.project = target.into();
+            assert!(wrap(&launch, &project_spec).is_err(), "project: {target}");
+
+            let mut home_spec = spec(&temp.0);
+            home_spec.home = target.into();
+            assert!(wrap(&launch, &home_spec).is_err(), "home: {target}");
+        }
+
+        let mut spec = spec(&temp.0);
+        spec.session_state[0].1 = spec.home.join("../../.jgt-team-dev-sandbox");
+        assert!(wrap(&launch, &spec).is_err());
+
+        spec.session_state.clear();
+        spec.hub_socket = Some(PathBuf::from(SANDBOX_MARKER));
+        assert!(wrap(&launch, &spec).is_err());
+    }
+
+    #[test]
+    fn reserves_the_trusted_sandbox_hub_socket_from_other_mounts() {
+        let temp = TempDir::new();
+        let launch = launch(&temp.0);
+        for target in [SANDBOX_HUB_SOCKET, "/.jgt-team-dev-sandbox-hub.sock/child"] {
+            let mut project_spec = spec(&temp.0);
+            project_spec.project = target.into();
+            assert!(wrap(&launch, &project_spec).is_err(), "project: {target}");
+
+            let mut home_spec = spec(&temp.0);
+            home_spec.home = target.into();
+            assert!(wrap(&launch, &home_spec).is_err(), "home: {target}");
+
+            let mut extra_spec = spec(&temp.0);
+            extra_spec.extra_read_only_mounts = vec![target.into()];
+            assert!(wrap(&launch, &extra_spec).is_err(), "extra mount: {target}");
+        }
+
+        let mut state_spec = spec(&temp.0);
+        state_spec.session_state[0].1 = PathBuf::from(SANDBOX_HUB_SOCKET);
+        assert!(wrap(&launch, &state_spec).is_err());
     }
 
     #[test]

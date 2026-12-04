@@ -26,7 +26,16 @@ fn test_data_dir() -> &'static std::path::Path {
 }
 
 fn hub_with(db: Db, config: Config) -> SharedHub {
-    Hub::with_data_dir(db, config, test_data_dir().to_path_buf())
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let data_dir = test_data_dir().join(format!("hub-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(data_dir.join("config.toml"), toml::to_string(&config).unwrap()).unwrap();
+    Hub::with_data_dir(db, config, data_dir)
+}
+
+fn save_test_config(hub: &Hub, config: Config) {
+    std::fs::write(hub.data_dir().join("config.toml"), toml::to_string(&config).unwrap()).unwrap();
+    *hub.config.write().unwrap() = config;
 }
 
 fn hub() -> SharedHub {
@@ -128,6 +137,17 @@ fn register_req(
         parent: None,
         token,
     }
+}
+
+fn policy_test_token(hub: &Hub, data: &std::path::Path, project: &std::path::Path) -> String {
+    let id = ulid::Ulid::generate().to_string();
+    let parent = hub.db.current_coordinator(project.to_str().unwrap()).unwrap();
+    let role = if parent.is_some() { "coder" } else { "coordinator" };
+    let token = jgt_core::sandbox_token::issue_launch(data, project, Some(role), parent.as_ref().map(|s| s.id.as_str()), Some(&id), false).unwrap().0;
+    let mut req = register_req(&id, project, Some(role), Some(token.clone()));
+    req.parent = parent.map(|s| s.id);
+    hub.register_sandbox(&req, project).unwrap();
+    token
 }
 
 #[test]
@@ -321,6 +341,344 @@ async fn the_sandbox_socket_rejects_untagged_registers_and_tags_token_registers(
 
     host_server.abort();
     sandbox_server.abort();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn the_sandbox_git_policy_is_authorized_scoped_and_live() {
+    use crate::routes;
+    use axum::http::StatusCode;
+    use jgt_core::{ClientError, HubClient};
+
+    let (hub, data_dir) = token_test_hub("sandbox-git-policy");
+    let mut config = hub.config();
+    config.git.branch_pattern = "feature/{key}-{slug}".into();
+    config.git.auto_commit = false;
+    config.git.auto_push = false;
+    config.git.auto_open_pr = true;
+    config.git.auto_merge_pr = false;
+    let configured_git = config.git.clone();
+    std::fs::write(data_dir.join("config.toml"), toml::to_string(&config).unwrap()).unwrap();
+
+    let independent_project = data_dir.join("independent-project");
+    let default_project = data_dir.join("default-project");
+    std::fs::create_dir_all(&independent_project).unwrap();
+    std::fs::create_dir_all(&default_project).unwrap();
+    let independent_project = independent_project.canonicalize().unwrap();
+    let default_project = default_project.canonicalize().unwrap();
+    hub.config()
+        .team
+        .set_team_type_in(&data_dir, &independent_project, TeamType::Independent)
+        .unwrap();
+    hub.config()
+        .team
+        .set_team_type_in(&data_dir, &default_project, TeamType::Default)
+        .unwrap();
+    let independent_token = policy_test_token(&hub, &data_dir, &independent_project);
+    let default_token = policy_test_token(&hub, &data_dir, &default_project);
+    let sandbox_socket = jgt_core::paths::sandbox_socket_path(&data_dir);
+    let host_socket = data_dir.join("host.sock");
+    let sandbox_server = serve_hub(routes::sandbox_router(hub.clone()), &sandbox_socket).await;
+    let host_server = serve_hub(routes::router(hub.clone()), &host_socket).await;
+
+    let anonymous = HubClient::new(sandbox_socket.clone());
+    let error = anonymous
+        .get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ClientError::Status { status, .. } if status == StatusCode::FORBIDDEN));
+
+    let invalid = HubClient::new(sandbox_socket.clone()).with_token(Some("invalid-token".into()));
+    let error = invalid
+        .get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ClientError::Status { status, .. } if status == StatusCode::FORBIDDEN));
+
+    let independent = HubClient::new(sandbox_socket.clone()).with_token(Some(independent_token));
+    let independent_policy = independent
+        .get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy")
+        .await
+        .unwrap();
+    assert_eq!(independent_policy.team_type, TeamType::Independent);
+    assert_eq!(independent_policy.git.branch_pattern, configured_git.branch_pattern);
+    assert!(independent_policy.git.auto_commit);
+    assert!(independent_policy.git.auto_push);
+    assert!(independent_policy.git.auto_open_pr);
+    assert!(independent_policy.git.auto_merge_pr);
+
+    let default = HubClient::new(sandbox_socket.clone()).with_token(Some(default_token));
+    let default_policy = default
+        .get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy?project=independent-project")
+        .await
+        .unwrap();
+    assert_eq!(default_policy.team_type, TeamType::Default);
+    assert_eq!(default_policy.git, configured_git);
+
+    // A request arriving on the ordinary host socket has no sandbox origin and cannot read policy.
+    let error = HubClient::new(host_socket.clone())
+        .get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ClientError::Status { status, .. } if status == StatusCode::NOT_FOUND));
+
+    // The still-running sandbox sees a host-side team-type change on its next request.
+    hub.config()
+        .team
+        .set_team_type_in(&data_dir, &independent_project, TeamType::Default)
+        .unwrap();
+    let changed_type = independent
+        .get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy")
+        .await
+        .unwrap();
+    assert_eq!(changed_type.team_type, TeamType::Default);
+    assert_eq!(changed_type.git, configured_git);
+
+    // A direct host settings edit is visible without changing the hub's cached config.
+    config.git.branch_pattern = "review/{key}-{title}".into();
+    config.git.auto_commit = true;
+    config.git.auto_push = true;
+    config.git.auto_open_pr = false;
+    config.git.auto_merge_pr = true;
+    std::fs::write(data_dir.join("config.toml"), toml::to_string(&config).unwrap()).unwrap();
+    let changed_config = independent
+        .get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy")
+        .await
+        .unwrap();
+    assert_eq!(changed_config.team_type, TeamType::Default);
+    assert_eq!(changed_config.git.branch_pattern, "review/{key}-{title}");
+    assert!(changed_config.git.auto_commit);
+    assert!(changed_config.git.auto_push);
+    assert!(!changed_config.git.auto_open_pr);
+    assert!(changed_config.git.auto_merge_pr);
+
+    sandbox_server.abort();
+    host_server.abort();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn sandbox_git_policy_rejects_bad_registry_without_migrating_or_rewriting_it() {
+    use crate::routes;
+    use axum::http::StatusCode;
+    use jgt_core::{ClientError, HubClient};
+
+    let (hub, data_dir) = token_test_hub("sandbox-policy-registry");
+    std::fs::write(data_dir.join("config.toml"), toml::to_string(&Config::default()).unwrap()).unwrap();
+    let project = data_dir.join("project");
+    std::fs::create_dir_all(project.join(".team")).unwrap();
+    std::fs::write(project.join(".team/config.toml"), "[team]\ntype = 'independent'\n").unwrap();
+    let token = policy_test_token(&hub, &data_dir, &project);
+    let socket = jgt_core::paths::sandbox_socket_path(&data_dir);
+    let server = serve_hub(routes::sandbox_router(hub), &socket).await;
+    let client = HubClient::new(socket).with_token(Some(token));
+    let registry = jgt_core::registry::file(&data_dir);
+
+    let error = client.get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy").await.unwrap_err();
+    assert!(matches!(error, ClientError::Status { status, .. } if status == StatusCode::INTERNAL_SERVER_ERROR));
+    assert!(!registry.exists());
+
+    jgt_core::registry::set_team_type(&data_dir, &project, TeamType::Default).unwrap();
+    let before = std::fs::read(&registry).unwrap();
+    let policy = client.get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy").await.unwrap();
+    assert_eq!(policy.team_type, TeamType::Default);
+    assert_eq!(policy.git, jgt_core::config::Git::default());
+    assert_eq!(std::fs::read(&registry).unwrap(), before);
+
+    jgt_core::registry::set_team_type(&data_dir, &project, TeamType::Independent).unwrap();
+    let before = std::fs::read(&registry).unwrap();
+    let policy = client.get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy").await.unwrap();
+    assert_eq!(policy.team_type, TeamType::Independent);
+    assert!(policy.git.auto_commit && policy.git.auto_push && policy.git.auto_open_pr && policy.git.auto_merge_pr);
+    assert_eq!(std::fs::read(&registry).unwrap(), before);
+
+    for invalid in ["[teams\n", "[other]\nvalue = 1\n", "[teams]\n'/other' = 'unknown'\n"] {
+        std::fs::write(&registry, invalid).unwrap();
+        let error = client.get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy").await.unwrap_err();
+        assert!(matches!(error, ClientError::Status { status, .. } if status == StatusCode::INTERNAL_SERVER_ERROR));
+        assert_eq!(std::fs::read_to_string(&registry).unwrap(), invalid);
+    }
+
+    std::fs::remove_file(&registry).unwrap();
+    std::fs::create_dir(&registry).unwrap();
+    let error = client.get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy").await.unwrap_err();
+    assert!(matches!(error, ClientError::Status { status, .. } if status == StatusCode::INTERNAL_SERVER_ERROR));
+    assert!(registry.is_dir());
+    std::fs::remove_dir(&registry).unwrap();
+
+    let other = data_dir.join("other");
+    assert_eq!(
+        jgt_core::registry::set_team_type(&data_dir, &other, TeamType::Independent).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert!(!registry.exists());
+    let error = client.get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy").await.unwrap_err();
+    assert!(matches!(error, ClientError::Status { status, .. } if status == StatusCode::INTERNAL_SERVER_ERROR));
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn sandbox_git_policy_persists_trusted_first_run_settings_and_rejects_loss() {
+    use crate::routes;
+    use axum::http::StatusCode;
+    use jgt_core::{ClientError, HubClient};
+
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let data_dir = std::env::temp_dir().join(format!(
+        "jgt-hub-policy-settings-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let hub = Hub::with_data_dir(
+        Db::open(std::path::Path::new(":memory:")).unwrap(),
+        Config::default(),
+        data_dir.clone(),
+    );
+    let project = data_dir.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    jgt_core::registry::set_team_type(&data_dir, &project, TeamType::Default).unwrap();
+    let token = policy_test_token(&hub, &data_dir, &project);
+    let socket = jgt_core::paths::sandbox_socket_path(&data_dir);
+    let server = serve_hub(routes::sandbox_router(hub), &socket).await;
+    let client = HubClient::new(socket).with_token(Some(token));
+    let settings = data_dir.join("config.toml");
+
+    let initial = client.get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy").await.unwrap();
+    assert_eq!(initial.git, jgt_core::config::Git::default());
+    assert_eq!(Config::try_load_from(&settings).unwrap().git, jgt_core::config::Git::default());
+    assert!(data_dir.join("config.toml.initialized").is_file());
+
+    std::fs::write(&settings, "[git]\nauto_commit = true\nauto_push = false\nauto_open_pr = false\nauto_merge_pr = false\nbranch_pattern = 'host/{key}'\n[team]\nmodel = 'unrelated-placeholder'\n").unwrap();
+    let edited = client.get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy").await.unwrap();
+    assert!(edited.git.auto_commit);
+    assert_eq!(edited.git.branch_pattern, "host/{key}");
+    assert!(!edited.git.auto_push && !edited.git.auto_open_pr && !edited.git.auto_merge_pr);
+    let response = client.get::<serde_json::Value>("/v1/sandbox/git-policy").await.unwrap();
+    assert!(!response.to_string().contains("unrelated-placeholder"));
+
+    for invalid in ["[git\n", "[git]\nauto_commit = 'true'\n", "[notifications]\nenabled = 'private-placeholder'\n"] {
+        std::fs::write(&settings, invalid).unwrap();
+        let error = client.get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy").await.unwrap_err();
+        assert!(matches!(error, ClientError::Status { status, .. } if status == StatusCode::INTERNAL_SERVER_ERROR));
+        assert!(!error.to_string().contains("private-placeholder"));
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), invalid);
+    }
+
+    let unreadable = [0xff, 0xfe];
+    std::fs::write(&settings, unreadable).unwrap();
+    let error = client.get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy").await.unwrap_err();
+    assert!(matches!(error, ClientError::Status { status, .. } if status == StatusCode::INTERNAL_SERVER_ERROR));
+    assert_eq!(std::fs::read(&settings).unwrap(), unreadable);
+
+    std::fs::write(&settings, "[git]\nauto_commit = true\nauto_push = false\nauto_open_pr = false\nauto_merge_pr = false\nbranch_pattern = 'configured/{key}'\n").unwrap();
+    let configured = client.get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy").await.unwrap();
+    assert!(configured.git.auto_commit);
+    assert_eq!(configured.git.branch_pattern, "configured/{key}");
+    std::fs::remove_file(&settings).unwrap();
+    let error = client.get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy").await.unwrap_err();
+    assert!(matches!(error, ClientError::Status { status, .. } if status == StatusCode::INTERNAL_SERVER_ERROR));
+    std::fs::create_dir(&settings).unwrap();
+    let error = client.get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy").await.unwrap_err();
+    assert!(matches!(error, ClientError::Status { status, .. } if status == StatusCode::INTERNAL_SERVER_ERROR));
+    assert!(settings.is_dir());
+    std::fs::remove_dir(&settings).unwrap();
+
+    server.abort();
+    let restarted = Hub::with_data_dir(
+        Db::open(std::path::Path::new(":memory:")).unwrap(),
+        Config::default(),
+        data_dir.clone(),
+    );
+    assert!(matches!(restarted.git_policy_if_registered(&project), Err(HubError::Internal(_))));
+    assert!(!settings.exists());
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn sandbox_git_policy_initializes_defaults_concurrently() {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let data_dir = std::env::temp_dir().join(format!(
+        "jgt-hub-policy-concurrent-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let hub = Hub::with_data_dir(
+        Db::open(std::path::Path::new(":memory:")).unwrap(),
+        Config::default(),
+        data_dir.clone(),
+    );
+    let project = data_dir.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    jgt_core::registry::set_team_type(&data_dir, &project, TeamType::Default).unwrap();
+
+    std::thread::scope(|scope| {
+        let workers = (0..8)
+            .map(|_| {
+                let hub = hub.clone();
+                let project = project.clone();
+                scope.spawn(move || hub.git_policy_if_registered(&project).unwrap().unwrap().git)
+            })
+            .collect::<Vec<_>>();
+        for worker in workers {
+            assert_eq!(worker.join().unwrap(), jgt_core::config::Git::default());
+        }
+    });
+
+    let settings = data_dir.join("config.toml");
+    assert_eq!(Config::try_load_from(&settings).unwrap().git, jgt_core::config::Git::default());
+    assert!(data_dir.join("config.toml.initialized").is_file());
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn sandbox_git_policy_fails_closed_for_ambiguous_missing_settings() {
+    let (initial_hub, data_dir) = token_test_hub("sandbox-policy-ambiguous-missing");
+    drop(initial_hub);
+    let project = data_dir.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    jgt_core::registry::set_team_type(&data_dir, &project, TeamType::Default).unwrap();
+    std::fs::write(data_dir.join("jg-team-dev.db"), b"existing installation").unwrap();
+    let hub = Hub::with_data_dir_and_cli(Db::open(std::path::Path::new(":memory:")).unwrap(), Config::default(), data_dir.clone(), None);
+    let settings = data_dir.join("config.toml");
+
+    let error = hub.git_policy_if_registered(&project).unwrap_err();
+    let HubError::Internal(error) = error else { panic!("expected an internal host-settings error") };
+    assert!(error.to_string().contains("restore a valid host config.toml"));
+    assert!(!settings.exists());
+    assert!(data_dir.join("config.toml.initialized").is_file());
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn sandbox_git_policy_does_not_default_after_an_initial_invalid_settings_file() {
+    use crate::routes;
+    use axum::http::StatusCode;
+    use jgt_core::{ClientError, HubClient};
+
+    let (hub, data_dir) = token_test_hub("sandbox-policy-first-invalid");
+    let project = data_dir.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    jgt_core::registry::set_team_type(&data_dir, &project, TeamType::Default).unwrap();
+    let token = policy_test_token(&hub, &data_dir, &project);
+    let socket = jgt_core::paths::sandbox_socket_path(&data_dir);
+    let server = serve_hub(routes::sandbox_router(hub), &socket).await;
+    let client = HubClient::new(socket).with_token(Some(token));
+    let settings = data_dir.join("config.toml");
+
+    std::os::unix::fs::symlink("missing-settings", &settings).unwrap();
+    let error = client.get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy").await.unwrap_err();
+    assert!(matches!(error, ClientError::Status { status, .. } if status == StatusCode::INTERNAL_SERVER_ERROR));
+    std::fs::remove_file(&settings).unwrap();
+    let error = client.get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy").await.unwrap_err();
+    assert!(matches!(error, ClientError::Status { status, .. } if status == StatusCode::INTERNAL_SERVER_ERROR));
+
+    server.abort();
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
@@ -2243,6 +2601,13 @@ mod board {
         team_for_hub(hub, ws)
     }
 
+    fn unregistered_team_in(ws: &str) -> Team {
+        let hub = hub();
+        let team = team_for_hub(hub, ws);
+        std::fs::write(jgt_core::registry::file(team.hub.data_dir()), "[teams]\n").unwrap();
+        team
+    }
+
     fn team_with_verifier_in(
         ws: &str,
         data_dir: &std::path::Path,
@@ -2256,6 +2621,9 @@ mod board {
         config.git.auto_open_pr = true;
         config.git.auto_merge_pr = true;
         config.git.branch_pattern = "feature/{key}-{slug}".into();
+        if !data_dir.join("config.toml").exists() {
+            std::fs::write(data_dir.join("config.toml"), toml::to_string(&config).unwrap()).unwrap();
+        }
         let hub = Hub::with_data_dir_and_verifier_for_test(
             Db::open(db_path).unwrap(),
             config,
@@ -2281,6 +2649,7 @@ mod board {
     }
 
     fn team_for_hub(hub: SharedHub, ws: &str) -> Team {
+        jgt_core::registry::register_team_type(hub.data_dir(), std::path::Path::new(ws), TeamType::Default).unwrap();
         let coord = session(&hub, "coord", jgt_core::COORDINATOR, ws, None);
         let coder = session(&hub, "coder", "coder", ws, Some(&coord.id));
         let reviewer = hub.db.session_by_external(Harness::ClaudeCode, "reviewer").unwrap()
@@ -2304,7 +2673,7 @@ mod board {
     fn set_team_type(team: &Team, team_type: TeamType) {
         Config::default()
             .team
-            .set_team_type_in(test_data_dir(), std::path::Path::new(&team.ws), team_type)
+            .set_team_type_in(team.hub.data_dir(), std::path::Path::new(&team.ws), team_type)
             .unwrap();
     }
 
@@ -2592,7 +2961,7 @@ mod board {
             config.git.auto_push = auto_push;
             config.git.auto_open_pr = auto_open_pr;
             config.git.auto_merge_pr = auto_merge_pr;
-            *self.hub.config.write().unwrap() = config;
+            save_test_config(&self.hub, config);
         }
 
         fn test(&self, t: &Task, status: TestStatus) -> Result<Task, HubError> {
@@ -3720,6 +4089,7 @@ mod board {
     #[test]
     fn worker_id_exact_and_prefix_lookups() {
         let hub = hub();
+        jgt_core::registry::set_team_type(hub.data_dir(), std::path::Path::new(WS), TeamType::Default).unwrap();
         let coord = session_with_id(
             &hub,
             "01ARZ3NDEK0000000000000001",
@@ -6951,11 +7321,513 @@ mod board {
     }
 
     #[test]
+    fn coordinator_cannot_advance_a_user_placed_git_card_without_approval_or_a_recorded_skip() {
+        let t = team();
+
+        let missing_test = t.working("missing test");
+        let missing_test = t.user_move(&missing_test, Review);
+        let missing_test = t.review(&missing_test, ReviewDecision::Approved, vec![]).unwrap();
+        let missing_test = t.user_move(&missing_test, ToMerge);
+        let why = conflict(t.mv_with_reason(&missing_test, Done, "OK merge"));
+        assert!(why.contains("green test"), "{why}");
+
+        let missing = t.working("missing review");
+        t.mv(&missing, Testing).unwrap();
+        t.test(&missing, TestStatus::Pass).unwrap();
+        let missing = t.user_move(&missing, ToMerge);
+        let why = conflict(t.mv_with_reason(&missing, Done, "OK merge"));
+        assert!(why.contains("needs a review"), "{why}");
+
+        let failed = t.working("failed test");
+        t.mv(&failed, Testing).unwrap();
+        t.test(&failed, TestStatus::Fail).unwrap();
+        let failed = t.user_move(&failed, ToMerge);
+        let why = conflict(t.mv_with_reason(&failed, Done, "OK merge"));
+        assert!(why.contains("green test"), "{why}");
+
+        let changes = t.working("requested changes");
+        let changes = t.pass(&changes, ReviewDecision::Changes, vec![critical()]);
+        let changes = t.user_move(&changes, ToMerge);
+        let why = conflict(t.mv_with_reason(&changes, Done, "OK merge"));
+        assert!(why.contains("the reviewer requested changes"), "{why}");
+    }
+
+    #[test]
+    fn coordinator_can_advance_a_git_card_with_approved_review_or_recorded_skip() {
+        let t = team();
+
+        let approved = t.working("approved");
+        let approved = t.pass(&approved, ReviewDecision::Approved, vec![]);
+        let approved = t.user_move(&approved, ToMerge);
+        let done = t.mv_with_reason(&approved, Done, "OK merge").unwrap();
+        assert_eq!(done.task.status, Done);
+        assert_eq!(done.git_steps, ["merge_pr"]);
+
+        let skipped = t.working("docs only");
+        t.mv(&skipped, Testing).unwrap();
+        t.test(&skipped, TestStatus::Pass).unwrap();
+        let skipped = t.mv_with_reason(&skipped, ToCommit, "review skipped: docs only").unwrap().task;
+        let skipped = t.user_move(&skipped, ToMerge);
+        let done = t.mv_with_reason(&skipped, Done, "OK merge").unwrap();
+        assert_eq!(done.task.status, Done);
+        assert_eq!(done.git_steps, ["merge_pr"]);
+    }
+
+    #[test]
+    fn user_moves_without_a_green_test_and_approved_review_do_not_run_git_steps() {
+        for scenario in ["missing test", "failed test", "missing review", "changes requested"] {
+            for source in [Review, ToCommit, ToPush, ToOpenPr, ToMerge] {
+                let t = team();
+                t.set_git_switches(true, true, true, true);
+                let task = t.working(scenario);
+                let reviewed = match scenario {
+                    "missing test" => {
+                        let task = t.user_move(&task, Review);
+                        t.review(&task, ReviewDecision::Approved, vec![]).unwrap()
+                    }
+                    "failed test" => {
+                        t.mv(&task, Testing).unwrap();
+                        t.test(&task, TestStatus::Fail).unwrap();
+                        let task = t.user_move(&task, Review);
+                        t.review(&task, ReviewDecision::Approved, vec![]).unwrap()
+                    }
+                    "missing review" => {
+                        t.mv(&task, Testing).unwrap();
+                        t.test(&task, TestStatus::Pass).unwrap();
+                        t.mv(&task, Review).unwrap()
+                    }
+                    "changes requested" => t.pass(&task, ReviewDecision::Changes, vec![critical()]),
+                    _ => unreachable!(),
+                };
+
+                let task = if source == Review {
+                    reviewed
+                } else {
+                    let messages = inbox(&t.hub, &t.coord).len();
+                    let notifications = notices(&t.hub, &t.coord).len();
+                    let placed = t.user_mv_full(&reviewed, source).unwrap();
+                    assert_eq!(placed.task.status, source, "{scenario}, {source:?}");
+                    assert!(placed.git_steps.is_empty(), "{scenario}, {source:?}");
+                    assert!(placed.coordinator.is_none(), "{scenario}, {source:?}");
+                    assert_eq!(inbox(&t.hub, &t.coord).len(), messages, "{scenario}, {source:?}");
+                    assert_eq!(notices(&t.hub, &t.coord).len(), notifications, "{scenario}, {source:?}");
+                    placed.task
+                };
+
+                let task = if source.is_git_stage() && source != ToMerge {
+                    let messages = inbox(&t.hub, &t.coord).len();
+                    let notifications = notices(&t.hub, &t.coord).len();
+                    let moved = t.user_mv_full(&task, ToMerge).unwrap();
+                    assert_eq!(moved.task.status, ToMerge, "{scenario}, {source:?}");
+                    assert!(moved.git_steps.is_empty(), "{scenario}, {source:?}");
+                    assert!(moved.coordinator.is_none(), "{scenario}, {source:?}");
+                    assert_eq!(inbox(&t.hub, &t.coord).len(), messages, "{scenario}, {source:?}");
+                    assert_eq!(notices(&t.hub, &t.coord).len(), notifications, "{scenario}, {source:?}");
+                    moved.task
+                } else {
+                    task
+                };
+                let messages = inbox(&t.hub, &t.coord).len();
+                let done = t.user_mv_full(&task, Done).unwrap();
+                assert_eq!(done.task.status, Done, "{scenario}, {source:?}");
+                assert!(done.git_steps.is_empty(), "{scenario}, {source:?}");
+                assert!(done.coordinator.is_none(), "{scenario}, {source:?}");
+                assert_eq!(inbox(&t.hub, &t.coord).len(), messages, "{scenario}, {source:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn user_moves_in_an_unregistered_workspace_stay_manual_without_git_dispatch() {
+        let folder = temp_project("unregistered-manual-moves");
+        let t = unregistered_team_in(folder.to_str().unwrap());
+        t.set_git_switches(true, true, true, true);
+        let task = t.working("standalone workspace");
+        let reviewed = t.pass(&task, ReviewDecision::Approved, vec![]);
+        let messages = inbox(&t.hub, &t.coord).len();
+        let notifications = notices(&t.hub, &t.coord).len();
+
+        let placed = t.user_mv_full(&reviewed, ToCommit).unwrap();
+        assert_eq!(placed.task.status, ToCommit);
+        assert!(placed.git_steps.is_empty());
+        assert_eq!(placed.branch, None);
+        assert!(placed.coordinator.is_none());
+        assert_eq!(inbox(&t.hub, &t.coord).len(), messages);
+        assert_eq!(notices(&t.hub, &t.coord).len(), notifications);
+
+        let done = t.user_mv_full(&placed.task, Done).unwrap();
+        assert_eq!(done.task.status, Done);
+        assert!(done.git_steps.is_empty());
+        assert_eq!(done.branch, None);
+        assert!(done.coordinator.is_none());
+        assert_eq!(inbox(&t.hub, &t.coord).len(), messages);
+        assert_eq!(notices(&t.hub, &t.coord).len(), notifications);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn user_moves_without_host_policy_stay_manual_without_git_dispatch() {
+        #[derive(Clone, Copy)]
+        enum PolicyLoss {
+            MissingRegistry,
+            CorruptRegistry,
+            MissingSettings,
+            CorruptSettings,
+        }
+
+        let cases = [
+            ("missing registry", PolicyLoss::MissingRegistry),
+            ("corrupt registry", PolicyLoss::CorruptRegistry),
+            ("missing settings", PolicyLoss::MissingSettings),
+            ("corrupt settings", PolicyLoss::CorruptSettings),
+        ];
+        for (name, loss) in cases {
+            let folder = temp_project(&format!("manual-move-{name}"));
+            let t = team_in(folder.to_str().unwrap());
+            let task = t.working(name);
+            let reviewed = t.pass(&task, ReviewDecision::Approved, vec![]);
+            let registry = jgt_core::registry::file(t.hub.data_dir());
+            let settings = t.hub.data_dir().join("config.toml");
+
+            match loss {
+                PolicyLoss::MissingRegistry => std::fs::remove_file(&registry).unwrap(),
+                PolicyLoss::CorruptRegistry => std::fs::write(&registry, "[teams\n").unwrap(),
+                PolicyLoss::MissingSettings => std::fs::remove_file(&settings).unwrap(),
+                PolicyLoss::CorruptSettings => {
+                    std::fs::write(&settings, "[git]\nauto_commit = 'invalid'\n").unwrap()
+                }
+            }
+
+            let messages = inbox(&t.hub, &t.coord).len();
+            let notifications = notices(&t.hub, &t.coord).len();
+            if matches!(loss, PolicyLoss::MissingRegistry | PolicyLoss::CorruptRegistry) {
+                assert!(t.user_mv_full(&reviewed, ToCommit).is_err(), "{name}");
+                assert_eq!(inbox(&t.hub, &t.coord).len(), messages, "{name}");
+                assert_eq!(notices(&t.hub, &t.coord).len(), notifications, "{name}");
+                let _ = std::fs::remove_dir_all(&folder);
+                continue;
+            }
+            let placed = t
+                .user_mv_full(&reviewed, ToCommit)
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            assert_eq!(placed.task.status, ToCommit, "{name}");
+            assert!(placed.git_steps.is_empty(), "{name}");
+            assert_eq!(placed.branch, None, "{name}");
+            assert!(placed.coordinator.is_none(), "{name}");
+            assert_eq!(inbox(&t.hub, &t.coord).len(), messages, "{name}");
+            assert_eq!(notices(&t.hub, &t.coord).len(), notifications, "{name}");
+
+            let done = t
+                .user_mv_full(&placed.task, Done)
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            assert_eq!(done.task.status, Done, "{name}");
+            assert!(done.git_steps.is_empty(), "{name}");
+            assert_eq!(done.branch, None, "{name}");
+            assert!(done.coordinator.is_none(), "{name}");
+            assert_eq!(inbox(&t.hub, &t.coord).len(), messages, "{name}");
+            assert_eq!(notices(&t.hub, &t.coord).len(), notifications, "{name}");
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+    }
+
+    #[test]
+    fn registered_default_and_independent_policies_still_authorize_user_moves() {
+        for (name, team_type) in [("default", TeamType::Default), ("independent", TeamType::Independent)] {
+            let folder = temp_project(&format!("registered-policy-{name}"));
+            let t = team_in(folder.to_str().unwrap());
+            set_team_type(&t, team_type);
+            let task = t.working(name);
+            let reviewed = t.pass(&task, ReviewDecision::Approved, vec![]);
+            let messages = inbox(&t.hub, &t.coord).len();
+
+            let moved = t.user_mv_full(&reviewed, ToMerge).unwrap();
+            assert_eq!(moved.task.status, ToMerge, "{team_type:?}");
+            assert_eq!(moved.git_steps, ["commit", "push", "open_pr"], "{team_type:?}");
+            assert!(moved.branch.is_some(), "{team_type:?}");
+            assert!(moved.coordinator.is_some(), "{team_type:?}");
+            let sent = inbox(&t.hub, &t.coord);
+            assert_eq!(sent.len(), messages + 1, "{team_type:?}");
+            assert!(sent.last().unwrap().body.contains("Run them with the git-coder now."));
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+    }
+
+    #[test]
+    fn user_moves_before_review_do_not_return_git_steps_without_review() {
+        let t = team();
+        let backlog = t.create(ActorRequest::User, "backlog", None).unwrap();
+        let done = t.user_mv_full(&backlog, Done).unwrap();
+        assert_eq!(done.task.status, Done);
+        assert!(done.git_steps.is_empty());
+        assert!(done.coordinator.is_none());
+
+        let testing = t.working("testing");
+        t.mv(&testing, Testing).unwrap();
+        t.test(&testing, TestStatus::Pass).unwrap();
+        let messages = inbox(&t.hub, &t.coord).len();
+        let done = t.user_mv_full(&testing, Done).unwrap();
+        assert_eq!(done.task.status, Done);
+        assert!(done.git_steps.is_empty());
+        assert!(done.coordinator.is_none());
+        assert_eq!(inbox(&t.hub, &t.coord).len(), messages);
+    }
+
+    #[test]
+    fn user_written_skip_is_not_a_recorded_coordinator_review_skip() {
+        let t = team();
+        t.set_git_switches(false, false, false, false);
+        let task = t.working("docs");
+        t.mv(&task, Testing).unwrap();
+        t.test(&task, TestStatus::Pass).unwrap();
+        let messages = inbox(&t.hub, &t.coord).len();
+        let notifications = notices(&t.hub, &t.coord).len();
+        let placed = t.hub.move_task(&task.id, None, &MoveTaskRequest {
+            actor: ActorRequest::User,
+            to: ToCommit,
+            position: None,
+            reason: Some("review skipped: docs only".into()),
+        }).unwrap();
+        assert_eq!(placed.task.status, ToCommit);
+        assert!(placed.git_steps.is_empty());
+        assert!(placed.coordinator.is_none());
+        assert_eq!(inbox(&t.hub, &t.coord).len(), messages);
+        assert_eq!(notices(&t.hub, &t.coord).len(), notifications);
+        let events = t.events(&placed.task);
+        let moved = events.iter().rfind(|event| event.kind == TaskEventKind::Moved).unwrap();
+        assert!(moved.meta.get("review_skipped").is_none());
+
+        // Older user moves could have recorded this metadata; they still do not authorize git.
+        t.hub.db.board(|b| b.insert_event(
+            &task.id,
+            TaskEventKind::Moved,
+            &Actor::User,
+            "review skipped: docs only",
+            &serde_json::json!({ "from": Testing, "to": ToCommit, "review_skipped": "docs only" }),
+        )).unwrap();
+
+        let why = conflict(t.mv_with_reason(&placed.task, Done, "OK commit"));
+        assert!(why.contains("needs a review"), "{why}");
+        let done = t.user_mv_full(&placed.task, Done).unwrap();
+        assert_eq!(done.task.status, Done);
+        assert!(done.git_steps.is_empty());
+        assert!(done.coordinator.is_none());
+        assert_eq!(inbox(&t.hub, &t.coord).len(), messages);
+    }
+
+    #[test]
+    fn user_moves_with_a_recorded_coordinator_skip_run_and_dispatch_git_steps() {
+        let t = team();
+        t.set_git_switches(false, false, false, false);
+        let task = t.working("docs");
+        t.mv(&task, Testing).unwrap();
+        t.test(&task, TestStatus::Pass).unwrap();
+        let skipped = t.mv_with_reason(&task, ToCommit, "review skipped: docs only").unwrap().task;
+
+        let messages = inbox(&t.hub, &t.coord).len();
+        let moved = t.user_mv_full(&skipped, ToMerge).unwrap();
+        assert_eq!(moved.git_steps, ["commit", "push", "open_pr"]);
+        assert!(moved.coordinator.is_some());
+        let sent = inbox(&t.hub, &t.coord);
+        assert_eq!(sent.len(), messages + 1);
+        assert!(sent.last().unwrap().body.contains("their OK to commit, push, open_pr"));
+        assert!(sent.last().unwrap().body.contains("Run them with the git-coder now."));
+
+        let done = t.user_mv_full(&moved.task, Done).unwrap();
+        assert_eq!(done.git_steps, ["merge_pr"]);
+        assert!(done.coordinator.is_some());
+        let messages = inbox(&t.hub, &t.coord);
+        assert!(messages.last().unwrap().body.contains("their OK to merge_pr"));
+    }
+
+    #[test]
+    fn a_new_test_pass_needs_a_fresh_approval_or_valid_skip_before_git_steps() {
+        let t = team();
+        t.set_git_switches(false, false, false, false);
+
+        let stale = t.working("stale approval");
+        let stale = t.pass(&stale, ReviewDecision::Approved, vec![]);
+        let testing = t.user_move(&stale, Testing);
+        assert!(testing.review_result.is_none(), "the old approval is invalidated");
+        let mut task = t.test(&testing, TestStatus::Pass).unwrap();
+        let messages = inbox(&t.hub, &t.coord).len();
+        for to in [ToCommit, ToPush, ToOpenPr, ToMerge, Done] {
+            let moved = t.user_mv_full(&task, to).unwrap();
+            assert_eq!(moved.task.status, to);
+            assert!(moved.git_steps.is_empty(), "{to:?} must not use the old approval");
+            assert!(moved.coordinator.is_none(), "{to:?} must not dispatch git work");
+            assert_eq!(inbox(&t.hub, &t.coord).len(), messages, "{to:?}");
+            task = moved.task;
+        }
+
+        let changes = t.working("requested changes");
+        let changes = t.pass(&changes, ReviewDecision::Changes, vec![critical()]);
+        let testing = t.user_move(&changes, Testing);
+        let working = t.user_move(&testing, Working);
+        assert_eq!(working.review_result.as_ref().map(|r| r.decision), Some(ReviewDecision::Changes));
+        assert_eq!(working.review_result.as_ref().map(|r| r.findings.len()), Some(1));
+        t.user_move(&working, OnQueue);
+
+        let fresh = t.working("fresh approval");
+        let old_approval = t.pass(&fresh, ReviewDecision::Approved, vec![]);
+        let testing = t.user_move(&old_approval, Testing);
+        let testing = t.test(&testing, TestStatus::Pass).unwrap();
+        let review = t.mv(&testing, Review).unwrap();
+        let approved = t.review(&review, ReviewDecision::Approved, vec![]).unwrap();
+        let before = inbox(&t.hub, &t.coord).len();
+        let moved = t.user_mv_full(&approved, ToMerge).unwrap();
+        assert_eq!(moved.git_steps, ["commit", "push", "open_pr"]);
+        assert!(moved.coordinator.is_some());
+        let sent = inbox(&t.hub, &t.coord);
+        assert_eq!(sent.len(), before + 1);
+        let branch = moved.branch.as_deref().unwrap();
+        assert_eq!(sent.last().unwrap().body, format!(
+            "[jg-team-dev] The user moved {} from Review to To merge: their OK to commit, push, open_pr. Branch: {branch}. Run them with the git-coder now.",
+            moved.task.key
+        ));
+
+        let stale_skip = t.working("skip after new test");
+        let stale_skip = t.pass(&stale_skip, ReviewDecision::Approved, vec![]);
+        let testing = t.user_move(&stale_skip, Testing);
+        let testing = t.test(&testing, TestStatus::Pass).unwrap();
+        let skipped = t.mv_with_reason(&testing, ToCommit, "review skipped: docs only").unwrap();
+        assert!(skipped.task.review_result.is_none(), "the skip does not restore the old approval");
+        let before = inbox(&t.hub, &t.coord).len();
+        let moved = t.user_mv_full(&skipped.task, ToMerge).unwrap();
+        assert_eq!(moved.git_steps, ["commit", "push", "open_pr"]);
+        assert!(moved.coordinator.is_some());
+        let sent = inbox(&t.hub, &t.coord);
+        assert_eq!(sent.len(), before + 1);
+        assert!(sent.last().unwrap().body.contains("their OK to commit, push, open_pr"));
+        assert!(sent.last().unwrap().body.contains("Run them with the git-coder now."));
+    }
+
+    #[test]
+    fn requeued_approved_results_do_not_dispatch_manual_git_steps() {
+        for destination in [Backlog, OnQueue] {
+            let t = team();
+            t.set_git_switches(false, false, false, false);
+            let task = t.working("requeued approval");
+            let approved = t.pass(&task, ReviewDecision::Approved, vec![]);
+
+            let queued = t.user_move(&approved, destination);
+            assert_eq!(queued.test_result, None, "{destination:?}: green test is stale");
+            assert_eq!(queued.review_result, None, "{destination:?}: approval is stale");
+
+            let messages = inbox(&t.hub, &t.coord).len();
+            let notifications = notices(&t.hub, &t.coord).len();
+            let placed = t.user_mv_full(&queued, ToCommit).unwrap();
+            assert!(placed.git_steps.is_empty(), "{destination:?}");
+            assert!(placed.coordinator.is_none(), "{destination:?}");
+            assert_eq!(inbox(&t.hub, &t.coord).len(), messages, "{destination:?}");
+            assert_eq!(notices(&t.hub, &t.coord).len(), notifications, "{destination:?}");
+
+            let testing = t.user_move(&placed.task, Testing);
+            let testing = t.test(&testing, TestStatus::Pass).unwrap();
+            let review = t.mv(&testing, Review).unwrap();
+            let approved = t.review(&review, ReviewDecision::Approved, vec![]).unwrap();
+            let messages = inbox(&t.hub, &t.coord).len();
+            let moved = t.user_mv_full(&approved, ToMerge).unwrap();
+            assert_eq!(moved.git_steps, ["commit", "push", "open_pr"], "{destination:?}");
+            assert!(moved.coordinator.is_some(), "{destination:?}");
+            let sent = inbox(&t.hub, &t.coord);
+            assert_eq!(sent.len(), messages + 1, "{destination:?}");
+            assert!(sent.last().unwrap().body.contains("their OK to commit, push, open_pr"), "{destination:?}");
+            assert!(sent.last().unwrap().body.contains("Run them with the git-coder now."), "{destination:?}");
+        }
+
+        let t = team();
+        let task = t.working("requested changes survive requeue");
+        let reviewed = t.pass(&task, ReviewDecision::Changes, vec![critical()]);
+        let queued = t.user_move(&reviewed, Backlog);
+        assert_eq!(queued.test_result, None);
+        assert_eq!(queued.review_result.as_ref().map(|r| r.decision), Some(ReviewDecision::Changes));
+        assert_eq!(queued.review_result.as_ref().map(|r| r.findings.len()), Some(1));
+    }
+
+    #[test]
+    fn requeued_skip_does_not_authorize_manual_git_steps() {
+        for destination in [Backlog, OnQueue] {
+            let t = team();
+            t.set_git_switches(false, false, false, false);
+            let task = t.working("requeued skip");
+            t.mv(&task, Testing).unwrap();
+            t.test(&task, TestStatus::Pass).unwrap();
+            let skipped = t.mv_with_reason(&task, ToCommit, "review skipped: docs only").unwrap();
+
+            let queued = t.user_move(&skipped.task, destination);
+            assert_eq!(queued.test_result, None, "{destination:?}: green test is stale");
+            let messages = inbox(&t.hub, &t.coord).len();
+            let notifications = notices(&t.hub, &t.coord).len();
+
+            // A fresh green test without a fresh review still cannot inherit the old skip.
+            let testing = t.user_move(&queued, Testing);
+            let testing = t.test(&testing, TestStatus::Pass).unwrap();
+            let placed = t.user_mv_full(&testing, ToCommit).unwrap();
+            assert!(placed.git_steps.is_empty(), "{destination:?}");
+            assert!(placed.coordinator.is_none(), "{destination:?}");
+            let advanced = t.user_mv_full(&placed.task, ToMerge).unwrap();
+            assert!(advanced.git_steps.is_empty(), "{destination:?}");
+            assert!(advanced.coordinator.is_none(), "{destination:?}");
+            assert_eq!(inbox(&t.hub, &t.coord).len(), messages, "{destination:?}");
+            assert_eq!(notices(&t.hub, &t.coord).len(), notifications, "{destination:?}");
+
+            let why = conflict(t.mv_with_reason(&advanced.task, Done, "OK merge"));
+            assert!(why.contains("needs a review"), "{destination:?}: {why}");
+        }
+    }
+
+    #[test]
+    fn a_recorded_skip_does_not_apply_to_a_reopened_pass() {
+        let t = team();
+        t.set_git_switches(false, false, false, false);
+        let task = t.working("docs");
+        t.mv(&task, Testing).unwrap();
+        t.test(&task, TestStatus::Pass).unwrap();
+        let skipped = t.mv_with_reason(&task, ToCommit, "review skipped: docs only").unwrap().task;
+        t.user_move(&skipped, Testing);
+        t.test(&skipped, TestStatus::Pass).unwrap();
+
+        let messages = inbox(&t.hub, &t.coord).len();
+        let moved = t.user_mv_full(&skipped, ToMerge).unwrap();
+        assert_eq!(moved.task.status, ToMerge);
+        assert!(moved.git_steps.is_empty());
+        assert!(moved.coordinator.is_none());
+        assert_eq!(inbox(&t.hub, &t.coord).len(), messages);
+        let why = conflict(t.mv_with_reason(&moved.task, Done, "OK merge"));
+        assert!(why.contains("needs a review"), "{why}");
+    }
+
+    #[test]
+    fn independent_user_moves_also_gate_git_steps() {
+        let folder = temp_project("independent-user-gate");
+        let t = team_in(folder.to_str().unwrap());
+        set_team_type(&t, TeamType::Independent);
+        let task = t.working("unchecked");
+        let task = t.user_move(&task, Review);
+        let messages = inbox(&t.hub, &t.coord).len();
+        let moved = t.user_mv_full(&task, ToMerge).unwrap();
+        assert_eq!(moved.task.status, ToMerge);
+        assert!(moved.git_steps.is_empty());
+        assert!(moved.coordinator.is_none());
+        assert!(t.user_mv_full(&moved.task, Done).is_err());
+        assert_eq!(inbox(&t.hub, &t.coord).len(), messages);
+
+        let task = t.working("approved");
+        let task = t.pass(&task, ReviewDecision::Approved, vec![]);
+        let done = t.user_mv_full(&task, Done).unwrap();
+        assert_eq!(done.task.status, ToMerge);
+        assert_eq!(done.git_steps, ["commit", "push", "open_pr"]);
+        assert!(done.coordinator.is_some());
+        assert!(inbox(&t.hub, &t.coord).last().unwrap().body.contains("Run them with the git-coder now."));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
     fn response_branch_follows_the_pattern_and_is_empty_without_git_work() {
         let t = team();
         let mut config = t.hub.config();
         config.git.branch_pattern = "feat/{key}-{slug}".into();
-        *t.hub.config.write().unwrap() = config;
+        save_test_config(&t.hub, config);
         let task = t.working("Fix the NavBar!");
         // A move before the git columns names no branch.
         let resp = t.mv_full(&task, Testing).unwrap();
@@ -6966,6 +7838,89 @@ mod board {
         let resp = t.mv_full(&reviewed, Done).unwrap();
         assert_eq!(resp.task.status, Done);
         assert_eq!(resp.branch.as_deref(), Some("feat/jgt-1-fix-the-navbar"));
+    }
+
+    #[tokio::test]
+    async fn board_and_sandbox_use_the_same_live_host_git_policy() {
+        use crate::routes;
+        use jgt_core::HubClient;
+
+        let folder = temp_project("live-policy");
+        let t = team_in(folder.to_str().unwrap());
+        let data_dir = t.hub.data_dir();
+        let token = policy_test_token(&t.hub, data_dir, &folder);
+        let socket = jgt_core::paths::sandbox_socket_path(data_dir);
+        let server = serve_hub(routes::sandbox_router(t.hub.clone()), &socket).await;
+        let client = HubClient::new(socket).with_token(Some(token));
+        let task = t.working("host policy");
+        let reviewed = t.pass(&task, ReviewDecision::Approved, vec![]);
+        let settings = data_dir.join("config.toml");
+
+        // These edits bypass the hub's cached config and are shared by both policy consumers.
+        std::fs::write(&settings, "[git]\nauto_commit = false\nauto_push = false\nauto_open_pr = false\nauto_merge_pr = false\nbranch_pattern = 'first/{key}'\n").unwrap();
+        let policy = client.get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy").await.unwrap();
+        assert_eq!(policy.team_type, TeamType::Default);
+        assert!(!policy.git.auto_commit);
+        let stopped = t.mv_full(&reviewed, Done).unwrap();
+        assert_eq!(stopped.task.status, ToCommit);
+        assert!(stopped.git_steps.is_empty());
+        assert_eq!(stopped.branch.as_deref(), Some("first/jgt-1"));
+
+        std::fs::write(&settings, "[git]\nauto_commit = true\nauto_push = true\nauto_open_pr = true\nauto_merge_pr = true\nbranch_pattern = 'second/{key}'\n").unwrap();
+        let policy = client.get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy").await.unwrap();
+        assert!(policy.git.auto_commit && policy.git.auto_push && policy.git.auto_open_pr && policy.git.auto_merge_pr);
+        let finished = t.mv_full(&stopped.task, Done).unwrap();
+        assert_eq!(finished.task.status, Done);
+        assert_eq!(finished.git_steps, ["commit", "push", "open_pr", "merge_pr"]);
+        assert_eq!(finished.branch.as_deref(), Some("second/jgt-1"));
+
+        set_team_type(&t, TeamType::Independent);
+        std::fs::write(&settings, "[git]\nauto_commit = false\nauto_push = false\nauto_open_pr = false\nauto_merge_pr = false\nbranch_pattern = 'independent/{key}'\n").unwrap();
+        let policy = client.get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy").await.unwrap();
+        assert_eq!(policy.team_type, TeamType::Independent);
+        assert!(policy.git.auto_commit && policy.git.auto_push && policy.git.auto_open_pr && policy.git.auto_merge_pr);
+        let task = t.working("independent policy");
+        let reviewed = t.pass(&task, ReviewDecision::Approved, vec![]);
+        let finished = t.mv_full(&reviewed, Done).unwrap();
+        assert_eq!(finished.task.status, ToMerge);
+        assert_eq!(finished.git_steps, ["commit", "push", "open_pr"]);
+        assert_eq!(finished.branch.as_deref(), Some("independent/jgt-2"));
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn board_git_moves_fail_closed_without_valid_host_policy() {
+        let folder = temp_project("bad-policy");
+        let t = team_in(folder.to_str().unwrap());
+        let task = t.working("host policy error");
+        let reviewed = t.pass(&task, ReviewDecision::Approved, vec![]);
+        let settings = t.hub.data_dir().join("config.toml");
+        let registry = jgt_core::registry::file(t.hub.data_dir());
+        let messages = inbox(&t.hub, &t.coord).len();
+
+        std::fs::write(&settings, "[git]\nauto_commit = 'invalid'\n").unwrap();
+        assert!(matches!(t.mv_full(&reviewed, Done), Err(HubError::Internal(_))));
+        std::fs::write(&settings, toml::to_string(&t.hub.config()).unwrap()).unwrap();
+
+        std::fs::remove_file(&registry).unwrap();
+        assert!(matches!(t.mv_full(&reviewed, Done), Err(HubError::Internal(_))));
+        assert!(!registry.exists());
+
+        let other = t.hub.data_dir().join("other");
+        assert_eq!(
+            jgt_core::registry::set_team_type(t.hub.data_dir(), &other, TeamType::Default).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert!(!registry.exists());
+        std::fs::create_dir_all(folder.join(".team")).unwrap();
+        std::fs::write(folder.join(".team/config.toml"), "[team]\ntype = 'independent'\n").unwrap();
+        assert!(matches!(t.mv_full(&reviewed, Done), Err(HubError::Internal(_))));
+        assert!(!registry.exists());
+        assert_eq!(t.get(&reviewed).status, Review);
+        assert_eq!(inbox(&t.hub, &t.coord).len(), messages);
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     /// A git repository without a remote, in a new temp folder.
@@ -7408,7 +8363,7 @@ mod board {
         let t = team();
         t.set_git_switches(false, false, false, false);
         let task = t.working("feature");
-        let task = t.pass(&task, ReviewDecision::Changes, vec![critical()]);
+        let task = t.pass(&task, ReviewDecision::Approved, vec![minor()]);
         let in_commit = t.user_move(&task, ToCommit);
         assert_eq!(in_commit.status, ToCommit);
 

@@ -857,6 +857,16 @@ impl Hub {
             .and_then(|e| column(e, "from"))
     }
 
+    fn review_skip_recorded(events: &[TaskEvent]) -> bool {
+        let column = |e: &TaskEvent, k: &str| e.meta.get(k).and_then(|v| v.as_str()).and_then(|s| s.parse::<TaskStatus>().ok());
+        events.iter().rev().find(|e| e.kind == TaskEventKind::Moved
+            && column(e, "to").is_some_and(|s| s.is_past_review())
+            && !column(e, "from").is_some_and(|s| s.is_past_review()))
+            .is_some_and(|e| matches!(e.actor, Actor::Coordinator { .. })
+                && column(e, "from") == Some(TaskStatus::Testing)
+                && e.meta["review_skipped"].as_str().is_some_and(|why| !why.trim().is_empty()))
+    }
+
     /// Whether the team does the step of the git column `status` on its own. `git` holds the
     /// switches the workspace allows (`Git::effective`).
     fn is_git_switch_on(status: TaskStatus, git: &jgt_core::config::Git) -> bool {
@@ -1039,9 +1049,8 @@ impl Hub {
         let task = self.task(id, workspace)?;
         let resolved_actor = self.actor(&req.actor, &task.workspace)?;
         let config = self.config();
-        let team_type = config
-            .team
-            .team_type_in(&self.data_dir, Path::new(&task.workspace));
+        let team_type = config.team.try_team_type_in(&self.data_dir, Path::new(&task.workspace))
+            .map_err(|_| HubError::Internal(anyhow::anyhow!("host team registry is unavailable or invalid")))?;
         if team_type == TeamType::Independent
             && resolved_actor != Actor::User
             && independent_hidden_column(req.to)
@@ -1073,7 +1082,14 @@ impl Hub {
         };
         // `policy` is what the user set; `git` is what this workspace can do of it: without a
         // remote or without `gh`, the steps that need them count as OFF (the card waits there).
-        let policy = config.git;
+        let policy_result = if req.to.is_past_review() { self.git_policy_if_registered(Path::new(&task.workspace)) } else { Ok(None) };
+        let policy_available = matches!(&policy_result, Ok(Some(_)));
+        let policy = match policy_result {
+            Ok(Some(policy)) => policy.git,
+            Ok(None) if req.to.is_past_review() && actor != Actor::User => return Err(HubError::Conflict("team is not registered on the host".into())),
+            Err(error) if actor != Actor::User => return Err(error),
+            _ => config.git.for_team(team_type),
+        };
         let saved_merge_binding =
             if req.to == TaskStatus::Done && task.status == TaskStatus::ToMerge {
                 self.db.board(|b| b.task_merge_binding(&task.id))?
@@ -1113,7 +1129,7 @@ impl Hub {
         } else {
             Default::default()
         };
-        let git = policy.effective(caps);
+        let git = if team_type == TeamType::Independent { policy.clone() } else { policy.effective(caps) };
         let wip_limit = config.team.wip_limit(Path::new(&task.workspace));
         let reason = req
             .reason
@@ -1124,6 +1140,7 @@ impl Hub {
         let mut queued = false;
         let mut follow_up_tasks = Vec::new();
         let mut git_steps = Vec::new();
+        let mut git_ready = false;
         let mut bound_branch = None;
         let mut from_status = task.status;
         let mut review_skipped = false;
@@ -1131,7 +1148,10 @@ impl Hub {
             .config
             .read()
             .unwrap_or_else(|error| error.into_inner());
-        if merge_verification.is_some() && current_config.git != policy {
+        let current_policy = if req.to.is_past_review() {
+            self.git_policy_if_registered(Path::new(&task.workspace)).ok().flatten().map(|p| p.git)
+        } else { None };
+        if merge_verification.is_some() && current_policy.as_ref() != Some(&policy) {
             return Err(independent_merge_conflict(
                 MergeVerificationFailure::TaskChanged.reason(),
             ));
@@ -1183,7 +1203,7 @@ impl Hub {
                 let current_binding = b.task_merge_binding(&task.id)?.ok_or_else(|| {
                     independent_merge_conflict(MergeVerificationFailure::TaskChanged.reason())
                 })?;
-                if !verified.still_matches(&task, &current_binding, &current_config.git) {
+                if !verified.still_matches(&task, &current_binding, &current_config.git.for_team(team_type)) {
                     return Err(independent_merge_conflict(
                         MergeVerificationFailure::TaskChanged.reason(),
                     ));
@@ -1241,16 +1261,26 @@ impl Hub {
             if team_type == TeamType::Independent
                 && from == TaskStatus::Review
                 && to == TaskStatus::ToMerge
-                && current_config.git != policy
+                && current_policy.as_ref() != Some(&policy)
             {
                 return Err(independent_merge_conflict(
                     MergeVerificationFailure::TaskChanged.reason(),
                 ));
             }
+            let entered_from_review = from.is_git_stage() && Self::entered_past_review_from(&b.events(&task.id)?) == Some(TaskStatus::Review);
+            let git_authorized = policy_available && (((from == TaskStatus::Review || independent_ci_fix_return || entered_from_review) && Self::review_passed(&task, to).is_ok())
+                || (actor != Actor::User && from == TaskStatus::Testing && Self::review_skip_allowed(&task, to, reason).is_ok())
+                || (from.is_git_stage() && task.test_result.as_ref().is_some_and(|r| r.status == TestStatus::Pass)
+                    && Self::review_skip_recorded(&b.events(&task.id)?)));
+            git_ready = git_authorized;
+            if actor != Actor::User && from.is_git_stage() && to.is_past_review() && !git_authorized {
+                return Err(HubError::Conflict(Self::review_passed(&task, to).err().unwrap_or_else(|| "Git work needs a current green test and approved review".into())));
+            }
             let moved_git_steps: Vec<String> = git
                 .steps_between(from, to)
                 .into_iter()
                 .map(String::from)
+                .filter(|_| git_authorized)
                 .collect();
             queued = to == TaskStatus::OnQueue && from != to;
             if from == to {
@@ -1386,13 +1416,14 @@ impl Hub {
             // The review is skipped by the move itself (Testing past Review), whatever an earlier
             // review left on the card; a later move past Review inherits it from the entering move.
             review_skipped = if from == TaskStatus::Testing && to.is_past_review() {
-                true
-            } else if from.is_past_review() {
-                Self::entered_past_review_from(&b.events(&task.id)?) == Some(TaskStatus::Testing)
+                actor != Actor::User
+            } else if from.is_git_stage() {
+                Self::review_skip_recorded(&b.events(&task.id)?)
             } else {
                 false
             };
-            if from == TaskStatus::Testing
+            if actor != Actor::User
+                && from == TaskStatus::Testing
                 && to.is_past_review()
                 && let Some(why) = review_skip_reason(reason)
             {
@@ -1409,10 +1440,10 @@ impl Hub {
         self.publish(changes);
         let before = from_status;
         let task = self.task(&task.id, None)?;
-        let branch = bound_branch.or_else(|| {
+        let branch = git_ready.then(|| bound_branch.or_else(|| {
             (!git_steps.is_empty() || task.status.is_git_stage())
                 .then(|| policy.branch_name(&task.key, &task.title))
-        });
+        })).flatten();
         let on_branch = branch
             .as_deref()
             .map(|b| format!(" Branch: {b}."))
@@ -1442,7 +1473,7 @@ impl Hub {
             );
             self.notify_task(&task, "success", &format!("{} is Done", task.key), &body)?;
         }
-        if task.status.is_git_stage() && before != task.status {
+        if task.status.is_git_stage() && before != task.status && git_ready {
             let (title, body) = if team_type == TeamType::Independent
                 && task.status == TaskStatus::ToMerge
             {
@@ -1494,14 +1525,13 @@ impl Hub {
             && task.status.is_past_review()
             && task.status.index() > before.index()
         {
-            let steps = git.steps_between(before, task.status);
-            if !steps.is_empty() {
+            if !git_steps.is_empty() {
                 let text = format!(
                     "[jg-team-dev] The user moved {} from {} to {}: their OK to {}.{on_branch} Run them with the git-coder now.",
                     task.key,
                     before.label(),
                     task.status.label(),
-                    steps.join(", ")
+                    git_steps.join(", ")
                 );
                 self.tell_coordinator(&task, &text)?
             } else {
@@ -1715,7 +1745,18 @@ impl Hub {
                     .take()
                     .filter(|r| r.decision == ReviewDecision::Changes);
             }
-            Testing => task.test_result = None,
+            // Returning to a user-owned queue starts a new pass too. Keep requested-change
+            // findings so the coder still has them, but do not reuse a green test or approval.
+            Backlog | OnQueue => {
+                task.test_result = task.test_result.take().filter(|t| t.status == TestStatus::Fail);
+                task.review_result = task.review_result.take().filter(|r| r.decision == ReviewDecision::Changes);
+            }
+            Testing => {
+                task.test_result = None;
+                if !task.pipeline_fix_active {
+                    task.review_result = task.review_result.take().filter(|r| r.decision == ReviewDecision::Changes);
+                }
+            }
             // Only a test of the pass that just left Testing counts for this review: an earlier
             // green test must not reach Done by a user move straight to Review.
             Review => {

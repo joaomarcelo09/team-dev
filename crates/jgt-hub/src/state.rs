@@ -10,12 +10,13 @@ use jgt_core::{
     SessionStatus, api::*, config::Config, now_ms, procs,
     repository_identity::RepositoryIdentityStore,
 };
+use std::io;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -38,6 +39,9 @@ pub struct Hub {
     /// Where the host-side team registry and sandbox tokens live. Production is jg-team-dev's
     /// data dir; tests point it at a temp folder so they never touch the user's state.
     data_dir: std::path::PathBuf,
+    config_path: PathBuf,
+    config_seen: AtomicBool,
+    first_run_settings: bool,
     /// The `jg-team-dev` CLI that starts workers asked for from a sandbox. `None` finds it next to
     /// the hub (else on PATH); tests pass a fake so no real worker starts.
     worker_cli: Option<std::path::PathBuf>,
@@ -58,6 +62,60 @@ pub struct Hub {
     /// harness may have moved the call to the background or dropped it, so the next `take` hands
     /// them out again until an ack (the PostToolUse hook of that `chat_wait`) clears them.
     unacked: Mutex<HashMap<String, Vec<i64>>>,
+}
+
+fn settings_marker_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("config.toml.initialized")
+}
+
+fn settings_marker_exists(data_dir: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(settings_marker_path(data_dir)) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(true),
+        Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "settings initialization marker is not a regular file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn settings_first_run_is_trusted(config_path: &Path, data_dir: &Path) -> bool {
+    let missing = |path: &Path| matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound);
+    if !missing(config_path) || !matches!(settings_marker_exists(data_dir), Ok(false)) {
+        return false;
+    }
+    missing(&data_dir.join("jg-team-dev.db"))
+}
+
+fn mark_settings_initialized(data_dir: &Path) -> io::Result<()> {
+    let marker = settings_marker_path(data_dir);
+    let parent = marker.parent().unwrap_or_else(|| Path::new("."));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(&marker) {
+        Ok(file) => {
+            file.sync_all()?;
+            std::fs::File::open(parent)?.sync_all()
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let metadata = std::fs::symlink_metadata(&marker)?;
+            if metadata.file_type().is_file() {
+                Ok(())
+            } else {
+                Err(io::Error::new(io::ErrorKind::InvalidData, "settings initialization marker is not a regular file"))
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn host_settings_policy_error() -> HubError {
+    HubError::Internal(anyhow::anyhow!(
+        "host settings are missing, unreadable, or invalid; restore a valid host config.toml or save host settings before retrying"
+    ))
 }
 
 pub type SharedHub = Arc<Hub>;
@@ -211,16 +269,24 @@ pub type HubResult<T> = Result<T, HubError>;
 
 impl Hub {
     pub fn new(db: Db, config: Config) -> SharedHub {
-        Self::with_data_dir(db, config, jgt_core::paths::data_dir())
+        Self::with_paths(db, config, jgt_core::paths::data_dir(), jgt_core::paths::config_path(), None)
     }
 
-    /// A hub whose team registry lives in `data_dir` (tests pass a temp folder).
+    fn with_paths(db: Db, config: Config, data_dir: PathBuf, config_path: PathBuf, worker_cli: Option<PathBuf>) -> SharedHub {
+        let resolver = Arc::new(HostRepositoryResolver::new(data_dir.clone()));
+        let verifier = Arc::new(CliMergeVerifier::with_host_runner(resolver));
+        Self::with_config_path_and_verifier(db, config, data_dir, config_path, worker_cli, verifier)
+    }
+
+    /// A hub whose registry and settings live in a test folder.
+    #[cfg(test)]
     pub fn with_data_dir(db: Db, config: Config, data_dir: std::path::PathBuf) -> SharedHub {
         Self::with_data_dir_and_cli(db, config, data_dir, None)
     }
 
     /// [`Hub::with_data_dir`] with the CLI used for sandbox-requested worker starts (tests pass a
     /// fake).
+    #[cfg(test)]
     pub fn with_data_dir_and_cli(
         db: Db,
         config: Config,
@@ -239,12 +305,31 @@ impl Hub {
         worker_cli: Option<std::path::PathBuf>,
         merge_verifier: Arc<dyn MergeVerifier>,
     ) -> SharedHub {
+        let config_path = data_dir.join("config.toml");
+        Self::with_config_path_and_verifier(db, config, data_dir, config_path, worker_cli, merge_verifier)
+    }
+
+    fn with_config_path_and_verifier(
+        db: Db, config: Config, data_dir: PathBuf, config_path: PathBuf,
+        worker_cli: Option<PathBuf>, merge_verifier: Arc<dyn MergeVerifier>,
+    ) -> SharedHub {
         let (events, _) = broadcast::channel(1024);
         let (changes, _) = watch::channel(0);
+        let settings_seen = !matches!(
+            std::fs::symlink_metadata(&config_path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        );
+        if settings_seen {
+            let _ = mark_settings_initialized(&data_dir);
+        }
+        let first_run_settings = settings_first_run_is_trusted(&config_path, &data_dir);
         Arc::new(Hub {
             db,
             config: RwLock::new(config),
             data_dir,
+            config_path,
+            config_seen: AtomicBool::new(!first_run_settings),
+            first_run_settings,
             worker_cli,
             merge_verifier: RwLock::new(merge_verifier),
             events,
@@ -273,6 +358,61 @@ impl Hub {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub(crate) fn reload_config_checked(&self) -> HubResult<Config> {
+        let config = Config::try_load_from(&self.config_path).map_err(|_| host_settings_policy_error())?;
+        mark_settings_initialized(&self.data_dir).map_err(|_| host_settings_policy_error())?;
+        self.config_seen.store(true, Ordering::Relaxed);
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = config.clone();
+        Ok(config)
+    }
+
+    /// The git settings and team type both come from host-owned files, never project config.
+    pub(crate) fn git_policy(&self, project: &Path) -> HubResult<SandboxGitPolicyResponse> {
+        self.git_policy_if_registered(project)?
+            .ok_or_else(|| HubError::Internal(anyhow::anyhow!("team is not registered on the host")))
+    }
+
+    /// Returns no policy only when a valid registry has no entry for this project.
+    pub(crate) fn git_policy_if_registered(&self, project: &Path) -> HubResult<Option<SandboxGitPolicyResponse>> {
+        let Some(team_type) = jgt_core::registry::registered_team_type(&self.data_dir, project)
+            .map_err(|_| HubError::Internal(anyhow::anyhow!("host team registry is unavailable or invalid")))?
+        else {
+            return Ok(None);
+        };
+        let git = match Config::try_load_from(&self.config_path) {
+            Ok(config) => {
+                if mark_settings_initialized(&self.data_dir).is_err() {
+                    self.config_seen.store(true, Ordering::Relaxed);
+                    return Err(host_settings_policy_error());
+                }
+                self.config_seen.store(true, Ordering::Relaxed);
+                config.git
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                && !self.config_seen.load(Ordering::Relaxed)
+                && self.first_run_settings
+                && matches!(settings_marker_exists(&self.data_dir), Ok(false)) => {
+                match Config::try_create_default_if_missing(&self.config_path) {
+                    Ok(config) if mark_settings_initialized(&self.data_dir).is_ok() => {
+                        self.config_seen.store(true, Ordering::Relaxed);
+                        config.git
+                    }
+                    _ => {
+                        self.config_seen.store(true, Ordering::Relaxed);
+                        let _ = mark_settings_initialized(&self.data_dir);
+                        return Err(host_settings_policy_error());
+                    }
+                }
+            }
+            Err(_) => {
+                self.config_seen.store(true, Ordering::Relaxed);
+                let _ = mark_settings_initialized(&self.data_dir);
+                return Err(host_settings_policy_error());
+            }
+        };
+        Ok(Some(SandboxGitPolicyResponse { team_type, git: git.for_team(team_type) }))
     }
 
     /// The host-side data folder: team registry and sandbox tokens.
@@ -491,6 +631,14 @@ impl Hub {
             .as_deref()
             .ok_or_else(|| HubError::BadRequest("session has no folder".into()))?;
         let folder = jgt_core::team::project_folder(cwd);
+
+        if session.sandbox_project.is_none() {
+            let mode = self.config().team.register_in(&self.data_dir, Path::new(folder))
+                .map_err(|e| HubError::Internal(anyhow::anyhow!("could not register host team: {e}")))?;
+            if mode != jgt_core::config::TeamType::Default {
+                return Err(HubError::Forbidden("an independent coordinator must start inside its sandbox".into()));
+            }
+        }
 
         // Refuse if another live (connected) Coordinator already exists on the same folder.
         if let Some(live) = self.db.live_coordinator(folder)?

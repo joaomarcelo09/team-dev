@@ -63,10 +63,14 @@ fn sandboxed_transcript(session: &jgt_core::Session) -> bool {
     }
     let data_dir = jgt_core::paths::data_dir();
     let Some(cwd) = session.cwd.as_deref() else { return false };
-    let Some(project) = jgt_core::registry::owning_project(&data_dir, std::path::Path::new(cwd)) else {
-        return false;
+    let project = match jgt_core::registry::owning_project(&data_dir, std::path::Path::new(cwd)) {
+        Ok(Some(project)) => project,
+        Ok(None) => return false,
+        Err(_) => return true,
     };
-    jgt_core::registry::team_type(&data_dir, &project) == Some(jgt_core::config::TeamType::Independent)
+    jgt_core::registry::team_type(&data_dir, &project)
+        .map(|team_type| team_type == Some(jgt_core::config::TeamType::Independent))
+        .unwrap_or(true)
 }
 
 /// Wakes a sleeping Coordinator after a usage-limit reset or a stalled card. The one place the hub starts an

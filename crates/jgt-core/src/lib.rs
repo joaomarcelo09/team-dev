@@ -7,6 +7,7 @@ pub mod client;
 pub mod commit_plan;
 pub mod config;
 pub mod confined;
+pub mod git_credentials;
 pub mod harness;
 pub mod launch;
 pub mod model;
