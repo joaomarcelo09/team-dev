@@ -9,7 +9,10 @@ use crate::{runs, snapshot, team::prepare_worker_files, worktree};
 use anyhow::{Context, Result, bail};
 use jgt_core::{
     Harness, HubClient, Session, SessionStatus, Task, TaskEventKind,
-    api::{ActorRequest, PatchTaskRequest, SessionsResponse, TaskEventRequest, WorkerStartRequest, WorkerStartResponse},
+    api::{
+        ActorRequest, PatchTaskRequest, SessionsResponse, TaskEventRequest, WorkerStartRequest,
+        WorkerStartResponse,
+    },
     client::encode_query,
     config::{Config, EFFORT_LEVELS, SessionSettings},
     harness::{self, WorkerLaunch},
@@ -105,7 +108,13 @@ pub(crate) fn worker_settings(
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Result<(SessionSettings, Vec<String>)> {
-    pick_settings(config.team.for_skill_checked(skill, cwd), skill, model, effort, |h| harness_ready(config, h))
+    pick_settings(
+        config.team.for_skill_checked(skill, cwd),
+        skill,
+        model,
+        effort,
+        |h| harness_ready(config, h),
+    )
 }
 
 fn pick_settings(
@@ -119,7 +128,10 @@ fn pick_settings(
         let Some(fallback) = settings.on_fallback() else {
             bail!("{skill}: {why}, and the role has no fallback harness");
         };
-        notes.push(format!("{skill}: {why}; using the fallback {}", fallback.describe(skill)));
+        notes.push(format!(
+            "{skill}: {why}; using the fallback {}",
+            fallback.describe(skill)
+        ));
         settings = fallback;
         if let Err(why) = ready(settings.harness) {
             bail!("{skill}: the fallback cannot run either: {why}");
@@ -130,17 +142,26 @@ fn pick_settings(
     }
     if let Some(e) = effort.map(str::trim).filter(|e| !e.is_empty()) {
         if !EFFORT_LEVELS.contains(&e) {
-            bail!("unknown effort `{e}`; use one of: {}", EFFORT_LEVELS.join(", "));
+            bail!(
+                "unknown effort `{e}`; use one of: {}",
+                EFFORT_LEVELS.join(", ")
+            );
         }
-        settings.effort = jgt_core::harness::nearest_effort(settings.harness, e).unwrap_or(e).to_string();
+        settings.effort = jgt_core::harness::nearest_effort(settings.harness, e)
+            .unwrap_or(e)
+            .to_string();
     }
     Ok((settings, notes))
 }
 
 /// Whether a worker can run on `harness` here.
 fn harness_ready(config: &Config, harness: Harness) -> std::result::Result<(), String> {
-    let adapter = harness::adapter(harness).ok_or_else(|| format!("{} cannot run workers", harness.label()))?;
-    adapter.find(config).map(|_| ()).map_err(|e| format!("{} is not installed ({e})", harness.label()))
+    let adapter = harness::adapter(harness)
+        .ok_or_else(|| format!("{} cannot run workers", harness.label()))?;
+    adapter
+        .find(config)
+        .map(|_| ())
+        .map_err(|e| format!("{} is not installed ({e})", harness.label()))
 }
 
 /// The worktree of a worker on a task: the one asked for, else the task key in lowercase
@@ -155,15 +176,38 @@ fn task_worktree(args: &WorkerArgs, task: Option<&Task>) -> Option<String> {
 
 /// `/v1/tasks/<task>[<tail>]?workspace=<the Coordinator's folder>`.
 fn task_path(parent: &Session, task: &str, tail: &str) -> Result<String> {
-    let workspace = parent.cwd.as_deref().context("the Coordinator has no folder")?;
+    let workspace = parent
+        .cwd
+        .as_deref()
+        .context("the Coordinator has no folder")?;
     let workspace = jgt_core::team::project_folder(workspace);
-    Ok(format!("/v1/tasks/{}{tail}?workspace={}", encode_query(task), encode_query(workspace)))
+    Ok(format!(
+        "/v1/tasks/{}{tail}?workspace={}",
+        encode_query(task),
+        encode_query(workspace)
+    ))
 }
 
 /// Logs a worker's start or finish on its task, so the card shows who is on it.
-async fn log_worker(client: &HubClient, actor: &str, task: &str, kind: TaskEventKind, body: String, meta: Value) -> Result<()> {
-    let req = TaskEventRequest { actor: ActorRequest::Session { session: actor.to_string() }, kind, body, meta };
-    let _: jgt_core::TaskEvent = client.post(&format!("/v1/tasks/{task}/events"), &req).await?;
+async fn log_worker(
+    client: &HubClient,
+    actor: &str,
+    task: &str,
+    kind: TaskEventKind,
+    body: String,
+    meta: Value,
+) -> Result<()> {
+    let req = TaskEventRequest {
+        actor: ActorRequest::Session {
+            session: actor.to_string(),
+        },
+        kind,
+        body,
+        meta,
+    };
+    let _: jgt_core::TaskEvent = client
+        .post(&format!("/v1/tasks/{task}/events"), &req)
+        .await?;
     Ok(())
 }
 
@@ -174,7 +218,14 @@ pub(crate) fn new_uuid() -> Result<String> {
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    Ok(format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32]))
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    ))
 }
 
 /// The Coordinator that runs this command: the hub session of the agent above us
@@ -242,11 +293,22 @@ fn start_route(token: Option<String>) -> StartRoute {
 /// process does, exactly as before.
 pub async fn start(args: WorkerArgs) -> Result<()> {
     if !WORKER_SKILLS.contains(&args.skill.as_str()) {
-        bail!("unknown skill `{}`; use one of: {}", args.skill, WORKER_SKILLS.join(", "));
+        bail!(
+            "unknown skill `{}`; use one of: {}",
+            args.skill,
+            WORKER_SKILLS.join(", ")
+        );
     }
     let brief = read_brief(&args)?;
-    if let Some(e) = args.effort.as_deref().filter(|e| !EFFORT_LEVELS.contains(e)) {
-        bail!("unknown effort `{e}`; use one of: {}", EFFORT_LEVELS.join(", "));
+    if let Some(e) = args
+        .effort
+        .as_deref()
+        .filter(|e| !EFFORT_LEVELS.contains(e))
+    {
+        bail!(
+            "unknown effort `{e}`; use one of: {}",
+            EFFORT_LEVELS.join(", ")
+        );
     }
     let client = HubClient::default();
     let parent = coordinator(&client, args.parent.clone()).await?;
@@ -255,7 +317,13 @@ pub async fn start(args: WorkerArgs) -> Result<()> {
             // The hub starts worker-run on the host and reads the run files prepared here; give it
             // more than the ordinary request timeout.
             let client = client.with_timeout(Duration::from_secs(120));
-            start_in_sandbox(&client, &args, &brief, &parent, &token).await
+            request_worker_start(&client, &args, &brief, &parent, &token).await
+        }
+        StartRoute::Host if args.skill == "reviewer" && (parent.sandbox_project.is_some()
+            || sandbox::is_independent(&sandbox_project(&parent)?)) => {
+            let token = jgt_core::sandbox_token::coordinator_credential()
+                .context("start the reviewer from its registered Coordinator")?;
+            request_worker_start(&client, &args, &brief, &parent, &token).await
         }
         StartRoute::Host => start_on_host(&client, args, brief, parent).await,
     }
@@ -281,12 +349,22 @@ async fn prepare_worker_start(
     parent: &Session,
 ) -> Result<PreparedWorker> {
     let task: Option<Task> = match &args.task_id {
-        Some(key) => Some(client.get(&task_path(parent, key, "")?).await.with_context(|| format!("reading task {key}"))?),
+        Some(key) => Some(
+            client
+                .get(&task_path(parent, key, "")?)
+                .await
+                .with_context(|| format!("reading task {key}"))?,
+        ),
         None => None,
     };
     if args.skill == "coder" {
-        let all: SessionsResponse = client.get("/v1/sessions").await.context("listing the workers")?;
-        if let Some(s) = running_coder(&all.sessions, &parent.id, |s| s.pid.is_none_or(|p| procs::is_alive(p, s.pid_start))) {
+        let all: SessionsResponse = client
+            .get("/v1/sessions")
+            .await
+            .context("listing the workers")?;
+        if let Some(s) = running_coder(&all.sessions, &parent.id, |s| {
+            s.pid.is_none_or(|p| procs::is_alive(p, s.pid_start))
+        }) {
             bail!(
                 "a coder is already running ({} · {}): only one coder codes at a time; wait for it or stop it",
                 s.display_name(),
@@ -299,7 +377,10 @@ async fn prepare_worker_start(
         Some(dir) => dir.clone(),
         None => std::env::current_dir()?,
     };
-    let cwd = cwd.canonicalize().with_context(|| format!("{} does not exist", cwd.display()))?;
+    let cwd = cwd
+        .canonicalize()
+        .with_context(|| format!("{} does not exist", cwd.display()))?;
+    let workspace = cwd.clone();
     let cwd = match &worktree_name {
         Some(name) => worktree::ensure(&cwd, name)?,
         None if args.skill == "coder"
@@ -314,23 +395,48 @@ async fn prepare_worker_start(
         None => cwd,
     };
 
-    // A coder of a fix round: save what the last verification checked first, so the next one
-    // reviews only the fix (E4). Done by hand too with `jg-team-dev snapshot`.
-    if let Some(t) = task.as_ref().filter(|t| args.skill == "coder" && t.review_rounds > 0 && worktree_name.is_some()) {
-        match snapshot::latest(&cwd, &t.key) {
-            Ok(Some((round, _))) if round >= t.review_rounds => {}
-            _ => match snapshot::save(&cwd, &t.key, t.review_rounds) {
-                Ok(name) => println!("Saved {name}: the next verification reviews only the fix."),
-                Err(e) => eprintln!("jg-team-dev: saving the snapshot of {}: {e:#}", t.key),
-            },
+    // Begin one immutable commit boundary for this coding cycle. Repeated coders in the same
+    // unfinished cycle reuse it; a missing or stale prior boundary stops the worker before code.
+    if let Some(t) = task
+        .as_ref()
+        .filter(|_| args.skill == "coder" && worktree_name.is_some())
+    {
+        let repos = snapshot::repositories(&workspace, &cwd)?;
+        let multi = repos.len() > 1 || repos.first() != Some(&cwd);
+        for repo in repos {
+            let number = snapshot::begin_round(&repo, &t.key, t.round().0).with_context(|| {
+                format!(
+                    "starting the commit boundary for {} in {}",
+                    t.key,
+                    repo.display()
+                )
+            })?;
+            if multi {
+                println!(
+                    "Repository: {}",
+                    repo.file_name().unwrap_or_default().to_string_lossy()
+                );
+            }
+            println!(
+                "Commit round {number} is ready for {} task cycle {}.",
+                t.key,
+                t.round().0
+            );
         }
     }
     let project = runs::project_dir(parent)?;
-    let run = match args.run.as_ref().or(task.as_ref().and_then(|t| t.run_id.as_ref())) {
+    let run = match args
+        .run
+        .as_ref()
+        .or(task.as_ref().and_then(|t| t.run_id.as_ref()))
+    {
         Some(id) => {
             let run = runs::open(&project, id)?;
             if run.finished {
-                bail!("run {} is finished; open a new one with `jg-team-dev run start`", run.id);
+                bail!(
+                    "run {} is finished; open a new one with `jg-team-dev run start`",
+                    run.id
+                );
             }
             run
         }
@@ -344,7 +450,13 @@ async fn prepare_worker_start(
             )?,
         },
     };
-    Ok(PreparedWorker { task, worktree_name, cwd, run, id: new_uuid()? })
+    Ok(PreparedWorker {
+        task,
+        worktree_name,
+        cwd,
+        run,
+        id: new_uuid()?,
+    })
 }
 
 /// Records the start in the run and on the task, for both the host and the sandboxed path.
@@ -355,19 +467,40 @@ async fn announce_worker_started(
     skill: &str,
     task_title: &str,
 ) -> Result<()> {
-    runs::worker_started(&prepared.run.dir, &prepared.id, skill, task_title, &prepared.cwd)?;
+    runs::worker_started(
+        &prepared.run.dir,
+        &prepared.id,
+        skill,
+        task_title,
+        &prepared.cwd,
+    )?;
     if let Some(t) = &prepared.task {
         if t.worktree.is_none()
             && let Some(name) = &prepared.worktree_name
         {
-            let mut req = PatchTaskRequest::new(ActorRequest::Session { session: parent.id.clone() });
+            let mut req = PatchTaskRequest::new(ActorRequest::Session {
+                session: parent.id.clone(),
+            });
             req.worktree = Some(name.clone());
-            if let Err(e) = client.patch::<_, Task>(&format!("/v1/tasks/{}", t.id), &req).await {
+            if let Err(e) = client
+                .patch::<_, Task>(&format!("/v1/tasks/{}", t.id), &req)
+                .await
+            {
                 eprintln!("jg-team-dev: linking the worktree to {}: {e}", t.key);
             }
         }
-        let meta = serde_json::json!({ "worker": prepared.id, "skill": skill, "run": prepared.run.id });
-        if let Err(e) = log_worker(client, &parent.id, &t.id, TaskEventKind::WorkerStarted, format!("{skill} started"), meta).await {
+        let meta =
+            serde_json::json!({ "worker": prepared.id, "skill": skill, "run": prepared.run.id });
+        if let Err(e) = log_worker(
+            client,
+            &parent.id,
+            &t.id,
+            TaskEventKind::WorkerStarted,
+            format!("{skill} started"),
+            meta,
+        )
+        .await
+        {
             eprintln!("jg-team-dev: logging the worker on {}: {e:#}", t.key);
         }
     }
@@ -393,7 +526,12 @@ fn sandbox_project(parent: &Session) -> Result<PathBuf> {
         .sandbox_project
         .as_deref()
         .map(PathBuf::from)
-        .or_else(|| parent.cwd.as_deref().map(|cwd| PathBuf::from(team::project_folder(cwd))))
+        .or_else(|| {
+            parent
+                .cwd
+                .as_deref()
+                .map(|cwd| PathBuf::from(team::project_folder(cwd)))
+        })
         .context("the Coordinator has no folder")?;
     project
         .canonicalize()
@@ -410,10 +548,8 @@ fn project_relative(project: &Path, path: &Path) -> String {
     }
 }
 
-/// A start asked from inside bwrap: prepare the same run, worktree and brief there, then ask the
-/// hub to start `worker-run` on the host. Nothing is started here: a nested bwrap would die with
-/// this sandbox and its token would be unknown to the host hub.
-async fn start_in_sandbox(
+/// Prepare the project files, then let the authenticated hub launch the worker on the host.
+async fn request_worker_start(
     client: &HubClient,
     args: &WorkerArgs,
     brief: &str,
@@ -437,6 +573,7 @@ async fn start_in_sandbox(
         run_dir: project_relative(&project, &prepared.run.dir),
         worktree: prepared.worktree_name.clone(),
         task_id: prepared.task.as_ref().map(|t| t.id.clone()),
+        review_round: prepared.task.as_ref().filter(|_| args.skill == "reviewer").map(|t| t.review_rounds + 1),
         model: args.model.clone(),
         effort: args.effort.clone(),
     };
@@ -449,13 +586,23 @@ async fn start_in_sandbox(
     if !answer.started.is_empty() && !answer.started.ends_with('\n') {
         println!();
     }
-    print_worker_settings(&args.skill, &prepared.cwd, args.model.as_deref(), args.effort.as_deref());
+    print_worker_settings(
+        &args.skill,
+        &prepared.cwd,
+        args.model.as_deref(),
+        args.effort.as_deref(),
+    );
     Ok(())
 }
 
 /// The host start, unchanged: prepare the run and worktree here, then launch the same
 /// `worker-run` the hub launches for a sandboxed Coordinator.
-async fn start_on_host(client: &HubClient, args: WorkerArgs, brief: String, parent: Session) -> Result<()> {
+async fn start_on_host(
+    client: &HubClient,
+    args: WorkerArgs,
+    brief: String,
+    parent: Session,
+) -> Result<()> {
     let prepared = prepare_worker_start(client, &args, &brief, &parent).await?;
     let briefs = paths::data_dir().join("briefs");
     std::fs::create_dir_all(&briefs)?;
@@ -473,14 +620,20 @@ async fn start_on_host(client: &HubClient, args: WorkerArgs, brief: String, pare
         model: args.model.as_deref(),
         effort: args.effort.as_deref(),
     };
-    let plan = jgt_core::launch::worker_run_plan(std::env::current_exe()?, &spec, &paths::data_dir());
+    let plan =
+        jgt_core::launch::worker_run_plan(std::env::current_exe()?, &spec, &paths::data_dir());
     jgt_core::launch::spawn(&plan).map_err(anyhow::Error::msg)?;
     announce_worker_started(client, &parent, &prepared, &args.skill, &args.task).await?;
     println!(
         "{}",
         team::worker_started_line(&args.skill, &prepared.id, &args.task, &prepared.run.id)
     );
-    print_worker_settings(&args.skill, &prepared.cwd, args.model.as_deref(), args.effort.as_deref());
+    print_worker_settings(
+        &args.skill,
+        &prepared.cwd,
+        args.model.as_deref(),
+        args.effort.as_deref(),
+    );
     Ok(())
 }
 
@@ -510,7 +663,11 @@ fn clip(text: &str, max: usize) -> String {
 fn finding_counts(findings: &[Value]) -> (usize, usize, usize) {
     let mut counts = (0, 0, 0);
     for f in findings {
-        let severity = f.get("severity").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+        let severity = f
+            .get("severity")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
         if f.get("critical").and_then(Value::as_bool) == Some(true) || severity == "critical" {
             counts.0 += 1;
         } else if matches!(severity.as_str(), "high" | "blocking") {
@@ -530,12 +687,20 @@ fn digest(head: &str, result: &str, notes: &[String], file: Option<&Path>) -> St
         Some(v) => {
             let field = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
             let len = |k: &str| v.get(k).and_then(Value::as_array).map(Vec::len);
-            let state = [field("status"), field("decision")].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+            let state = [field("status"), field("decision")]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
             if !state.is_empty() {
                 lines.push(format!("Status: {state}"));
             }
             let summary = field("summary").or_else(|| {
-                v.get("notes").and_then(Value::as_array).and_then(|n| n.first()).and_then(Value::as_str).map(str::to_owned)
+                v.get("notes")
+                    .and_then(Value::as_array)
+                    .and_then(|n| n.first())
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
             });
             if let Some(summary) = summary.filter(|s| !s.trim().is_empty()) {
                 lines.push(format!("Summary: {}", clip(&summary, SUMMARY_MAX)));
@@ -544,15 +709,24 @@ fn digest(head: &str, result: &str, notes: &[String], file: Option<&Path>) -> St
             if let Some(n) = len("filesChanged") {
                 counts.push(format!("{n} files changed"));
             }
-            if let Some(status) = v.get("tests").and_then(|t| t.get("status")).and_then(Value::as_str) {
+            if let Some(status) = v
+                .get("tests")
+                .and_then(|t| t.get("status"))
+                .and_then(Value::as_str)
+            {
                 counts.push(format!("tests: {status}"));
             }
             if let Some(findings) = v.get("findings").and_then(Value::as_array) {
                 let (critical, high, other) = finding_counts(findings);
-                counts.push(format!("findings: {critical} critical, {high} high, {other} other"));
+                counts.push(format!(
+                    "findings: {critical} critical, {high} high, {other} other"
+                ));
             }
             if let Some(n) = len("commands") {
-                counts.push(format!("{n} checks run, {} failed", len("failures").unwrap_or(0)));
+                counts.push(format!(
+                    "{n} checks run, {} failed",
+                    len("failures").unwrap_or(0)
+                ));
             }
             if !counts.is_empty() {
                 lines.push(counts.join(" · "));
@@ -568,7 +742,12 @@ fn digest(head: &str, result: &str, notes: &[String], file: Option<&Path>) -> St
             }
         }
     }
-    lines.extend(notes.iter().take(2).map(|n| format!("Note: {}", clip(n, SUMMARY_MAX))));
+    lines.extend(
+        notes
+            .iter()
+            .take(2)
+            .map(|n| format!("Note: {}", clip(n, SUMMARY_MAX))),
+    );
     lines.truncate(DIGEST_LINES - 1);
     match file {
         Some(path) => lines.push(format!("Full result: {}", path.display())),
@@ -599,15 +778,25 @@ pub(crate) struct UsageLimit {
 
 /// The UTC offset of the IANA zone `zone` now (`date +%z` with `TZ` set), or of the local zone.
 fn zone_offset(zone: Option<&str>) -> Option<chrono::FixedOffset> {
-    let Some(zone) = zone.filter(|z| z.chars().all(|c| c.is_ascii_alphanumeric() || "/_+-".contains(c))) else {
+    let Some(zone) = zone.filter(|z| {
+        z.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/_+-".contains(c))
+    }) else {
         return Some(*chrono::Local::now().offset());
     };
-    let out = Command::new("date").arg("+%z").env("TZ", zone).output().ok()?;
+    let out = Command::new("date")
+        .arg("+%z")
+        .env("TZ", zone)
+        .output()
+        .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let text = text.trim();
     let sign = if text.starts_with('-') { -1 } else { 1 };
     let digits: String = text.chars().filter(char::is_ascii_digit).collect();
-    let (h, m): (i32, i32) = (digits.get(..2)?.parse().ok()?, digits.get(2..4)?.parse().ok()?);
+    let (h, m): (i32, i32) = (
+        digits.get(..2)?.parse().ok()?,
+        digits.get(2..4)?.parse().ok()?,
+    );
     chrono::FixedOffset::east_opt(sign * (h * 3600 + m * 60))
 }
 
@@ -650,12 +839,19 @@ fn usage_limit(
         None => (line, None),
     };
     let Some((h, m)) = parse_clock(clock) else {
-        return Some(UsageLimit { resets: clock.to_string(), until: None });
+        return Some(UsageLimit {
+            resets: clock.to_string(),
+            until: None,
+        });
     };
     let resets = format!("{h:02}:{m:02}");
     let until = offset_of(zone).and_then(|offset| {
         let local = now.with_timezone(&offset);
-        let mut at = local.date_naive().and_hms_opt(h, m, 0)?.and_local_timezone(offset).single()?;
+        let mut at = local
+            .date_naive()
+            .and_hms_opt(h, m, 0)?
+            .and_local_timezone(offset)
+            .single()?;
         if at <= local {
             at += chrono::Duration::days(1);
         }
@@ -709,7 +905,7 @@ async fn register(
     token: Option<String>,
 ) -> Option<Session> {
     let req = jgt_core::api::RegisterRequest {
-        harness: settings.harness,
+        harness: settings.harness.session_harness(),
         external_id: args.session_id.clone(),
         cwd: Some(args.cwd.to_string_lossy().into_owned()),
         title: Some(title.to_string()),
@@ -720,7 +916,10 @@ async fn register(
         parent: Some(args.parent.clone()),
         token,
     };
-    match client.post::<_, Session>("/v1/sessions/register", &req).await {
+    match client
+        .post::<_, Session>("/v1/sessions/register", &req)
+        .await
+    {
         Ok(s) => Some(s),
         Err(e) => {
             eprintln!("jg-team-dev: registering the worker: {e}");
@@ -731,8 +930,17 @@ async fn register(
 
 /// Records the worker's model and effort on its session once it registered (Claude Code
 /// registers itself from its hook a moment after it starts).
-async fn record_settings(client: HubClient, harness: Harness, external_id: String, settings: SessionSettings) {
-    let path = format!("/v1/resolve?harness={}&external_id={}", harness.session_harness().as_str(), encode_query(&external_id));
+async fn record_settings(
+    client: HubClient,
+    harness: Harness,
+    external_id: String,
+    settings: SessionSettings,
+) {
+    let path = format!(
+        "/v1/resolve?harness={}&external_id={}",
+        harness.session_harness().as_str(),
+        encode_query(&external_id)
+    );
     for _ in 0..60 {
         if let Ok(s) = client.get::<Session>(&path).await {
             let req = jgt_core::api::PatchSessionRequest {
@@ -740,7 +948,9 @@ async fn record_settings(client: HubClient, harness: Harness, external_id: Strin
                 effort: Some(settings.effort.clone()),
                 ..Default::default()
             };
-            let _: Result<Session, _> = client.patch(&format!("/v1/sessions/{}?source=agent", s.id), &req).await;
+            let _: Result<Session, _> = client
+                .patch(&format!("/v1/sessions/{}?source=agent", s.id), &req)
+                .await;
             return;
         }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -760,20 +970,42 @@ struct HubReport<'a> {
 
 impl StartReport for HubReport<'_> {
     async fn relay(&self, text: &str) -> Result<()> {
-        team::relay(self.client, self.parent, None, text).await.map_err(anyhow::Error::msg)
+        team::relay(self.client, self.parent, None, text)
+            .await
+            .map_err(anyhow::Error::msg)
     }
 
     async fn log(&self, task: &str, body: String, meta: Value) -> Result<()> {
-        log_worker(self.client, self.parent, task, TaskEventKind::WorkerFinished, body, meta).await
+        log_worker(
+            self.client,
+            self.parent,
+            task,
+            TaskEventKind::WorkerFinished,
+            body,
+            meta,
+        )
+        .await
     }
 }
 
 /// Tells the Coordinator, and the task's log when there is one, that the worker could not start,
 /// so it never waits for a result that will not come.
-async fn could_not_start(report: &impl StartReport, args: &WorkerRunArgs, title: &str, err: &anyhow::Error) {
+async fn could_not_start(
+    report: &impl StartReport,
+    args: &WorkerRunArgs,
+    title: &str,
+    err: &anyhow::Error,
+) {
     if let Some(task) = &args.task_id {
         let meta = serde_json::json!({ "worker": args.session_id, "skill": args.skill, "ok": false, "error": format!("{err:#}") });
-        if let Err(e) = report.log(task, format!("{} could not start: {err:#}", args.skill), meta).await {
+        if let Err(e) = report
+            .log(
+                task,
+                format!("{} could not start: {err:#}", args.skill),
+                meta,
+            )
+            .await
+        {
             eprintln!("jg-team-dev: logging the failed start on {task}: {e:#}");
         }
     }
@@ -798,16 +1030,29 @@ struct Started {
 
 /// Resolves the worker's settings, writes what its harness loads, and starts it.
 fn start_worker(config: &Config, args: &WorkerRunArgs, title: &str) -> Result<Started> {
-    let (settings, notes) = worker_settings(config, &args.skill, &args.cwd, args.model.as_deref(), args.effort.as_deref())?;
+    let (settings, notes) = worker_settings(
+        config,
+        &args.skill,
+        &args.cwd,
+        args.model.as_deref(),
+        args.effort.as_deref(),
+    )?;
     let adapter = harness::adapter(settings.harness).context("no adapter for this harness")?;
     let files = prepare_worker_files(settings.harness)?;
     let program = adapter.find(config).map_err(anyhow::Error::msg)?;
     let brief = std::fs::read_to_string(&args.brief_file)
         .with_context(|| format!("reading the brief {}", args.brief_file.display()))?;
     let exe = std::env::current_exe()?;
-    let mut env = vec![(ROLE_ENV.to_string(), args.skill.clone()), (PARENT_ENV.to_string(), args.parent.clone())];
-    env.extend(args.task_id.iter().map(|t| (TASK_ENV.to_string(), t.clone())));
-    let plan = adapter
+    let mut env = vec![
+        (ROLE_ENV.to_string(), args.skill.clone()),
+        (PARENT_ENV.to_string(), args.parent.clone()),
+    ];
+    env.extend(
+        args.task_id
+            .iter()
+            .map(|t| (TASK_ENV.to_string(), t.clone())),
+    );
+    let mut plan = adapter
         .worker(&WorkerLaunch {
             program,
             exe,
@@ -822,10 +1067,22 @@ fn start_worker(config: &Config, args: &WorkerRunArgs, title: &str) -> Result<St
             env,
         })
         .map_err(anyhow::Error::msg)?;
-    let sandboxed = match forced_project() {
+    let forced = forced_project();
+    if (forced.is_some() || sandbox::is_independent(&args.cwd)) && !plan.env.iter().any(|(k,_)| k == team::SESSION_ENV) {
+        plan.env.push((team::SESSION_ENV.into(), args.session_id.clone()));
+    }
+    if let Ok(token) = std::env::var(jgt_core::sandbox_token::WORKER_ENV) {
+        anyhow::ensure!(forced.is_some(), "worker launch requires a sandbox project");
+        let credential = jgt_core::sandbox_token::worker_credential(&paths::data_dir(), &token, settings.harness)
+            .map_err(anyhow::Error::msg)?;
+        plan.env.push((jgt_core::sandbox_token::ENV.into(), credential));
+    }
+    let sandboxed = match forced {
         // A worker asked for from inside a sandbox stays wrapped in the token's project, whatever
         // the host registry says now (the hub sets this when it starts the host CLI).
-        Some(project) => Some(sandbox::wrap_plan_tagged(&plan, config, &project).map_err(anyhow::Error::msg)?),
+        Some(project) => {
+            Some(sandbox::wrap_plan_tagged(&plan, config, &project).map_err(anyhow::Error::msg)?)
+        }
         None => sandbox::wrap_plan(&plan, config, &args.cwd).map_err(anyhow::Error::msg)?,
     };
     let mut cmd = match &sandboxed {
@@ -839,10 +1096,13 @@ fn start_worker(config: &Config, args: &WorkerRunArgs, title: &str) -> Result<St
             for key in &plan.env_remove {
                 cmd.env_remove(key);
             }
-            cmd.args(&plan.args).envs(plan.env.iter().map(|(k, v)| (k, v)));
+            cmd.args(&plan.args)
+                .envs(plan.env.iter().map(|(k, v)| (k, v)));
             if let Some(extra) = &plan.path_prepend {
                 let path = std::env::var_os("PATH").unwrap_or_default();
-                let joined = std::env::join_paths(std::iter::once(extra.clone()).chain(std::env::split_paths(&path)))?;
+                let joined = std::env::join_paths(
+                    std::iter::once(extra.clone()).chain(std::env::split_paths(&path)),
+                )?;
                 cmd.env("PATH", joined);
             }
             cmd
@@ -855,7 +1115,9 @@ fn start_worker(config: &Config, args: &WorkerRunArgs, title: &str) -> Result<St
     if let Some(dir) = &plan.cwd {
         cmd.current_dir(dir);
     }
-    let child = cmd.spawn().with_context(|| format!("running {}", plan.program.display()))?;
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("running {}", plan.program.display()))?;
     Ok(Started {
         settings,
         notes,
@@ -880,27 +1142,56 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
     let title = team::worker_title(&args.skill, &args.task);
     let started = Instant::now();
     // Never hang: any failure to start reaches the Coordinator at once.
-    let Started { settings, notes, adapter, brief, child, token } = match start_worker(&config, &args, &title) {
+    let Started {
+        settings,
+        notes,
+        adapter,
+        brief,
+        child,
+        token,
+    } = match start_worker(&config, &args, &title) {
         Ok(s) => s,
         Err(e) => {
-            could_not_start(&HubReport { client: &client, parent: &args.parent }, &args, &title, &e).await;
+            could_not_start(
+                &HubReport {
+                    client: &client,
+                    parent: &args.parent,
+                },
+                &args,
+                &title,
+                &e,
+            )
+            .await;
             return Err(e);
         }
     };
+    let scoped_reviewer = args.skill == "reviewer" && token.is_some();
+    let client = client.with_token(token.clone());
     // A harness without a session-start hook: register the worker ourselves (PRD Part B).
     let registered = if adapter.caps().registers_itself {
         None
     } else {
         register(&client, &args, &settings, &title, child.id(), token).await
     };
+    if scoped_reviewer && !adapter.caps().registers_itself && registered.is_none() {
+        anyhow::bail!("reviewer registration was refused");
+    }
     // Its chat header and Team row show what it runs on (H7).
-    tokio::spawn(record_settings(client.clone(), settings.harness, args.session_id.clone(), settings.clone()));
+    tokio::spawn(record_settings(
+        client.clone(),
+        settings.harness,
+        args.session_id.clone(),
+        settings.clone(),
+    ));
     let waited = child.wait_with_output();
     let out = match adapter.caps().run_timeout {
         Some(limit) => match tokio::time::timeout(limit, waited).await {
             Ok(out) => out,
             // Never hang: the child is killed when its handle drops.
-            Err(_) => Err(std::io::Error::other(format!("stopped after {}m without finishing", limit.as_secs() / 60))),
+            Err(_) => Err(std::io::Error::other(format!(
+                "stopped after {}m without finishing",
+                limit.as_secs() / 60
+            ))),
         },
         None => waited.await,
     };
@@ -919,19 +1210,32 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
     let limit = usage_limit(&result, !ok, chrono::Utc::now(), zone_offset);
     if !ok && limit.is_none() && result.to_ascii_lowercase().contains("limit") {
         // Q4: a failure that mentions a limit but does not match is logged, to fix the match.
-        eprintln!("jg-team-dev: worker failed with an unmatched limit text: {}", clip(&result, 300));
+        eprintln!(
+            "jg-team-dev: worker failed with an unmatched limit text: {}",
+            clip(&result, 300)
+        );
     }
     // The fresh worker that resumes gets this brief (E7): saved in the run before ours goes. A
     // worker the hub started for a sandbox never has the host read git state from the project,
     // nor follow a symlink there when it writes the run's records.
     let project = forced_project();
     let read_git = project.is_none();
-    let files = project.as_deref().map_or(runs::Files::Direct, runs::Files::Beneath);
+    let files = project
+        .as_deref()
+        .map_or(runs::Files::Direct, runs::Files::Beneath);
     let resume = match &limit {
         Some(_) => {
-            let path = args.run_dir.join("briefs").join(format!("resume-{}-{}.md", args.skill, jgt_core::short_id(&args.session_id)));
+            let path = args.run_dir.join("briefs").join(format!(
+                "resume-{}-{}.md",
+                args.skill,
+                jgt_core::short_id(&args.session_id)
+            ));
             let text = resume_brief(&brief, &args.cwd, read_git);
-            match files.write(&path, text.as_bytes(), jgt_core::confined::WriteMode::Replace) {
+            match files.write(
+                &path,
+                text.as_bytes(),
+                jgt_core::confined::WriteMode::Replace,
+            ) {
                 Ok(()) => Some(path),
                 Err(e) => {
                     eprintln!("jg-team-dev: writing the resume brief: {e:#}");
@@ -953,14 +1257,23 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
             .await
             .ok(),
     };
+    if scoped_reviewer && worker.is_none() {
+        anyhow::bail!("reviewer did not register for the authorized task and round");
+    }
     // What it ran on, and any setting replaced, opens its chat's record.
     if let Some(w) = &worker {
         let mut body = format!("Ran on {}.", settings.describe(&args.skill));
         for note in &notes {
             body.push_str(&format!("\n\nNote: {note}"));
         }
-        let req = jgt_core::api::AgentMessageRequest { kind: jgt_core::MessageKind::Event, body, meta: Value::Null };
-        let _: Result<jgt_core::Message, _> = client.post(&format!("/v1/sessions/{}/messages", w.id), &req).await;
+        let req = jgt_core::api::AgentMessageRequest {
+            kind: jgt_core::MessageKind::Event,
+            body,
+            meta: Value::Null,
+        };
+        let _: Result<jgt_core::Message, _> = client
+            .post(&format!("/v1/sessions/{}/messages", w.id), &req)
+            .await;
     }
     // The full result goes to the worker's own chat, where the user follows it.
     if let (Some(w), true) = (&worker, ok) {
@@ -975,7 +1288,11 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
             )
             .await;
     }
-    let detail = if ok || !result.is_empty() { result.clone() } else { tail(&stderr, 20) };
+    let detail = if ok || !result.is_empty() {
+        result.clone()
+    } else {
+        tail(&stderr, 20)
+    };
     let finished = runs::Finished {
         worker: &args.session_id,
         skill: &args.skill,
@@ -992,7 +1309,10 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
     let result_file = match runs::worker_finished_in(files, &args.run_dir, &finished) {
             Ok(path) => Some(path),
             Err(e) => {
-                eprintln!("jg-team-dev: recording the result in {}: {e:#}", args.run_dir.display());
+            eprintln!(
+                "jg-team-dev: recording the result in {}: {e:#}",
+                args.run_dir.display()
+            );
                 None
             }
         };
@@ -1014,41 +1334,67 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
     }
     if let Some(task) = &args.task_id {
         // Reported by the worker itself: its Coordinator may have reset meanwhile.
-        let actor = worker.as_ref().map_or(args.parent.as_str(), |w| w.id.as_str());
+        let actor = worker
+            .as_ref()
+            .map_or(args.parent.as_str(), |w| w.id.as_str());
         let mut meta = serde_json::json!({
             "worker": args.session_id, "skill": args.skill, "ok": ok, "secs": elapsed, "cost_usd": cost,
             "harness": settings.harness, "model": settings.model,
         });
         if let Some(l) = &limit {
             // The hub sets *Waiting: usage limit* on the task and wakes the Coordinator at `until`.
-            meta["usage_limit"] = serde_json::json!({ "resets": l.resets, "until": l.until, "resume_brief": resume });
+            meta["usage_limit"] =
+                serde_json::json!({ "resets": l.resets, "until": l.until, "resume_brief": resume });
         }
         let body = match (&limit, ok) {
-            (Some(l), _) => format!("{} stopped by the usage limit; resets {}", args.skill, l.resets),
+            (Some(l), _) => format!(
+                "{} stopped by the usage limit; resets {}",
+                args.skill, l.resets
+            ),
             (None, true) => format!("{} finished", args.skill),
             (None, false) => format!("{} failed", args.skill),
         };
-        if let Err(e) = log_worker(&client, actor, task, TaskEventKind::WorkerFinished, body, meta).await {
+        if let Err(e) = log_worker(
+            &client,
+            actor,
+            task,
+            TaskEventKind::WorkerFinished,
+            body,
+            meta,
+        )
+        .await
+        {
             eprintln!("jg-team-dev: logging the worker's finish on {task}: {e:#}");
         }
     }
     let cost = cost.map(|c| format!(", ${c:.2}")).unwrap_or_default();
     let took = format!("{}m{:02}s{cost}", elapsed / 60, elapsed % 60);
     let head = if let Some(l) = &limit {
-        let resume = resume.as_ref().map(|p| format!(" Resume brief: {}.", p.display())).unwrap_or_default();
+        let resume = resume
+            .as_ref()
+            .map(|p| format!(" Resume brief: {}.", p.display()))
+            .unwrap_or_default();
         let wake = if args.task_id.is_some() {
             "The hub wakes you when it resets; start no worker until then."
         } else {
             "Start no worker until then."
         };
-        format!("[jg-team-dev] Worker **{title}** stopped by the usage limit after {took}; resets {}. {wake}{resume}", l.resets)
+        format!(
+            "[jg-team-dev] Worker **{title}** stopped by the usage limit after {took}; resets {}. {wake}{resume}",
+            l.resets
+        )
     } else if ok {
         format!("[jg-team-dev] Worker **{title}** finished ({took}).")
     } else {
         format!("[jg-team-dev] Worker **{title}** failed after {took} ({status}).")
     };
     let text = digest(&head, &detail, &notes, result_file.as_deref());
-    team::relay(&client, &args.parent, worker.as_ref().map(|w| w.id.as_str()), &text)
+    team::relay(
+        &client,
+        &args.parent,
+        worker.as_ref().map(|w| w.id.as_str()),
+        &text,
+    )
         .await
         .map_err(anyhow::Error::msg)?;
     let _ = std::fs::remove_file(&args.brief_file);
@@ -1066,7 +1412,11 @@ pub async fn list(parent: Option<String>) -> Result<()> {
     let client = HubClient::default();
     let parent = coordinator(&client, parent).await?;
     let all: SessionsResponse = client.get("/v1/sessions?archived=true").await?;
-    let mine: Vec<&Session> = all.sessions.iter().filter(|s| s.parent_id.as_deref() == Some(&parent.id)).collect();
+    let mine: Vec<&Session> = all
+        .sessions
+        .iter()
+        .filter(|s| s.parent_id.as_deref() == Some(&parent.id))
+        .collect();
     let running = mine.iter().filter(|s| s.status.is_connected()).count();
     println!("{running} running, {} finished", mine.len() - running);
     for s in mine {
@@ -1076,7 +1426,12 @@ pub async fn list(parent: Option<String>) -> Result<()> {
             SessionStatus::Disconnected => "finished",
             SessionStatus::Ended => "ended",
         };
-        println!("{:<10} {:<9} {}", jgt_core::short_id(&s.external_id), state, s.display_name());
+        println!(
+            "{:<10} {:<9} {}",
+            jgt_core::short_id(&s.external_id),
+            state,
+            s.display_name()
+        );
     }
     Ok(())
 }
@@ -1129,8 +1484,14 @@ mod tests {
             "reviewers, git-coders, finished coders and other teams do not count"
         );
         all.push(session("k1", "c1", "coder", "idle"));
-        assert_eq!(running_coder(&all, "c1", |_| true).map(|s| s.id.as_str()), Some("k1"));
-        assert!(running_coder(&all, "c1", |_| false).is_none(), "a dead process does not count");
+        assert_eq!(
+            running_coder(&all, "c1", |_| true).map(|s| s.id.as_str()),
+            Some("k1")
+        );
+        assert!(
+            running_coder(&all, "c1", |_| false).is_none(),
+            "a dead process does not count"
+        );
     }
 
     #[test]
@@ -1151,13 +1512,25 @@ mod tests {
              \"filesChanged\": [\"a.rs\", \"b.rs\", \"c.rs\"]}}\n```",
             "line\n".repeat(200)
         );
-        let text = digest("[jg-team-dev] Worker **coder · x** finished (1m00s).", &coder, &[], Some(file));
+        let text = digest(
+            "[jg-team-dev] Worker **coder · x** finished (1m00s).",
+            &coder,
+            &[],
+            Some(file),
+        );
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines.len() <= DIGEST_LINES, "{text}");
         assert_eq!(lines[1], "Status: completed");
-        assert!(lines[2].starts_with("Summary: xxx") && lines[2].chars().count() <= SUMMARY_MAX + 9, "{}", lines[2]);
+        assert!(
+            lines[2].starts_with("Summary: xxx") && lines[2].chars().count() <= SUMMARY_MAX + 9,
+            "{}",
+            lines[2]
+        );
         assert_eq!(lines[3], "3 files changed");
-        assert_eq!(lines.last().copied(), Some("Full result: /p/.team/runs/r1/worker-results/coder-abcd1234.md"));
+        assert_eq!(
+            lines.last().copied(),
+            Some("Full result: /p/.team/runs/r1/worker-results/coder-abcd1234.md")
+        );
 
         let reviewer = r#"done
 ```json
@@ -1166,13 +1539,28 @@ mod tests {
               {"severity": "other", "critical": false}, {"severity": "other", "critical": false}]}
 ```"#;
         let text = digest("head", reviewer, &[], Some(file));
-        assert!(text.contains("Status: passed · changes_requested"), "{text}");
-        assert!(text.contains("findings: 1 critical, 1 high, 2 other · 2 checks run, 0 failed"), "{text}");
+        assert!(
+            text.contains("Status: passed · changes_requested"),
+            "{text}"
+        );
+        assert!(
+            text.contains("findings: 1 critical, 1 high, 2 other · 2 checks run, 0 failed"),
+            "{text}"
+        );
 
         // No final JSON: the first lines, then the path.
-        let text = digest("head", &"some line\n".repeat(50), &["coder: a note".into()], None);
+        let text = digest(
+            "head",
+            &"some line\n".repeat(50),
+            &["coder: a note".into()],
+            None,
+        );
         assert!(text.lines().count() <= DIGEST_LINES, "{text}");
-        assert!(text.contains("Note: coder: a note") && text.ends_with("Full result: in the worker's chat."), "{text}");
+        assert!(
+            text.contains("Note: coder: a note")
+                && text.ends_with("Full result: in the worker's chat."),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1183,7 +1571,12 @@ mod tests {
 {"status": "completed", "summary": "Done with changes", "filesChanged": ["a.rs", "b.rs"],
  "tests": {"status": "pass", "commands": ["cargo test"], "summary": "all pass", "failures": []}}
 ```"#;
-        let text = digest("[jg-team-dev] Worker **coder · x** finished.", coder, &[], Some(file));
+        let text = digest(
+            "[jg-team-dev] Worker **coder · x** finished.",
+            coder,
+            &[],
+            Some(file),
+        );
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[1], "Status: completed");
         assert_eq!(lines[2], "Summary: Done with changes");
@@ -1194,13 +1587,31 @@ mod tests {
     fn workers_fall_back_when_their_harness_cannot_run() {
         let config = Config::default();
         let cwd = Path::new("/nonexistent");
-        let only_claude = |h: Harness| if h == Harness::ClaudeCode { Ok(()) } else { Err(format!("{} is missing", h.label())) };
+        let only_claude = |h: Harness| {
+            if h == Harness::ClaudeCode {
+                Ok(())
+            } else {
+                Err(format!("{} is missing", h.label()))
+            }
+        };
         let coder = config.team.for_skill_checked("coder", cwd);
         let (s, notes) = pick_settings(coder.clone(), "coder", None, None, only_claude).unwrap();
         assert_eq!(s.describe("coder"), "coder · Claude Code · sonnet · medium");
-        assert_eq!(notes, ["coder: Antigravity is missing; using the fallback coder · Claude Code · sonnet · medium"]);
+        assert_eq!(
+            notes,
+            [
+                "coder: Antigravity is missing; using the fallback coder · Claude Code · sonnet · medium"
+            ]
+        );
         // `--model`/`--effort` apply to the harness the worker runs on.
-        let (s, _) = pick_settings(coder.clone(), "coder", Some("opus"), Some("high"), only_claude).unwrap();
+        let (s, _) = pick_settings(
+            coder.clone(),
+            "coder",
+            Some("opus"),
+            Some("high"),
+            only_claude,
+        )
+        .unwrap();
         assert_eq!(s.describe("coder"), "coder · Claude Code · opus · high");
         assert!(pick_settings(coder.clone(), "coder", None, Some("hihg"), only_claude).is_err());
         // Antigravity available: the role's own settings.
@@ -1208,18 +1619,35 @@ mod tests {
         assert_eq!((s.harness, notes.len()), (Harness::Antigravity, 0));
         // No fallback and no harness: a clear error, never a hang.
         let tester = config.team.for_skill_checked("tester", cwd);
-        let err = pick_settings(tester, "tester", None, None, |_| Err("claude not found".into())).unwrap_err();
-        assert_eq!(err.to_string(), "tester: claude not found, and the role has no fallback harness");
+        let err = pick_settings(tester, "tester", None, None, |_| {
+            Err("claude not found".into())
+        })
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "tester: claude not found, and the role has no fallback harness"
+        );
     }
 
     #[test]
     fn the_coder_keeps_its_harness_under_a_team_model() {
         let mut config = Config::default();
         config.team.model = "opus".into();
-        let coder = config.team.for_skill_checked("coder", Path::new("/nonexistent"));
+        let coder = config
+            .team
+            .for_skill_checked("coder", Path::new("/nonexistent"));
         let (s, _) = pick_settings(coder.clone(), "coder", None, None, |_| Ok(())).unwrap();
-        assert_eq!(s.describe("coder"), "coder · Antigravity · gemini-3.8-flash-medium · medium");
-        let no_agy = |h: Harness| if h == Harness::Antigravity { Err("agy is missing".to_string()) } else { Ok(()) };
+        assert_eq!(
+            s.describe("coder"),
+            "coder · Antigravity · gemini-3.8-flash-medium · medium"
+        );
+        let no_agy = |h: Harness| {
+            if h == Harness::Antigravity {
+                Err("agy is missing".to_string())
+            } else {
+                Ok(())
+            }
+        };
         let (s, _) = pick_settings(coder, "coder", None, None, no_agy).unwrap();
         assert_eq!(s.describe("coder"), "coder · Claude Code · sonnet · medium");
     }
@@ -1234,7 +1662,10 @@ mod tests {
         }
 
         async fn log(&self, task: &str, body: String, meta: Value) -> Result<()> {
-            self.0.lock().unwrap().push(format!("log {task}: {body} ({})", meta["ok"]));
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("log {task}: {body} ({})", meta["ok"]));
             // A hub that cannot log does not stop the Coordinator hearing of it.
             bail!("hub down")
         }
@@ -1268,14 +1699,29 @@ mod tests {
         could_not_start(&report, &args, "tester · check", &err).await;
         let seen = report.0.into_inner().unwrap();
         assert_eq!(seen.len(), 2, "{seen:?}");
-        assert!(seen[0].starts_with(&format!("log t1: tester could not start: {err:#} (false)")), "{seen:?}");
-        assert_eq!(seen[1], format!("relay: [jg-team-dev] Worker **tester · check** could not start: {err:#}"));
+        assert!(
+            seen[0].starts_with(&format!("log t1: tester could not start: {err:#} (false)")),
+            "{seen:?}"
+        );
+        assert_eq!(
+            seen[1],
+            format!("relay: [jg-team-dev] Worker **tester · check** could not start: {err:#}")
+        );
         assert!(!brief_file.exists());
         // No task: the Coordinator alone hears of it.
         args.task_id = None;
         let report = Recorder::default();
-        could_not_start(&report, &args, "tester · check", &anyhow::anyhow!("reading the brief")).await;
-        assert_eq!(report.0.into_inner().unwrap(), ["relay: [jg-team-dev] Worker **tester · check** could not start: reading the brief"]);
+        could_not_start(
+            &report,
+            &args,
+            "tester · check",
+            &anyhow::anyhow!("reading the brief"),
+        )
+        .await;
+        assert_eq!(
+            report.0.into_inner().unwrap(),
+            ["relay: [jg-team-dev] Worker **tester · check** could not start: reading the brief"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1283,7 +1729,9 @@ mod tests {
     fn usage_limit_deaths_are_detected_with_their_reset() {
         use chrono::TimeZone;
         // 14:10 in São Paulo (UTC-3).
-        let now = chrono::Utc.with_ymd_and_hms(2026, 10, 26, 17, 10, 0).unwrap();
+        let now = chrono::Utc
+            .with_ymd_and_hms(2026, 10, 26, 17, 10, 0)
+            .unwrap();
         let sao_paulo = |zone: Option<&str>| {
             assert_eq!(zone, Some("America/Sao_Paulo"));
             chrono::FixedOffset::west_opt(3 * 3600)
@@ -1291,17 +1739,42 @@ mod tests {
         let text = "You've hit your session limit · resets 5pm (America/Sao_Paulo)";
         let limit = usage_limit(text, true, now, sao_paulo).unwrap();
         assert_eq!(limit.resets, "17:00");
-        assert_eq!(limit.until, Some(chrono::Utc.with_ymd_and_hms(2026, 10, 26, 20, 0, 0).unwrap().timestamp_millis()));
+        assert_eq!(
+            limit.until,
+            Some(
+                chrono::Utc
+                    .with_ymd_and_hms(2026, 10, 26, 20, 0, 0)
+                    .unwrap()
+                    .timestamp_millis()
+            )
+        );
         // A reset earlier in the day than now is tomorrow's.
         let text = "You've hit your session limit · resets 10:30am (America/Sao_Paulo)";
         let limit = usage_limit(text, true, now, sao_paulo).unwrap();
         assert_eq!(limit.resets, "10:30");
-        assert_eq!(limit.until, Some(chrono::Utc.with_ymd_and_hms(2026, 10, 27, 13, 30, 0).unwrap().timestamp_millis()));
+        assert_eq!(
+            limit.until,
+            Some(
+                chrono::Utc
+                    .with_ymd_and_hms(2026, 10, 27, 13, 30, 0)
+                    .unwrap()
+                    .timestamp_millis()
+            )
+        );
         // Both must hold: an error, and the text (Q4).
         assert_eq!(usage_limit(text, false, now, sao_paulo), None);
-        assert_eq!(usage_limit("Error: the build failed", true, now, sao_paulo), None);
+        assert_eq!(
+            usage_limit("Error: the build failed", true, now, sao_paulo),
+            None
+        );
         // An unreadable time still stops the worker as a usage limit, without a timer.
-        let odd = usage_limit("You've hit your session limit · resets soon", true, now, |_| None).unwrap();
+        let odd = usage_limit(
+            "You've hit your session limit · resets soon",
+            true,
+            now,
+            |_| None,
+        )
+        .unwrap();
         assert_eq!((odd.resets.as_str(), odd.until), ("soon", None));
         assert_eq!(parse_clock("12am"), Some((0, 0)));
         assert_eq!(parse_clock("12pm"), Some((12, 0)));
@@ -1315,7 +1788,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let text = resume_brief("Implement X.\n", &dir, true);
         assert!(text.starts_with("Resume: the previous worker stopped mid-task"));
-        assert!(text.contains("do not restart") && text.contains("`git status --short`") && text.contains("`git diff --stat`"));
+        assert!(
+            text.contains("do not restart")
+                && text.contains("`git status --short`")
+                && text.contains("`git diff --stat`")
+        );
         assert!(text.trim_end().ends_with("Implement X."));
         // A host-started worker for a sandbox does not run git over the project on the host.
         let text = resume_brief("Implement X.\n", &dir, false);
@@ -1326,17 +1803,24 @@ mod tests {
 
     #[test]
     fn a_worker_start_inside_a_sandbox_is_routed_to_the_hub() {
-        assert_eq!(start_route(None), StartRoute::Host, "host and default teams keep the old flow");
+        assert_eq!(
+            start_route(None),
+            StartRoute::Host,
+            "host and default teams keep the old flow"
+        );
         assert_eq!(
             start_route(Some("token".into())),
-            StartRoute::Sandbox { token: "token".into() },
+            StartRoute::Sandbox {
+                token: "token".into()
+            },
             "a launch token means the host must start the worker"
         );
     }
 
     #[tokio::test]
     async fn a_sandboxed_start_sends_the_worker_arguments_to_the_hub() {
-        let dir = std::env::temp_dir().join(format!("jgt-sandbox-worker-start-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("jgt-sandbox-worker-start-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let project = dir.join("project");
         std::fs::create_dir_all(project.join(".team")).unwrap();
@@ -1372,10 +1856,16 @@ mod tests {
             brief: vec![],
         };
 
-        start_in_sandbox(&client, &args, "Review it.", &parent, "the-token").await.unwrap();
+        request_worker_start(&client, &args, "Review it.", &parent, "the-token")
+            .await
+            .unwrap();
 
         let requests = hub.await.unwrap();
-        assert_eq!(requests.len(), 1, "one request, and nothing started in this process");
+        assert_eq!(
+            requests.len(),
+            1,
+            "one request, and nothing started in this process"
+        );
         let request = &requests[0];
         assert!(request.starts_with("POST /v1/workers/start "), "{request}");
         assert!(request.contains("\"token\":\"the-token\""), "{request}");
@@ -1385,22 +1875,38 @@ mod tests {
         assert!(request.contains("\"task\":\"review it\""), "{request}");
         assert!(request.contains("\"cwd\":\".\""), "{request}");
         assert!(request.contains("\"run_dir\":\".team/runs/"), "{request}");
-        assert!(request.contains("\"brief_file\":\".team/runs/"), "{request}");
+        assert!(
+            request.contains("\"brief_file\":\".team/runs/"),
+            "{request}"
+        );
         assert!(request.contains("\"model\":\"opus\""), "{request}");
         assert!(request.contains("\"effort\":\"high\""), "{request}");
-        assert!(!request.contains(dir.to_string_lossy().as_ref()), "paths are project-relative");
+        assert!(
+            !request.contains(dir.to_string_lossy().as_ref()),
+            "paths are project-relative"
+        );
 
         // The run and its brief were prepared in the project; the host worker reads them there.
-        let runs: Vec<_> = std::fs::read_dir(project.join(".team/runs")).unwrap().flatten().collect();
+        let runs: Vec<_> = std::fs::read_dir(project.join(".team/runs"))
+            .unwrap()
+            .flatten()
+            .collect();
         assert_eq!(runs.len(), 1, "one run was opened");
         let briefs = runs[0].path().join("briefs");
-        assert_eq!(std::fs::read_dir(briefs).unwrap().count(), 1, "the brief is in the run");
+        assert_eq!(
+            std::fs::read_dir(briefs).unwrap().count(),
+            1,
+            "the brief is in the run"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A fake hub on `socket`: answers each request with `responses` in order, and returns the
     /// request texts it saw.
-    async fn fake_hub(socket: &Path, responses: Vec<String>) -> tokio::task::JoinHandle<Vec<String>> {
+    async fn fake_hub(
+        socket: &Path,
+        responses: Vec<String>,
+    ) -> tokio::task::JoinHandle<Vec<String>> {
         let listener = tokio::net::UnixListener::bind(socket).unwrap();
         tokio::spawn(async move {
             let mut requests = Vec::new();
@@ -1518,14 +2024,19 @@ mod tests {
         // It runs on the git-coder role's settings, not the coder's.
         let config = Config::default();
         let (settings, notes) = pick_settings(
-            config.team.for_skill_checked("git-coder", Path::new("/nonexistent")),
+            config
+                .team
+                .for_skill_checked("git-coder", Path::new("/nonexistent")),
             "git-coder",
             None,
             None,
             |_| Ok(()),
         )
         .unwrap();
-        assert_eq!(settings.describe("git-coder"), "git-coder · Claude Code · sonnet · low");
+        assert_eq!(
+            settings.describe("git-coder"),
+            "git-coder · Claude Code · sonnet · low"
+        );
         assert!(notes.is_empty(), "{notes:?}");
     }
 
@@ -1563,7 +2074,10 @@ mod tests {
 
         s.role = Some("coder".into());
         let err = check(&s).unwrap_err().to_string();
-        assert_eq!(err, "session my-worker is a coder worker, not a Coordinator.");
+        assert_eq!(
+            err,
+            "session my-worker is a coder worker, not a Coordinator."
+        );
 
         s.role = Some(jgt_core::COORDINATOR.into());
         assert!(check(&s).is_ok());

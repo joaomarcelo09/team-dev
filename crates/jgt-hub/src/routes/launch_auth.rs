@@ -1,0 +1,254 @@
+//! Authentication for agent requests arriving on the host and sandbox listeners.
+use crate::state::{HubError, SharedHub};
+use axum::{
+    extract::{Extension, Request, State},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use jgt_core::api::ActorRequest;
+
+#[derive(Clone)]
+pub(super) struct SandboxOrigin(pub(super) jgt_core::sandbox_token::Launch, pub(super) bool);
+
+pub(super) fn denied() -> HubError {
+    HubError::Forbidden("request does not belong to this session launch".into())
+}
+
+/// Kernel-supplied process id as seen by the host. A hook reports a pid in its sandbox's
+/// namespace, which is useful for liveness only after mapping it to one of its own ancestors.
+#[derive(Clone, Copy)]
+pub(crate) struct SandboxPeer(Option<i64>);
+
+impl
+    axum::extract::connect_info::Connected<
+        axum::serve::IncomingStream<'_, tokio::net::UnixListener>,
+    > for SandboxPeer
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::UnixListener>) -> Self {
+        Self(
+            stream
+                .io()
+                .peer_cred()
+                .ok()
+                .and_then(|peer| peer.pid())
+                .map(i64::from),
+        )
+    }
+}
+
+impl SandboxPeer {
+    pub(super) fn host_ancestor(&self, reported: i64) -> Option<i64> {
+        let peer = self.0?;
+        let namespace = std::fs::read_link(format!("/proc/{peer}/ns/pid")).ok()?;
+        for pid in
+            std::iter::successors(Some(peer), |pid| jgt_core::procs::parent_pid(*pid)).take(128)
+        {
+            if std::fs::read_link(format!("/proc/{pid}/ns/pid")).ok()? != namespace {
+                break;
+            }
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+            let inner = status
+                .lines()
+                .find_map(|line| line.strip_prefix("NSpid:"))?
+                .split_whitespace()
+                .last()?
+                .parse::<i64>()
+                .ok()?;
+            if inner == reported {
+                return Some(pid);
+            }
+        }
+        None
+    }
+}
+
+pub(super) async fn require_sandbox_token(
+    State(hub): State<SharedHub>,
+    request: Request,
+    next: Next,
+) -> Response {
+    authorize_launch(hub, request, next, true).await
+}
+
+pub(super) async fn authorize_host(
+    State(hub): State<SharedHub>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Some(header) = request.headers().get(jgt_core::sandbox_token::HEADER) {
+        let Some(launch) = header
+            .to_str()
+            .ok()
+            .and_then(|t| jgt_core::sandbox_token::launch(hub.data_dir(), t))
+        else {
+            return denied().into_response();
+        };
+        // Default teams retain the host API for ordinary operations. Registration and
+        // worker starts still authenticate the Coordinator that issued the request.
+        if !launch.host
+            || matches!(
+                request.uri().path(),
+                "/v1/sessions/register" | "/v1/workers/start"
+            )
+            || jgt_core::sandbox::is_independent_in(hub.data_dir(), &launch.project)
+        {
+            return authorize_launch(hub, request, next, false).await;
+        }
+    }
+    // The host listener also serves the desktop's operator actions. Agent messages, state,
+    // inbox delivery and reports for a scoped reviewer require its session credential here too.
+    let parts: Vec<_> = request.uri().path().split('/').collect();
+    let agent_target = match (request.method().as_str(), parts.as_slice()) {
+        (
+            "POST",
+            [
+                "",
+                "v1",
+                "sessions",
+                id,
+                "state" | "end" | "take" | "ack" | "messages" | "questions",
+            ],
+        )
+        | ("GET" | "HEAD", ["", "v1", "sessions", id, "wait"]) => Some(id),
+        ("PATCH", ["", "v1", "sessions", id]) if request.uri().query().is_some() => Some(id),
+        _ => None,
+    };
+    if let Some(id) = agent_target {
+        // Encoded session IDs cannot bypass the comparison with the decoded handler parameter.
+        if id.contains('%') {
+            return denied().into_response();
+        }
+        match hub.session(id) {
+            Ok(s) if requires_credential(&hub, &s) => {
+                return denied().into_response();
+            }
+            Err(e) => return e.into_response(),
+            _ => {}
+        }
+    }
+    next.run(request).await
+}
+
+async fn authorize_launch(
+    hub: SharedHub,
+    mut request: Request,
+    next: Next,
+    sandbox: bool,
+) -> Response {
+    // Finish reading the body before checking launch state. A slow sender cannot retain
+    // authorization across a round change or a coordinator replacement.
+    if matches!(request.method().as_str(), "POST" | "PATCH") {
+        let (parts, body) = request.into_parts();
+        let bytes = match axum::body::to_bytes(body, 2 * 1024 * 1024).await {
+            Ok(bytes) => bytes,
+            Err(_) => return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        };
+        request = Request::from_parts(parts, axum::body::Body::from(bytes));
+    }
+    let Some(launch) = request
+        .headers()
+        .get(jgt_core::sandbox_token::HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|token| jgt_core::sandbox_token::launch(hub.data_dir(), token))
+    else {
+        return denied().into_response();
+    };
+    if sandbox && launch.host {
+        return denied().into_response();
+    }
+    let path = request.uri().path();
+    if request.method() != "GET" || path.ends_with("/wait") {
+        let Some(nonce) = request
+            .headers()
+            .get(jgt_core::sandbox_token::REQUEST_HEADER)
+            .and_then(|h| h.to_str().ok())
+        else {
+            return denied().into_response();
+        };
+        if let Err(e) = hub.db.board(|b| b.accept_request(&launch.id, nonce)) {
+            return e.into_response();
+        }
+    }
+    if path != "/v1/sessions/register" {
+        let session = match hub.sandbox_session(&launch) {
+            Ok(session) => session,
+            Err(error) => return error.into_response(),
+        };
+        let supervisor_report = !sandbox
+            && (request.method() == "GET" && path == "/v1/resolve"
+                || path.ends_with("/messages")
+                || path.ends_with("/relay")
+                || path.ends_with("/events")
+                || request.method() == "PATCH");
+        if !supervisor_report
+            && launch.role.as_deref() == Some("reviewer")
+            && !session.status.is_connected()
+        {
+            return denied().into_response();
+        }
+        let segments: Vec<_> = path.split('/').collect();
+        let allowed = match (request.method().as_str(), segments.as_slice()) {
+            ("GET", ["", "v1", "sessions", id, "wait"]) => *id == session.id,
+            ("GET", _) => true,
+            ("PATCH", ["", "v1", "sessions", id]) => *id == session.id || session.is_coordinator(),
+            ("POST", ["", "v1", "sessions", id, "claim-coordinator" | "reset"]) => {
+                session.is_coordinator() && *id == session.id
+            }
+            ("POST", ["", "v1", "sessions", id, "relay"]) => {
+                session.parent_id.as_deref() == Some(*id)
+            }
+            (
+                "POST",
+                [
+                    "",
+                    "v1",
+                    "sessions",
+                    id,
+                    "state" | "end" | "messages" | "take" | "ack" | "read" | "questions",
+                ],
+            ) => *id == session.id,
+            ("POST", ["", "v1", "workers", "start"]) => session.is_coordinator(),
+            ("POST" | "PATCH", ["", "v1", "tasks", ..]) => true, // typed handlers check the actor
+            _ => false,
+        };
+        if !allowed {
+            return denied().into_response();
+        }
+        request.extensions_mut().insert(session);
+    }
+    request
+        .extensions_mut()
+        .insert(SandboxOrigin(launch, sandbox));
+    next.run(request).await
+}
+
+pub(super) type RequestSession = Option<Extension<jgt_core::Session>>;
+
+pub(super) fn requires_credential(hub: &SharedHub, session: &jgt_core::Session) -> bool {
+    session.sandbox_project.is_some()
+        || (session.is_coordinator()
+            && session.cwd.as_deref().is_some_and(|cwd| {
+                jgt_core::sandbox::is_independent_in(hub.data_dir(), std::path::Path::new(cwd))
+            }))
+}
+
+pub(super) fn check_actor(
+    hub: &SharedHub,
+    session: RequestSession,
+    actor: &ActorRequest,
+) -> Result<(), HubError> {
+    if session.is_none()
+        && let ActorRequest::Session { session: id } = actor
+    {
+        let s = hub.session(id)?;
+        if requires_credential(hub, &s) {
+            return Err(denied());
+        }
+    }
+    if let Some(Extension(s)) = session
+        && !matches!(actor, ActorRequest::Session { session } if session == &s.id)
+    {
+        return Err(denied());
+    }
+    Ok(())
+}

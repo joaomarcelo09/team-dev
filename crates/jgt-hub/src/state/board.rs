@@ -3,12 +3,16 @@
 //! client all get the same answers. The user may move any task anywhere (K7); a move that skips a
 //! gate is allowed and logged with the gate it skipped.
 
+use super::merge_verification::{
+    MergeVerificationFailure, VerifiedTaskMerge, pr_number_from_url, single_repository_workspace,
+    verify_task_merge,
+};
 use super::{Hub, HubError, HubResult};
 use crate::db::{Board, NewTask};
 use jgt_core::{
-    Actor, Finding, ROUND_LIMIT, ReviewDecision, ReviewResult, Session,
-    Severity, Task, TaskEvent, TaskEventKind, TaskPriority, TaskStatus, TestResult, TestStatus, WaitingKind, api::*,
-    REVIEW_SKIPPED, config::TeamType, follow_up_priority, now_ms, parse_task_key, review_skip_reason,
+    Actor, Finding, REVIEW_SKIPPED, ROUND_LIMIT, ReviewBoundary, ReviewDecision, ReviewResult, Session, Severity,
+    Task, TaskEvent, TaskEventKind, TaskPriority, TaskStatus, TestResult, TestStatus, WaitingKind,
+    api::*, config::TeamType, follow_up_priority, now_ms, parse_task_key, review_skip_reason,
 };
 use serde_json::json;
 use std::{
@@ -37,16 +41,111 @@ pub const STALLED_AFTER_MS: i64 = 10 * 60 * 1000;
 /// How long before re-pinging a stalled card that has not changed.
 pub const STALLED_REPING_AFTER_MS: i64 = 30 * 60 * 1000;
 
+fn valid_pr_url(value: &str) -> bool {
+    value.parse::<axum::http::Uri>().ok().is_some_and(|uri| {
+        uri.scheme_str() == Some("https")
+            && uri
+                .authority()
+                .is_some_and(|authority| !authority.host().is_empty())
+    })
+}
+
+fn valid_repository_key(key: &str) -> bool {
+    !key.is_empty()
+        && key != "."
+        && key != ".."
+        && key.trim() == key
+        && !key.chars().any(|c| c.is_control() || c == '/' || c == '\\')
+}
+
 fn independent_hidden_column(status: TaskStatus) -> bool {
-    matches!(status, TaskStatus::ToCommit | TaskStatus::ToPush | TaskStatus::ToOpenPr)
+    matches!(
+        status,
+        TaskStatus::ToCommit | TaskStatus::ToPush | TaskStatus::ToOpenPr
+    )
+}
+
+fn independent_merge_conflict(reason: &str) -> HubError {
+    HubError::Conflict(format!(
+        "independent tasks cannot move to Done until the hub can verify that the matching pull request is merged: {reason}"
+    ))
+}
+
+fn task_worktree_branch(task: &Task, expected: &str) -> HubResult<String> {
+    let name = task
+        .worktree
+        .as_deref()
+        .map(str::to_owned)
+        .unwrap_or_else(|| task.key.to_lowercase());
+    let mut components = Path::new(&name).components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return Err(HubError::Conflict("invalid task worktree name".into()));
+    }
+    let path = Path::new(&task.workspace)
+        .join(".team/worktrees")
+        .join(name);
+    if !path.exists() && task.worktree.is_none() {
+        return Ok(expected.to_string());
+    }
+    if !path.join(".git").exists() {
+        return Err(HubError::Conflict(
+            "cannot check task worktree branch; resolve it before Git work".into(),
+        ));
+    }
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&path)
+        .args(["branch", "--show-current"])
+        .output()
+        .map_err(|_| HubError::Conflict("cannot check task worktree branch".into()))?;
+    let branch = std::str::from_utf8(&output.stdout).unwrap_or("").trim();
+    if !output.status.success() || branch.is_empty() {
+        return Err(HubError::Conflict(
+            "cannot check task worktree branch; resolve it before Git work".into(),
+        ));
+    }
+    Ok(branch.to_string())
+}
+
+fn reviewed_snapshot(task: &Task) -> Option<String> {
+    let name = task
+        .worktree
+        .as_deref()
+        .map(str::to_owned)
+        .unwrap_or_else(|| task.key.to_lowercase());
+    let mut components = Path::new(&name).components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return None;
+    }
+    let path = Path::new(&task.workspace)
+        .join(".team/worktrees")
+        .join(name);
+    let plan = jgt_core::commit_plan::commit_plan(&path, &task.key).ok()?;
+    let rounds = jgt_core::commit_plan::epoch_rounds(&path, &task.key, plan.epoch).ok()?;
+    let last = rounds.values().last()?;
+    if last.source_round != task.round().0 {
+        return None;
+    }
+    last.end.clone()
 }
 
 /// `meta.usage_limit` of a `worker_finished` event: (resets, until, resume brief path).
 fn usage_limit(meta: &serde_json::Value) -> Option<(String, Option<i64>, Option<String>)> {
     let limit = meta.get("usage_limit").filter(|l| l.is_object())?;
-    let resets = limit.get("resets").and_then(|r| r.as_str()).unwrap_or("later").to_string();
+    let resets = limit
+        .get("resets")
+        .and_then(|r| r.as_str())
+        .unwrap_or("later")
+        .to_string();
     let until = limit.get("until").and_then(|u| u.as_i64());
-    let resume = limit.get("resume_brief").and_then(|p| p.as_str()).map(str::to_owned);
+    let resume = limit
+        .get("resume_brief")
+        .and_then(|p| p.as_str())
+        .map(str::to_owned);
     Some((resets, until, resume))
 }
 
@@ -54,7 +153,10 @@ fn usage_limit(meta: &serde_json::Value) -> Option<(String, Option<i64>, Option<
 /// never logged as skipping a gate.
 fn users_own_move(from: TaskStatus, to: TaskStatus) -> bool {
     use TaskStatus::*;
-    if matches!((from, to), (Backlog, OnQueue) | (OnQueue, Backlog) | (Done, OnQueue)) {
+    if matches!(
+        (from, to),
+        (Backlog, OnQueue) | (OnQueue, Backlog) | (Done, OnQueue)
+    ) {
         return true;
     }
     if from.is_git_stage() {
@@ -92,7 +194,11 @@ fn git_step_noun(status: TaskStatus) -> &'static str {
 
 /// `git_steps` tokens in words, for the Done notification: "commit, push, open PR, merge PR".
 fn git_step_list(steps: &[String]) -> String {
-    steps.iter().map(|s| s.replace("_pr", " PR").replace('_', " ")).collect::<Vec<_>>().join(", ")
+    steps
+        .iter()
+        .map(|s| s.replace("_pr", " PR").replace('_', " "))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// What the workspace's repository can do for the git steps: whether it has a remote, and whether
@@ -145,7 +251,8 @@ impl Changes {
         meta: serde_json::Value,
     ) -> rusqlite::Result<()> {
         self.task(task_id);
-        self.events.push(b.insert_event(task_id, kind, actor, body, &meta)?);
+        self.events
+            .push(b.insert_event(task_id, kind, actor, body, &meta)?);
         Ok(())
     }
 }
@@ -177,8 +284,13 @@ fn validate_findings(input: &[FindingInput]) -> HubResult<Vec<Finding>> {
             let n = i + 1;
             let label = f.severity.as_deref().map(Severity::from_label);
             // `severity: critical` is enough; otherwise mark `critical` directly.
-            let critical = f.critical.or(label.map(|l| l == Severity::Critical)).ok_or_else(|| {
-                HubError::BadRequest(format!("finding {n}: mark it critical or non-critical (K17)"))
+            let critical = f
+                .critical
+                .or(label.map(|l| l == Severity::Critical))
+                .ok_or_else(|| {
+                    HubError::BadRequest(format!(
+                        "finding {n}: mark it critical or non-critical (K17)"
+                    ))
             })?;
             let severity = if critical {
                 "critical".to_string()
@@ -192,11 +304,17 @@ fn validate_findings(input: &[FindingInput]) -> HubResult<Vec<Finding>> {
             if critical && f.category.is_none() {
                 return Err(HubError::BadRequest(format!(
                     "finding {n} is critical: give its category ({})",
-                    jgt_core::FindingCategory::ALL.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", ")
+                    jgt_core::FindingCategory::ALL
+                        .iter()
+                        .map(|c| c.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )));
             }
             if f.problem.trim().is_empty() {
-                return Err(HubError::BadRequest(format!("finding {n}: describe the problem")));
+                return Err(HubError::BadRequest(format!(
+                    "finding {n}: describe the problem"
+                )));
             }
             Ok(Finding {
                 critical,
@@ -230,19 +348,28 @@ impl Hub {
             ActorRequest::User => return Ok(Actor::User),
             ActorRequest::Session { session } => session,
         };
-        let session =
-            self.db.session(id)?.ok_or_else(|| HubError::Forbidden(format!("unknown session {id}")))?;
+        let session = self
+            .db
+            .session(id)?
+            .ok_or_else(|| HubError::Forbidden(format!("unknown session {id}")))?;
         if session.status == jgt_core::SessionStatus::Ended {
-            return Err(HubError::Forbidden(format!("session {} has ended", session.display_name())));
+            return Err(HubError::Forbidden(format!(
+                "session {} has ended",
+                session.display_name()
+            )));
         }
         if session.is_worker() {
-            return Ok(Actor::Worker { session: session.id });
+            return Ok(Actor::Worker {
+                session: session.id,
+            });
         }
         if !session.is_coordinator() {
             return Err(HubError::Forbidden(session.not_coordinator_error()));
         }
         match self.db.current_coordinator(workspace)? {
-            Some(current) if current.id == session.id => Ok(Actor::Coordinator { session: session.id }),
+            Some(current) if current.id == session.id => Ok(Actor::Coordinator {
+                session: session.id,
+            }),
             _ => Err(HubError::Forbidden(format!(
                 "session {} is not the Coordinator of {workspace}",
                 session.display_name()
@@ -266,16 +393,58 @@ impl Hub {
 
     /// A task by id, or by key (`JGT-12`) within `workspace`.
     pub fn task(&self, id: &str, workspace: Option<&str>) -> HubResult<Task> {
-        let found = match parse_task_key(id) {
-            Some(number) => {
-                let workspace = workspace
-                    .map(normalize_workspace)
-                    .ok_or_else(|| HubError::BadRequest(format!("pass the workspace to find {id}")))?;
-                self.db.board::<_, rusqlite::Error>(|b| b.task_by_key(&workspace, number))?
-            }
-            None => self.db.board::<_, rusqlite::Error>(|b| b.task(id))?,
+        let key = parse_task_key(id);
+        let workspace = if key.is_some() {
+            Some(workspace.map(normalize_workspace).ok_or_else(|| {
+                HubError::BadRequest(format!("pass the workspace to find {id}"))
+            })?)
+        } else {
+            None
         };
-        found.ok_or(HubError::NotFound("task"))
+        self.db.board(|b| {
+            let found = match key {
+                Some(number) => b.task_by_key(workspace.as_deref().unwrap(), number)?,
+                None => b.task(id)?,
+            };
+            found.ok_or(HubError::NotFound("task"))
+        })
+    }
+
+    /// Returns the current task cycle and a boundary recorded in that cycle, if any.
+    pub fn review_boundary(&self, id: &str, workspace: Option<&str>, round: i64) -> HubResult<(i64, Option<ReviewBoundary>)> {
+        let task = self.task(id, workspace)?;
+        self.db.board(|b| {
+            let cycle = b.review_cycle(&task.id)?;
+            Ok((cycle, b.review_boundary(&task.id, cycle, round)?))
+        })
+    }
+
+    /// Records a commit reported by the Coordinator for the latest completed review.
+    pub fn record_review_boundary(&self, id: &str, workspace: Option<&str>, actor: &ActorRequest, boundary: &ReviewBoundary) -> HubResult<()> {
+        let task = self.task(id, workspace)?;
+        if !matches!(self.writer(actor, &task.workspace)?, Actor::Coordinator { .. }) {
+            return Err(HubError::Forbidden("only the Coordinator can record a review boundary".into()));
+        }
+        if !matches!(boundary.commit_id.len(), 40 | 64) || !boundary.commit_id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+            return Err(HubError::BadRequest("commit ID must be a full lowercase hexadecimal object ID".into()));
+        }
+        self.db.board(|b| {
+            let task = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
+            let cycle = b.review_cycle(&task.id)?;
+            let branch = self.config().git.branch_name(&task.key, &task.title);
+            if boundary.task_id != task.id || boundary.cycle != cycle || boundary.branch != branch || boundary.round < 1 {
+                return Err(HubError::Conflict("boundary does not match the task, cycle, branch or review round".into()));
+            }
+            if let Some(existing) = b.review_boundary(&task.id, cycle, boundary.round)? {
+                return if existing == *boundary { Ok(()) } else { Err(HubError::Conflict("a different boundary is already recorded for this round".into())) };
+            }
+            if task.review_history.last().map(|review| review.round) != Some(boundary.round) {
+                return Err(HubError::Conflict("boundary requires the latest completed review round".into()));
+            }
+            b.c.execute("INSERT INTO task_review_boundaries (task_id, cycle, round, branch, commit_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![boundary.task_id, cycle, boundary.round, boundary.branch, boundary.commit_id])?;
+            Ok(())
+        })
     }
 
     pub fn tasks(&self, workspace: &str, include_archived: bool) -> HubResult<Vec<Task>> {
@@ -283,26 +452,41 @@ impl Hub {
         if workspace.is_empty() {
             return Err(HubError::BadRequest("workspace is required".into()));
         }
-        Ok(self.db.board::<_, rusqlite::Error>(|b| b.tasks(&workspace, include_archived))?)
+        Ok(self
+            .db
+            .board::<_, rusqlite::Error>(|b| b.tasks(&workspace, include_archived))?)
     }
 
     /// Tasks visible to an actor. Users retain the whole Board; independent teams omit their
     /// three hidden git columns from agent listings.
-    pub fn tasks_for_actor(&self, workspace: &str, include_archived: bool, actor: &Actor) -> HubResult<Vec<Task>> {
+    pub fn tasks_for_actor(
+        &self,
+        workspace: &str,
+        include_archived: bool,
+        actor: &Actor,
+    ) -> HubResult<Vec<Task>> {
         let tasks = self.tasks(workspace, include_archived)?;
         if matches!(actor, Actor::User) {
             return Ok(tasks);
         }
-        let team_type = self.config().team.team_type_in(&self.data_dir, Path::new(&normalize_workspace(workspace)));
+        let team_type = self
+            .config()
+            .team
+            .team_type_in(&self.data_dir, Path::new(&normalize_workspace(workspace)));
         if team_type != TeamType::Independent {
             return Ok(tasks);
         }
-        Ok(tasks.into_iter().filter(|task| !independent_hidden_column(task.status)).collect())
+        Ok(tasks
+            .into_iter()
+            .filter(|task| !independent_hidden_column(task.status))
+            .collect())
     }
 
     pub fn task_events(&self, id: &str, workspace: Option<&str>) -> HubResult<Vec<TaskEvent>> {
         let task = self.task(id, workspace)?;
-        Ok(self.db.board::<_, rusqlite::Error>(|b| b.events(&task.id))?)
+        Ok(self
+            .db
+            .board::<_, rusqlite::Error>(|b| b.events(&task.id))?)
     }
 
     pub fn create_task(&self, req: &CreateTaskRequest) -> HubResult<Task> {
@@ -317,18 +501,24 @@ impl Hub {
         let actor = self.writer(&req.actor, &workspace)?;
         let status = req.status.unwrap_or(TaskStatus::Backlog);
         if !matches!(status, TaskStatus::Backlog | TaskStatus::OnQueue) {
-            return Err(HubError::BadRequest("new tasks go to Backlog or On Queue".into()));
+            return Err(HubError::BadRequest(
+                "new tasks go to Backlog or On Queue".into(),
+            ));
         }
         if matches!(actor, Actor::Coordinator { .. }) && status != TaskStatus::Backlog {
             return Err(HubError::Forbidden(
-                "the Coordinator creates tasks in Backlog only (K10); queue a subtask with a move".into(),
+                "the Coordinator creates tasks in Backlog only (K10); queue a subtask with a move"
+                    .into(),
             ));
         }
         let parent = match req.parent_id.as_deref() {
             Some(p) => {
                 let parent = self.task(p, Some(&workspace))?;
                 if parent.workspace != workspace {
-                    return Err(HubError::BadRequest(format!("{} belongs to another workspace", parent.key)));
+                    return Err(HubError::BadRequest(format!(
+                        "{} belongs to another workspace",
+                        parent.key
+                    )));
                 }
                 Some(parent)
             }
@@ -352,25 +542,77 @@ impl Hub {
         self.task(&task.id, None)
     }
 
-    pub fn patch_task(&self, id: &str, workspace: Option<&str>, req: &PatchTaskRequest) -> HubResult<Task> {
+    pub fn patch_task(
+        &self,
+        id: &str,
+        workspace: Option<&str>,
+        req: &PatchTaskRequest,
+    ) -> HubResult<Task> {
         let task = self.task(id, workspace)?;
         let actor = self.writer(&req.actor, &task.workspace)?;
-        let user_fields = req.title.is_some() || req.description.is_some() || req.priority.is_some();
+        let user_fields =
+            req.title.is_some() || req.description.is_some() || req.priority.is_some();
+        let display_fields =
+            req.pr_url.is_some() || req.pipeline_status.is_some() || req.repository_prs.is_some();
         if user_fields && actor != Actor::User {
             return Err(HubError::Forbidden(
-                "the title, description and priority belong to the user; write the plan in details".into(),
+                "the title, description and priority belong to the user; write the plan in details"
+                    .into(),
             ));
         }
-        if !user_fields && req.details.is_none() && req.waiting.is_none() && req.run_id.is_none() && req.worktree.is_none()
+        if display_fields && !matches!(&actor, Actor::Coordinator { .. }) {
+            return Err(HubError::Forbidden(
+                "PR and pipeline display metadata belong to the Coordinator".into(),
+            ));
+        }
+        if !user_fields
+            && !display_fields
+            && req.details.is_none()
+            && req.waiting.is_none()
+            && req.run_id.is_none()
+            && req.worktree.is_none()
         {
             return Err(HubError::BadRequest("nothing to change".into()));
         }
-        if req.waiting.as_ref().is_some_and(|w| w.as_ref().is_some_and(|w| w.reason.trim().is_empty())) {
-            return Err(HubError::BadRequest("say why the task waits for the user".into()));
+        if req
+            .waiting
+            .as_ref()
+            .is_some_and(|w| w.as_ref().is_some_and(|w| w.reason.trim().is_empty()))
+        {
+            return Err(HubError::BadRequest(
+                "say why the task waits for the user".into(),
+            ));
         }
         let title = req.title.as_deref().map(str::trim);
         if title == Some("") {
             return Err(HubError::BadRequest("a task needs a title".into()));
+        }
+        let pr_url = req
+            .pr_url
+            .as_ref()
+            .map(|url| url.as_deref().map(str::trim).filter(|url| !url.is_empty()));
+        if pr_url.flatten().is_some_and(|url| !valid_pr_url(url)) {
+            return Err(HubError::BadRequest(
+                "a PR link must be an absolute HTTPS URL".into(),
+            ));
+        }
+        if let Some(repositories) = &req.repository_prs {
+            for (key, metadata) in repositories {
+                if !valid_repository_key(key) {
+                    return Err(HubError::BadRequest(
+                        "a repository key must be a child repository name".into(),
+                    ));
+                }
+                if metadata
+                    .pr_url
+                    .as_deref()
+                    .is_some_and(|url| !valid_pr_url(url))
+                {
+                    return Err(HubError::BadRequest(
+                        "a PR link must be an absolute HTTPS URL".into(),
+                    ));
+                }
+            }
         }
 
         let mut changes = Changes::default();
@@ -380,7 +622,10 @@ impl Hub {
             let mut task = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
             if req.waiting.is_some()
                 && actor != Actor::User
-                && task.waiting.as_ref().is_some_and(|w| w.kind == WaitingKind::UsageLimit)
+                && task
+                    .waiting
+                    .as_ref()
+                    .is_some_and(|w| w.kind == WaitingKind::UsageLimit)
             {
                 return Err(HubError::Conflict(format!(
                     "{} waits for the usage limit to reset; the hub clears it and wakes you then",
@@ -418,8 +663,19 @@ impl Hub {
             if let Some(worktree) = &req.worktree {
                 task.worktree = Some(worktree.clone()).filter(|w| !w.trim().is_empty());
             }
+            if let Some(pr_url) = pr_url {
+                task.pr_url = pr_url.map(str::to_string);
+            }
+            if let Some(pipeline_status) = req.pipeline_status {
+                task.pipeline_status = pipeline_status;
+            }
+            if let Some(repository_prs) = &req.repository_prs {
+                task.repository_prs = repository_prs.clone();
+            }
             let priority = task.priority.as_str();
             let waiting = crate::db::to_json(&task.waiting);
+            let pipeline_status = task.pipeline_status.as_str();
+            let repository_prs = serde_json::to_string(&task.repository_prs).unwrap_or_default();
             let mut columns: Vec<(&str, &dyn rusqlite::ToSql)> = vec![];
             if req.title.is_some() {
                 columns.push(("title", &task.title));
@@ -442,19 +698,55 @@ impl Hub {
             if req.worktree.is_some() {
                 columns.push(("worktree", &task.worktree));
             }
+            if req.pr_url.is_some() {
+                columns.push(("pr_url", &task.pr_url));
+            }
+            if req.pipeline_status.is_some() {
+                columns.push(("pipeline_status", &pipeline_status));
+            }
+            if req.repository_prs.is_some() {
+                columns.push(("repository_prs", &repository_prs));
+            }
             b.set_columns(&task.id, &columns)?;
             if !edited.is_empty() {
-                changes.log(b, &task.id, TaskEventKind::Edited, &actor, "", json!({ "fields": edited }))?;
+                changes.log(
+                    b,
+                    &task.id,
+                    TaskEventKind::Edited,
+                    &actor,
+                    "",
+                    json!({ "fields": edited }),
+                )?;
             }
             if req.details.is_some() {
                 changes.log(b, &task.id, TaskEventKind::Details, &actor, "", json!({}))?;
             }
             if req.waiting.is_some() {
-                let body = task.waiting.as_ref().map_or("cleared", |w| w.reason.as_str());
-                changes.log(b, &task.id, TaskEventKind::Waiting, &actor, body, json!({ "waiting": task.waiting }))?;
+                let body = task
+                    .waiting
+                    .as_ref()
+                    .map_or("cleared", |w| w.reason.as_str());
+                changes.log(
+                    b,
+                    &task.id,
+                    TaskEventKind::Waiting,
+                    &actor,
+                    body,
+                    json!({ "waiting": task.waiting }),
+                )?;
             }
-            if req.run_id.is_some() || req.worktree.is_some() {
-                let meta = json!({ "run_id": task.run_id, "worktree": task.worktree });
+            if req.run_id.is_some() || req.worktree.is_some() || display_fields {
+                let meta = if display_fields {
+                    json!({
+                        "run_id": task.run_id,
+                        "worktree": task.worktree,
+                        "pr_url": task.pr_url,
+                        "pipeline_status": task.pipeline_status,
+                        "repository_prs": task.repository_prs,
+                    })
+                } else {
+                    json!({ "run_id": task.run_id, "worktree": task.worktree })
+                };
                 changes.log(b, &task.id, TaskEventKind::Link, &actor, "", meta)?;
             }
             Ok::<_, HubError>(())
@@ -467,7 +759,12 @@ impl Hub {
         Ok(task)
     }
 
-    pub fn delete_task(&self, id: &str, workspace: Option<&str>, actor: &ActorRequest) -> HubResult<()> {
+    pub fn delete_task(
+        &self,
+        id: &str,
+        workspace: Option<&str>,
+        actor: &ActorRequest,
+    ) -> HubResult<()> {
         let task = self.task(id, workspace)?;
         if self.writer(actor, &task.workspace)? != Actor::User {
             return Err(HubError::Forbidden("only the user deletes tasks".into()));
@@ -484,31 +781,53 @@ impl Hub {
             Ok::<_, HubError>(())
         })?;
         self.publish(changes);
-        self.emit(jgt_core::Event::TaskRemoved { id: task.id, workspace: task.workspace });
+        self.emit(jgt_core::Event::TaskRemoved {
+            id: task.id,
+            workspace: task.workspace,
+        });
         Ok(())
     }
 
     fn review_passed(task: &Task, to: TaskStatus) -> Result<(), String> {
         if task.test_result.as_ref().map(|t| t.status) != Some(TestStatus::Pass) {
-            return Err(format!("{} needs a green test of this pass (K6)", to.label()));
+            return Err(format!(
+                "{} needs a green test of this pass (K6)",
+                to.label()
+            ));
         }
         let Some(review) = &task.review_result else {
             return Err(format!("{} needs a review of this pass (K6)", to.label()));
         };
-        if review.decision == ReviewDecision::Changes {
-            return Err("the reviewer requested changes: the card stays in Review until the user decides".into());
+        if review.decision == ReviewDecision::Changes && task.completed_review_rounds < 3 {
+            return Err(
+                "the reviewer requested changes: the card stays in Review until the user decides"
+                    .into(),
+            );
         }
         Ok(())
     }
 
     /// The Coordinator's explicit skip of the reviewer for a simple task: a move from Testing past
     /// Review with a green test and a `reason` of the form `review skipped: <why>`.
-    fn review_skip_allowed(task: &Task, to: TaskStatus, reason: Option<&str>) -> Result<(), String> {
+    fn review_skip_allowed(
+        task: &Task,
+        to: TaskStatus,
+        reason: Option<&str>,
+    ) -> Result<(), String> {
         if task.test_result.as_ref().map(|t| t.status) != Some(TestStatus::Pass) {
-            return Err(format!("{} needs a green test of this pass (K6)", to.label()));
+            return Err(format!(
+                "{} needs a green test of this pass (K6)",
+                to.label()
+            ));
         }
-        if task.review_result.as_ref().is_some_and(|r| r.decision == ReviewDecision::Changes) {
-            return Err("the reviewer asked for changes: send it to Review for a new review".into());
+        if task
+            .review_result
+            .as_ref()
+            .is_some_and(|r| r.decision == ReviewDecision::Changes)
+        {
+            return Err(
+                "the reviewer asked for changes: send it to Review for a new review".into(),
+            );
         }
         if review_skip_reason(reason).is_none() {
             return Err(format!(
@@ -521,12 +840,20 @@ impl Hub {
 
     /// The column the card left on its last move past Review (from a column before Review).
     fn entered_past_review_from(events: &[TaskEvent]) -> Option<TaskStatus> {
-        let column = |e: &TaskEvent, k: &str| e.meta.get(k).and_then(|v| v.as_str()).and_then(|s| s.parse::<TaskStatus>().ok());
+        let column = |e: &TaskEvent, k: &str| {
+            e.meta
+                .get(k)
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<TaskStatus>().ok())
+        };
         events
             .iter()
             .rev()
             .filter(|e| e.kind == TaskEventKind::Moved)
-            .find(|e| column(e, "to").is_some_and(|s| s.is_past_review()) && !column(e, "from").is_some_and(|s| s.is_past_review()))
+            .find(|e| {
+                column(e, "to").is_some_and(|s| s.is_past_review())
+                    && !column(e, "from").is_some_and(|s| s.is_past_review())
+            })
             .and_then(|e| column(e, "from"))
     }
 
@@ -568,16 +895,24 @@ impl Hub {
                     );
                 };
                 if !(parent.status == OnQueue || parent.status.in_progress()) {
-                    return refused(format!("its parent {} is not on the queue or in progress (K10)", parent.key));
+                    return refused(format!(
+                        "its parent {} is not on the queue or in progress (K10)",
+                        parent.key
+                    ));
                 }
                 if !b.queued_by_user(&parent.id)? {
-                    return refused(format!("its parent {} was not queued by the user (K10)", parent.key));
+                    return refused(format!(
+                        "its parent {} was not queued by the user (K10)",
+                        parent.key
+                    ));
                 }
             }
             (OnQueue, Working) => {
                 let busy = b.count_in_progress(&task.workspace, &task.id)?;
                 if busy >= i64::from(wip_limit) {
-                    return refused(format!("WIP limit reached: {busy} task(s) in progress, the limit is {wip_limit} (K12)"));
+                    return refused(format!(
+                        "WIP limit reached: {busy} task(s) in progress, the limit is {wip_limit} (K12)"
+                    ));
                 }
             }
             (Working, Testing) => {
@@ -590,7 +925,10 @@ impl Hub {
                     return refused("back to Working needs a red test of this pass".into());
                 }
                 if !task.fix_round_left() {
-                    return refused("no automatic fix round: the card stays where it is and the user decides".into());
+                    return refused(
+                        "no automatic fix round: the card stays where it is and the user decides"
+                            .into(),
+                    );
                 }
             }
             (Testing, Review) => {
@@ -599,11 +937,20 @@ impl Hub {
                 }
             }
             (Review, Working) => {
-                let Some(_review) = task.review_result.as_ref().filter(|r| r.decision == ReviewDecision::Changes) else {
-                    return refused("back to Working needs a review of this pass that requests changes".into());
+                let Some(_review) = task
+                    .review_result
+                    .as_ref()
+                    .filter(|r| r.decision == ReviewDecision::Changes)
+                else {
+                    return refused(
+                        "back to Working needs a review of this pass that requests changes".into(),
+                    );
                 };
                 if !task.fix_round_left() {
-                    return refused("no automatic fix round: the card stays where it is and the user decides".into());
+                    return refused(
+                        "no automatic fix round: the card stays where it is and the user decides"
+                            .into(),
+                    );
                 }
             }
             (Review | Testing, to) if to.is_git_stage() || to == Done => {
@@ -616,7 +963,10 @@ impl Hub {
                     return refused(why);
                 }
                 for col in TaskStatus::GIT_STAGES {
-                    if col.index() > from.index() && col.index() < to.index() && !Self::is_git_switch_on(col, git) {
+                    if col.index() > from.index()
+                        && col.index() < to.index()
+                        && !Self::is_git_switch_on(col, git)
+                    {
                         return refused(format!(
                             "{} waits in {} for the user's OK to {}",
                             task.key,
@@ -626,13 +976,25 @@ impl Hub {
                     }
                 }
             }
-            (a, b) if a == b => return refused(format!("{} is already in {}", task.key, a.label())),
-            (from, to) if from.is_git_stage() && to.is_past_review() && to.index() > from.index() => {
-                if !Self::is_git_switch_on(from, git) && (reason.is_none() || reason.unwrap().trim().is_empty()) {
-                    return refused(format!("leaving {} needs the user's OK: quote it in reason", from.label()));
+            (a, b) if a == b => {
+                return refused(format!("{} is already in {}", task.key, a.label()));
+            }
+            (from, to)
+                if from.is_git_stage() && to.is_past_review() && to.index() > from.index() =>
+            {
+                if !Self::is_git_switch_on(from, git)
+                    && (reason.is_none() || reason.unwrap().trim().is_empty())
+                {
+                    return refused(format!(
+                        "leaving {} needs the user's OK: quote it in reason",
+                        from.label()
+                    ));
                 }
                 for col in TaskStatus::GIT_STAGES {
-                    if col.index() > from.index() && col.index() < to.index() && !Self::is_git_switch_on(col, git) {
+                    if col.index() > from.index()
+                        && col.index() < to.index()
+                        && !Self::is_git_switch_on(col, git)
+                    {
                         return refused(format!(
                             "{} waits in {} for the user's OK to {}",
                             task.key,
@@ -643,58 +1005,200 @@ impl Hub {
                 }
             }
             (from, to) if from.is_git_stage() => {
-                return refused(format!("{} is past review; it does not go back to {}", task.key, to.label()));
+                return refused(format!(
+                    "{} is past review; it does not go back to {}",
+                    task.key,
+                    to.label()
+                ));
             }
-            _ => return refused(format!("the team cannot move a task from {} to {}", from.label(), to.label())),
+            _ => {
+                return refused(format!(
+                    "the team cannot move a task from {} to {}",
+                    from.label(),
+                    to.label()
+                ));
+            }
         }
         Ok(Ok(()))
     }
 
-    pub fn move_task(&self, id: &str, workspace: Option<&str>, req: &MoveTaskRequest) -> HubResult<MoveResponse> {
+    pub fn move_task(
+        &self,
+        id: &str,
+        workspace: Option<&str>,
+        req: &MoveTaskRequest,
+    ) -> HubResult<MoveResponse> {
         let task = self.task(id, workspace)?;
         let resolved_actor = self.actor(&req.actor, &task.workspace)?;
         let config = self.config();
-        let team_type = config.team.team_type_in(&self.data_dir, Path::new(&task.workspace));
+        let team_type = config
+            .team
+            .team_type_in(&self.data_dir, Path::new(&task.workspace));
         if team_type == TeamType::Independent
             && resolved_actor != Actor::User
             && independent_hidden_column(req.to)
         {
-            return Err(HubError::Conflict(format!("{} is hidden for independent teams", req.to.label())));
+            return Err(HubError::Conflict(format!(
+                "{} is hidden for independent teams",
+                req.to.label()
+            )));
         }
         let actor = Self::writer_actor(resolved_actor)?;
         // `policy` is what the user set; `git` is what this workspace can do of it: without a
         // remote or without `gh`, the steps that need them count as OFF (the card waits there).
         let policy = config.git;
-        let caps = if req.to.is_past_review() { git_caps(&task.workspace) } else { Default::default() };
+        let saved_merge_binding =
+            if req.to == TaskStatus::Done && task.status == TaskStatus::ToMerge {
+                self.db.board(|b| b.task_merge_binding(&task.id))?
+            } else {
+                None
+            };
+        if team_type != TeamType::Independent && saved_merge_binding.is_some() {
+            return Err(independent_merge_conflict(
+                MergeVerificationFailure::TaskChanged.reason(),
+            ));
+        }
+        let merge_verification: Option<VerifiedTaskMerge> = if team_type == TeamType::Independent
+            && req.to == TaskStatus::Done
+            && task.status == TaskStatus::ToMerge
+        {
+            let review_gate = Self::review_passed(&task, TaskStatus::Done);
+            let Some(binding) = saved_merge_binding.as_ref() else {
+                let reason = review_gate.as_ref().err().cloned().unwrap_or_else(|| {
+                    MergeVerificationFailure::MissingBranch.reason().to_string()
+                });
+                return Err(independent_merge_conflict(&reason));
+            };
+            review_gate.map_err(HubError::Conflict)?;
+            let verifier = self
+                .merge_verifier
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            let verified = verify_task_merge(verifier.as_ref(), &task, binding, &policy)
+                .map_err(|failure| independent_merge_conflict(failure.reason()))?;
+            Some(verified)
+        } else {
+            None
+        };
+        let caps = if req.to.is_past_review() {
+            git_caps(&task.workspace)
+        } else {
+            Default::default()
+        };
         let git = policy.effective(caps);
         let wip_limit = config.team.wip_limit(Path::new(&task.workspace));
-        let reason = req.reason.as_deref().map(str::trim).filter(|r| !r.is_empty());
+        let reason = req
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty());
         let mut changes = Changes::default();
         let mut queued = false;
-        let mut follow_up_task = None;
+        let mut follow_up_tasks = Vec::new();
         let mut git_steps = Vec::new();
+        let mut bound_branch = None;
         let mut from_status = task.status;
         let mut review_skipped = false;
-        self.db.board(|b| {
+        let current_config = self
+            .config
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        if merge_verification.is_some() && current_config.git != policy {
+            return Err(independent_merge_conflict(
+                MergeVerificationFailure::TaskChanged.reason(),
+            ));
+        }
+        let board_result = self.db.board(|b| {
             // Re-read inside the transaction, so the gates see what is committed now.
             let mut task = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
             let from = task.status;
             from_status = from;
-            let routed = actor != Actor::User
-                && req.to == TaskStatus::Done
-                && (matches!(from, TaskStatus::Review | TaskStatus::Testing) || from.is_git_stage());
-            let stop = routed.then(|| policy.stop_after(from, caps));
-            let route_skips_hidden = team_type == TeamType::Independent
-                && stop.is_some_and(independent_hidden_column);
-            let to = if route_skips_hidden { TaskStatus::ToMerge } else { stop.unwrap_or(req.to) };
-            if actor != Actor::User && team_type == TeamType::Independent && independent_hidden_column(to) {
-                return Err(HubError::Conflict(format!("{} is hidden for independent teams", to.label())));
+            if team_type == TeamType::Independent
+                && actor != Actor::User
+                && independent_hidden_column(from)
+            {
+                return Err(HubError::Conflict(format!(
+                    "{} is hidden for independent teams",
+                    from.label()
+                )));
             }
-            git_steps = git.steps_between(from, to).into_iter().map(String::from).collect();
+            if let Some(verified) = &merge_verification {
+                let current_binding = b.task_merge_binding(&task.id)?.ok_or_else(|| {
+                    independent_merge_conflict(MergeVerificationFailure::TaskChanged.reason())
+                })?;
+                if !verified.still_matches(&task, &current_binding, &current_config.git) {
+                    return Err(independent_merge_conflict(
+                        MergeVerificationFailure::TaskChanged.reason(),
+                    ));
+                }
+                if b.used_pr(&task.id, verified.expected.number)? {
+                    return Err(independent_merge_conflict(
+                        "this pull request was used in an earlier task cycle",
+                    ));
+                }
+                Self::review_passed(&task, TaskStatus::Done).map_err(HubError::Conflict)?;
+            }
+            let independent_done_route = team_type == TeamType::Independent
+                && req.to == TaskStatus::Done
+                && from == TaskStatus::Review;
+            let independent_verified_done_route = team_type == TeamType::Independent
+                && req.to == TaskStatus::Done
+                && from == TaskStatus::ToMerge
+                && merge_verification.is_some();
+            if team_type == TeamType::Independent
+                && req.to == TaskStatus::Done
+                && from != TaskStatus::Done
+                && !independent_done_route
+                && !independent_verified_done_route
+            {
+                return Err(independent_merge_conflict(
+                    MergeVerificationFailure::Unavailable.reason(),
+                ));
+            }
+            let routed = independent_done_route
+                || (!independent_verified_done_route
+                    && actor != Actor::User
+                    && req.to == TaskStatus::Done
+                    && (matches!(from, TaskStatus::Review | TaskStatus::Testing)
+                        || from.is_git_stage()));
+            let stop = (routed && !independent_done_route).then(|| policy.stop_after(from, caps));
+            let to = if independent_done_route {
+                TaskStatus::ToMerge
+            } else {
+                stop.unwrap_or(req.to)
+            };
+            if actor != Actor::User
+                && team_type == TeamType::Independent
+                && independent_hidden_column(to)
+            {
+                return Err(HubError::Conflict(format!(
+                    "{} is hidden for independent teams",
+                    to.label()
+                )));
+            }
+            if team_type == TeamType::Independent
+                && from == TaskStatus::Review
+                && to == TaskStatus::ToMerge
+                && current_config.git != policy
+            {
+                return Err(independent_merge_conflict(
+                    MergeVerificationFailure::TaskChanged.reason(),
+                ));
+            }
+            let moved_git_steps: Vec<String> = git
+                .steps_between(from, to)
+                .into_iter()
+                .map(String::from)
+                .collect();
             queued = to == TaskStatus::OnQueue && from != to;
             if from == to {
                 if actor != Actor::User {
-                    return Err(HubError::Conflict(format!("{} is already in {}", task.key, to.label())));
+                    return Err(HubError::Conflict(format!(
+                        "{} is already in {}",
+                        task.key,
+                        to.label()
+                    )));
                 }
                 // The user reorders a column: no log row, the card just moves.
                 b.place(&task.id, &task.workspace, to, req.position)?;
@@ -702,22 +1206,67 @@ impl Hub {
                 return Ok(());
             }
             let mut gate_git = git.clone();
-            if route_skips_hidden {
+            if team_type == TeamType::Independent
+                && from == TaskStatus::Review
+                && to == TaskStatus::ToMerge
+            {
                 gate_git.auto_commit = true;
                 gate_git.auto_push = true;
                 gate_git.auto_open_pr = true;
             }
+            if independent_verified_done_route {
+                gate_git.auto_merge_pr = true;
+            }
             let gate = self.check_team_move(b, &task, to, wip_limit, reason, &gate_git)?;
+            if independent_done_route && let Err(why) = &gate {
+                return Err(HubError::Conflict(why.clone()));
+            }
             let gate_skipped = match (gate, &actor) {
                 (Ok(()), _) => None,
                 (Err(_), Actor::User) if users_own_move(from, to) => None,
                 (Err(why), Actor::User) => Some(why),
                 (Err(why), _) => return Err(HubError::Conflict(why)),
             };
+            if team_type == TeamType::Independent {
+                if from == TaskStatus::Review && to == TaskStatus::ToMerge && gate_skipped.is_none()
+                {
+                    if Path::new(&task.workspace).exists() {
+                        single_repository_workspace(&task)
+                            .map_err(|failure| independent_merge_conflict(failure.reason()))?;
+                    }
+                    let branch = policy.branch_name(&task.key, &task.title);
+                    bound_branch = Some(task_worktree_branch(&task, &branch)?);
+                    git_steps = moved_git_steps;
+                }
+            } else {
+                git_steps = moved_git_steps;
+            }
             self.apply_move(b, &mut task, to, &actor, &mut changes)?;
+            if (from == TaskStatus::Done || independent_verified_done_route)
+                && let Some(number) = task.pr_url.as_deref().and_then(pr_number_from_url)
+            {
+                b.remember_pr(&task.id, number)?;
+            }
             b.save(&task)?;
             b.place(&task.id, &task.workspace, to, req.position)?;
-            let body = if routed && to != TaskStatus::Done {
+            if team_type == TeamType::Independent {
+                if to == TaskStatus::ToMerge {
+                    b.clear_task_merge_binding(&task.id)?;
+                    if from == TaskStatus::Review && gate_skipped.is_none() {
+                        let branch = bound_branch.as_ref().expect("Git work has a bound branch");
+                        let tree = reviewed_snapshot(&task);
+                        b.bind_task_merge_branch(&task, &branch, &policy, tree.as_deref())?;
+                    }
+                } else if from == TaskStatus::ToMerge {
+                    b.clear_task_merge_binding(&task.id)?;
+                }
+            }
+            let body = if independent_done_route {
+                match reason {
+                    Some(r) => format!("routed to To merge for independent Git work; {r}"),
+                    None => "routed to To merge for independent Git work".to_string(),
+                }
+            } else if routed && to != TaskStatus::Done {
                 let stop_status = stop.unwrap_or(to);
                 let why = policy.stop_reason(stop_status, caps).unwrap_or_default();
                 let base = format!("routed to {}: {why}", to.label());
@@ -742,6 +1291,15 @@ impl Hub {
             if let Some(why) = &gate_skipped {
                 meta["gate_skipped"] = json!(why);
             }
+            if from == TaskStatus::Review && to.is_past_review()
+                && task.completed_review_rounds >= 3
+                && task.review_result.as_ref().is_some_and(|r| r.decision == ReviewDecision::Changes)
+                && gate_skipped.is_none()
+            {
+                meta["review_pass_rule"] = json!("three_completed_reviews");
+                meta["original_review_decision"] = json!(ReviewDecision::Changes);
+                meta["completed_review_rounds"] = json!(task.completed_review_rounds);
+            }
             // The review is skipped by the move itself (Testing past Review), whatever an earlier
             // review left on the card; a later move past Review inherits it from the entering move.
             review_skipped = if from == TaskStatus::Testing && to.is_past_review() {
@@ -759,42 +1317,82 @@ impl Hub {
             }
             changes.log(b, &task.id, TaskEventKind::Moved, &actor, &body, meta)?;
             if !from.is_past_review() && to.is_past_review() {
-                follow_up_task = self.follow_up(b, &task, &mut changes)?;
+                follow_up_tasks = self.follow_up(b, &task, &mut changes)?;
             }
             Ok(())
-        })?;
+        });
+        drop(current_config);
+        board_result?;
         self.publish(changes);
         let before = from_status;
         let task = self.task(&task.id, None)?;
-        let branch = (!git_steps.is_empty() || task.status.is_git_stage()).then(|| policy.branch_name(&task.key, &task.title));
-        let on_branch = branch.as_deref().map(|b| format!(" Branch: {b}.")).unwrap_or_default();
+        let branch = bound_branch.or_else(|| {
+            (!git_steps.is_empty() || task.status.is_git_stage())
+                .then(|| policy.branch_name(&task.key, &task.title))
+        });
+        let on_branch = branch
+            .as_deref()
+            .map(|b| format!(" Branch: {b}."))
+            .unwrap_or_default();
         if task.status == TaskStatus::Done && before != TaskStatus::Done && actor != Actor::User {
-            let extra = match &follow_up_task {
-                Some(f) => format!(" A {}-priority follow-up {} is in Backlog.", f.priority, f.key),
-                None => String::new(),
+            let extra = match follow_up_tasks.as_slice() {
+                [f] => format!(
+                    " A {}-priority follow-up {} is in Backlog.",
+                    f.priority, f.key
+                ),
+                [] => String::new(),
+                tasks => format!(" {} follow-ups are in Backlog.", tasks.len()),
             };
             let steps = if git_steps.is_empty() {
                 "no git steps".to_string()
             } else {
                 git_step_list(&git_steps)
             };
-            let checked = if review_skipped { "tested, review skipped" } else { "tested, reviewed" };
-            let body = format!("{} \"{}\" is Done: {checked}; {steps} per git policy.{extra}", task.key, task.title);
+            let checked = if review_skipped {
+                "tested, review skipped"
+            } else {
+                "tested, reviewed"
+            };
+            let body = format!(
+                "{} \"{}\" is Done: {checked}; {steps} per git policy.{extra}",
+                task.key, task.title
+            );
             self.notify_task(&task, "success", &format!("{} is Done", task.key), &body)?;
         }
         if task.status.is_git_stage() && before != task.status {
+            let (title, body) = if team_type == TeamType::Independent
+                && task.status == TaskStatus::ToMerge
+            {
+                let work = if git_steps.is_empty() {
+                    "no Git steps were dispatched".to_string()
+                } else {
+                    format!("the git-coder should {}", git_step_list(&git_steps))
+                };
+                (
+                    format!("{} is in To merge", task.key),
+                    format!("\"{}\" is in To merge; {work}.{on_branch}", task.title),
+                )
+            } else {
             let step = git_step_words(task.status);
             let title = format!("{} waits for your OK to {step}", task.key);
             let cannot = match policy.stop_reason(task.status, caps) {
-                Some(why) if policy.switch(task.status) => format!(" The team cannot do it: {why}."),
+                    Some(why) if policy.switch(task.status) => {
+                        format!(" The team cannot do it: {why}.")
+                    }
                 _ => String::new(),
             };
-            let checked = if review_skipped { "tested, review skipped" } else { "tested and reviewed" };
+                let checked = if review_skipped {
+                    "tested, review skipped"
+                } else {
+                    "tested and reviewed"
+                };
             let body = format!(
                 "\"{}\" is {checked}. Move the card (or answer in chat) to OK {}.{on_branch}{cannot}",
                 task.title,
                 git_step_noun(task.status)
             );
+                (title, body)
+            };
             self.notify_task(&task, "warning", &title, &body)?;
         }
         // Queueing a task is the request (K4): the Coordinator hears of it, and the caller wakes it.
@@ -829,7 +1427,13 @@ impl Hub {
         } else {
             None
         };
-        Ok(MoveResponse { task, coordinator, queued, git_steps, branch })
+        Ok(MoveResponse {
+            task,
+            coordinator,
+            queued,
+            git_steps,
+            branch,
+        })
     }
 
     /// Posts a `notify` message in the Coordinator's chat for a task reaching Done or getting
@@ -838,16 +1442,30 @@ impl Hub {
     fn notify_task(&self, task: &Task, level: &str, title: &str, body: &str) -> HubResult<()> {
         if let Some(coordinator) = self.db.current_coordinator(&task.workspace)? {
             let meta = json!({ "title": title, "level": level, "task_id": task.id });
-            let req = AgentMessageRequest { kind: jgt_core::MessageKind::Notify, body: body.to_string(), meta };
+            let req = AgentMessageRequest {
+                kind: jgt_core::MessageKind::Notify,
+                body: body.to_string(),
+                meta,
+            };
             self.agent_message(&coordinator.id, &req)?;
         }
         Ok(())
     }
 
     fn notify_waiting(&self, task: &Task) -> HubResult<()> {
-        let Some(waiting) = &task.waiting else { return Ok(()) };
-        let body = format!("{} \"{}\" is waiting for you: {}", task.key, task.title, waiting.reason);
-        self.notify_task(task, "warning", &format!("{} is waiting for you", task.key), &body)
+        let Some(waiting) = &task.waiting else {
+            return Ok(());
+        };
+        let body = format!(
+            "{} \"{}\" is waiting for you: {}",
+            task.key, task.title, waiting.reason
+        );
+        self.notify_task(
+            task,
+            "warning",
+            &format!("{} is waiting for you", task.key),
+            &body,
+        )
     }
 
     /// Queues `text` for the workspace's current Coordinator, as a relayed message tagged with the
@@ -857,7 +1475,14 @@ impl Hub {
         let Some(coordinator) = self.db.current_coordinator(&task.workspace)? else {
             let mut changes = Changes::default();
             self.db.board(|b| {
-                changes.log(b, &task.id, TaskEventKind::Note, &Actor::Hub, NO_COORDINATOR, json!({}))
+                changes.log(
+                    b,
+                    &task.id,
+                    TaskEventKind::Note,
+                    &Actor::Hub,
+                    NO_COORDINATOR,
+                    json!({}),
+                )
             })?;
             self.publish(changes);
             return Ok(None);
@@ -892,7 +1517,10 @@ impl Hub {
             return Ok(());
         }
         let tasks = self.tasks(workspace, false)?;
-        let on_queue: Vec<&Task> = tasks.iter().filter(|t| t.status == TaskStatus::OnQueue).collect();
+        let on_queue: Vec<&Task> = tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::OnQueue)
+            .collect();
         if on_queue.is_empty() {
             return Ok(());
         }
@@ -901,9 +1529,16 @@ impl Hub {
         if in_progress >= usize::from(wip_limit) {
             return Ok(());
         }
-        let key_set = on_queue.iter().map(|t| t.key.as_str()).collect::<Vec<_>>().join(",");
+        let key_set = on_queue
+            .iter()
+            .map(|t| t.key.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
         {
-            let reminders = self.queue_reminders.lock().unwrap_or_else(|e| e.into_inner());
+            let reminders = self
+                .queue_reminders
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some((last_keys, last_time)) = reminders.get(&session.id)
                 && last_keys == &key_set
                 && last_time.elapsed() < Duration::from_secs(10 * 60)
@@ -913,10 +1548,18 @@ impl Hub {
         }
         let first_task = on_queue[0];
         let keys_str = if on_queue.len() > 5 {
-            let first5 = on_queue[..5].iter().map(|t| t.key.as_str()).collect::<Vec<_>>().join(", ");
+            let first5 = on_queue[..5]
+                .iter()
+                .map(|t| t.key.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
             format!("{first5}, ...")
         } else {
-            on_queue.iter().map(|t| t.key.as_str()).collect::<Vec<_>>().join(", ")
+            on_queue
+                .iter()
+                .map(|t| t.key.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         };
         let text = format!(
             "[jg-team-dev] {} task(s) are on the queue: {keys_str}. Take the next one (task_list status=on_queue).",
@@ -942,7 +1585,14 @@ impl Hub {
     }
 
     /// What entering `to` does to a task's results and flags. The task is saved by the caller.
-    fn apply_move(&self, b: &Board, task: &mut Task, to: TaskStatus, actor: &Actor, changes: &mut Changes) -> HubResult<()> {
+    fn apply_move(
+        &self,
+        b: &Board,
+        task: &mut Task,
+        to: TaskStatus,
+        actor: &Actor,
+        changes: &mut Changes,
+    ) -> HubResult<()> {
         use TaskStatus::*;
         let from = task.status;
         if task.archived {
@@ -952,6 +1602,9 @@ impl Hub {
         if from == Done || (from.is_git_stage() && !to.is_past_review()) {
             // Reopened: a fresh start (decision 3).
             task.review_rounds = 0;
+            b.c.execute("DELETE FROM task_completed_reviews WHERE task_id = ?1", [&task.id])?;
+            b.c.execute("INSERT INTO task_review_cycles (task_id, cycle) VALUES (?1, 2)
+                ON CONFLICT(task_id) DO UPDATE SET cycle = cycle + 1", [&task.id])?;
             task.round_limit = ROUND_LIMIT;
             task.test_result = None;
             task.review_result = None;
@@ -971,8 +1624,14 @@ impl Hub {
             // sent the task back stays, for the coder: the red test's failures, the review's
             // requested changes.
             Working => {
-                task.test_result = task.test_result.take().filter(|t| t.status == TestStatus::Fail);
-                task.review_result = task.review_result.take().filter(|r| r.decision == ReviewDecision::Changes);
+                task.test_result = task
+                    .test_result
+                    .take()
+                    .filter(|t| t.status == TestStatus::Fail);
+                task.review_result = task
+                    .review_result
+                    .take()
+                    .filter(|r| r.decision == ReviewDecision::Changes);
             }
             Testing => task.test_result = None,
             // Only a test of the pass that just left Testing counts for this review: an earlier
@@ -986,46 +1645,93 @@ impl Hub {
             Done => task.done_at = Some(now_ms()),
             _ => {}
         }
-        let legacy_limit = task.waiting.as_ref().is_some_and(|w| w.kind == WaitingKind::RoundLimit);
-        if task.waiting.is_some() && (matches!(to, Backlog | Done) || to.is_git_stage() || legacy_limit) {
+        let legacy_limit = task
+            .waiting
+            .as_ref()
+            .is_some_and(|w| w.kind == WaitingKind::RoundLimit);
+        if task.waiting.is_some()
+            && (matches!(to, Backlog | Done) || to.is_git_stage() || legacy_limit)
+        {
             task.waiting = None;
-            changes.log(b, &task.id, TaskEventKind::Waiting, actor, "cleared", json!({ "waiting": null }))?;
+            changes.log(
+                b,
+                &task.id,
+                TaskEventKind::Waiting,
+                actor,
+                "cleared",
+                json!({ "waiting": null }),
+            )?;
         }
         Ok(())
     }
 
     /// On Done with review findings left (an approved review with findings that are neither
     /// critical nor high, or a user move): a follow-up task in Backlog that carries them (K8, E4).
-    fn follow_up(&self, b: &Board, task: &Task, changes: &mut Changes) -> HubResult<Option<Task>> {
+    fn follow_up(&self, b: &Board, task: &Task, changes: &mut Changes) -> HubResult<Vec<Task>> {
         let Some(review) = &task.review_result else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         if review.findings.is_empty() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
-        let description = format!(
-            "Findings left by review round {} of {} \"{}\":\n\n{}\n",
-            review.round,
-            task.key,
-            task.title,
-            render_findings(&review.findings)
-        );
-        let priority = follow_up_priority(&review.findings);
-        let follow = b.insert_task(&NewTask {
-            workspace: &task.workspace,
-            title: &format!("Follow-up: {}", task.title),
-            description: &description,
-            priority,
-            status: TaskStatus::Backlog,
-            parent_id: Some(&task.id),
-        })?;
-        let meta = json!({ "status": TaskStatus::Backlog, "parent_id": task.id });
-        changes.log(b, &follow.id, TaskEventKind::Created, &Actor::Hub, "", meta)?;
-        let body = format!("follow-up of {}", task.key);
-        changes.log(b, &follow.id, TaskEventKind::FollowUp, &Actor::Hub, &body, json!({ "task": task.id }))?;
-        let body = format!("{} findings moved to {} (priority {})", review.findings.len(), follow.key, priority);
-        changes.log(b, &task.id, TaskEventKind::FollowUp, &Actor::Hub, &body, json!({ "follow_up": follow.id }))?;
-        Ok(Some(follow))
+        let three_round_rule = task.completed_review_rounds >= 3 && review.decision == ReviewDecision::Changes;
+        let groups: Vec<_> = if three_round_rule {
+            review.findings.chunks(1).collect()
+        } else {
+            vec![review.findings.as_slice()]
+        };
+        let mut follow_ups = Vec::new();
+        for findings in groups {
+            let mut description = format!(
+                "Findings left by review round {} of {} \"{}\":\n\n{}\n",
+                review.round,
+                task.key,
+                task.title,
+                render_findings(findings)
+            );
+            if three_round_rule {
+                description.push_str(&format!(
+                    "\nPassed under the three-completed-review rule; the original reviewer decision was changes.\n\nComplete findings:\n```json\n{}\n```\n",
+                    serde_json::to_string_pretty(findings).map_err(|e| HubError::BadRequest(e.to_string()))?
+                ));
+            }
+            let priority = follow_up_priority(findings);
+            let follow = b.insert_task(&NewTask {
+                workspace: &task.workspace,
+                title: &format!("Follow-up: {}", task.title),
+                description: &description,
+                priority,
+                status: TaskStatus::Backlog,
+                parent_id: Some(&task.id),
+            })?;
+            let meta = json!({ "status": TaskStatus::Backlog, "parent_id": task.id });
+            changes.log(b, &follow.id, TaskEventKind::Created, &Actor::Hub, "", meta)?;
+            let body = format!("follow-up of {}", task.key);
+            changes.log(
+                b,
+                &follow.id,
+                TaskEventKind::FollowUp,
+                &Actor::Hub,
+                &body,
+                json!({ "task": task.id }),
+            )?;
+            let body = format!(
+                "{} findings moved to {} (priority {})",
+                findings.len(),
+                follow.key,
+                priority
+            );
+            changes.log(
+                b,
+                &task.id,
+                TaskEventKind::FollowUp,
+                &Actor::Hub,
+                &body,
+                json!({ "follow_up": follow.id }),
+            )?;
+            follow_ups.push(follow);
+        }
+        Ok(follow_ups)
     }
 
     /// Checks that `worker` is a session with one of `roles`, started by the acting Coordinator.
@@ -1051,7 +1757,9 @@ impl Hub {
                             .map(|s| format!("{} ({})", s.display_name(), s.id))
                             .collect::<Vec<_>>()
                             .join(", ");
-                        return Err(HubError::BadRequest(format!("{n} sessions match `{worker}`: {list}")));
+                        return Err(HubError::BadRequest(format!(
+                            "{n} sessions match `{worker}`: {list}"
+                        )));
                     }
                 }
             }
@@ -1064,7 +1772,9 @@ impl Hub {
                 roles.join(" or a ")
             )));
         }
-        if let Actor::Coordinator { session: coordinator } = actor
+        if let Actor::Coordinator {
+            session: coordinator,
+        } = actor
             && session.parent_id.as_deref() != Some(coordinator.as_str())
         {
             return Err(HubError::BadRequest(format!(
@@ -1076,7 +1786,12 @@ impl Hub {
     }
 
     /// Records the test (task in Testing) or the review (task in Review) of the current pass.
-    pub fn record_results(&self, id: &str, workspace: Option<&str>, req: &ResultRequest) -> HubResult<Task> {
+    pub fn record_results(
+        &self,
+        id: &str,
+        workspace: Option<&str>,
+        req: &ResultRequest,
+    ) -> HubResult<Task> {
         let task = self.task(id, workspace)?;
         let actor = self.writer(&req.actor, &task.workspace)?;
         let mut changes = Changes::default();
@@ -1109,6 +1824,17 @@ impl Hub {
                 })?;
             }
             (None, Some(review)) => {
+                if review.decision == ReviewDecision::Approved
+                    && review.scope.as_ref().is_some_and(|scope| {
+                        scope.kind != jgt_core::ReviewScopeKind::Full
+                            && (scope.reviewed.trim().is_empty()
+                                || scope.limitations.trim().is_empty())
+                    })
+                {
+                    return Err(HubError::BadRequest(
+                        "a limited approval needs a reviewed scope and limitations".into(),
+                    ));
+                }
                 let findings = validate_findings(&review.findings)?;
                 let count = |l: Severity| findings.iter().filter(|f| f.level() == l).count();
                 let (critical, high) = (count(Severity::Critical), count(Severity::High));
@@ -1128,6 +1854,8 @@ impl Hub {
                     _ => {}
                 }
                 let worker = self.check_worker(&review.worker, REVIEW_ROLES, &actor)?;
+                let independent = worker.sandbox_project.is_some()
+                    || self.config().team.team_type_in(&self.data_dir, Path::new(&task.workspace)) == TeamType::Independent;
                 self.db.board(|b| {
                     let mut task = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
                     if task.status != TaskStatus::Review {
@@ -1138,16 +1866,47 @@ impl Hub {
                         )));
                     }
                     let round = task.review_rounds + 1;
+                    if independent {
+                        if !matches!(&actor, Actor::Coordinator { session } if Some(session) == worker.parent_id.as_ref()) {
+                            return Err(HubError::Forbidden("only its Coordinator can report the review".into()));
+                        }
+                        if task.archived || !b.current_parent(worker.parent_id.as_deref(), Some(&task.workspace))? {
+                            return Err(HubError::Conflict("review round closed or Coordinator replaced".into()));
+                        }
+                    }
+                    if let Some(existing) = b.review_at_round(&task.id, round)? {
+                        if existing.decision != review.decision || existing.worker != worker.id
+                            || existing.findings != findings || existing.scope != review.scope {
+                            return Err(HubError::Conflict("a different review result is already recorded for this round".into()));
+                        }
+                        if task.review_result.as_ref() != Some(&existing) {
+                            task.review_result = Some(existing);
+                            b.save(&task)?;
+                        }
+                        return Ok(());
+                    }
+                    if independent {
+                        b.record_review_launch(&task, &worker)?;
+                    }
+                    b.c.execute(
+                        "INSERT OR IGNORE INTO task_completed_reviews (task_id, round) VALUES (?1, ?2)",
+                        rusqlite::params![task.id, round],
+                    )?;
                     let result = ReviewResult {
                         decision: review.decision,
                         round,
                         worker: worker.id.clone(),
                         findings,
+                        scope: review.scope.clone(),
                         at: now_ms(),
                     };
+                    b.c.execute("INSERT INTO task_review_history (task_id, cycle, round, result)
+                        VALUES (?1, COALESCE((SELECT cycle FROM task_review_cycles WHERE task_id = ?1), 1), ?2, ?3)",
+                        rusqlite::params![task.id, round, serde_json::to_string(&result).expect("review result serializes")])?;
                     let meta = json!({
                         "decision": review.decision, "round": round, "worker": worker.id,
                         "findings": result.findings.len(), "critical": critical, "high": high, "role": worker.role,
+                        "scope": result.scope,
                     });
                     task.review_result = Some(result);
                     b.save(&task)?;
@@ -1156,7 +1915,11 @@ impl Hub {
                     Ok(())
                 })?;
             }
-            _ => return Err(HubError::BadRequest("send either a test or a review result".into())),
+            _ => {
+                return Err(HubError::BadRequest(
+                    "send either a test or a review result".into(),
+                ));
+            }
         }
         self.publish(changes);
         self.task(&task.id, None)
@@ -1171,11 +1934,22 @@ impl Hub {
         let due: Vec<(Task, Option<String>)> = self.db.board(|b| {
             let mut due = vec![];
             for task in b.waiting_tasks()? {
-                let Some(w) = task.waiting.as_ref().filter(|w| w.kind == WaitingKind::UsageLimit) else { continue };
+                let Some(w) = task
+                    .waiting
+                    .as_ref()
+                    .filter(|w| w.kind == WaitingKind::UsageLimit)
+                else {
+                    continue;
+                };
                 if w.until.is_some_and(|until| until + RESUME_AFTER_MS <= now) {
                     let resume = b.events(&task.id)?.into_iter().rev().find_map(|e| {
                         (e.kind == TaskEventKind::Waiting)
-                            .then(|| e.meta.get("resume_brief").and_then(|p| p.as_str()).map(str::to_owned))
+                            .then(|| {
+                                e.meta
+                                    .get("resume_brief")
+                                    .and_then(|p| p.as_str())
+                                    .map(str::to_owned)
+                            })
                             .flatten()
                     });
                     due.push((task, resume));
@@ -1189,10 +1963,19 @@ impl Hub {
             self.db.board(|b| {
                 let null: Option<String> = None;
                 b.set_columns(&task.id, &[("waiting", &null)])?;
-                changes.log(b, &task.id, TaskEventKind::Waiting, &Actor::Hub, "cleared: the usage limit reset", json!({ "waiting": null }))
+                changes.log(
+                    b,
+                    &task.id,
+                    TaskEventKind::Waiting,
+                    &Actor::Hub,
+                    "cleared: the usage limit reset",
+                    json!({ "waiting": null }),
+                )
             })?;
             self.publish(changes);
-            let resume = resume.map(|p| format!(" Resume brief: {p}.")).unwrap_or_default();
+            let resume = resume
+                .map(|p| format!(" Resume brief: {p}."))
+                .unwrap_or_default();
             let text = format!(
                 "[jg-team-dev] Usage limit reset: resume {} \"{}\". Start a fresh worker in the same worktree with the \
                  resume brief; it must not restart the work.{resume}",
@@ -1300,7 +2083,14 @@ impl Hub {
             let ids = b.done_before(now_ms() - ARCHIVE_AFTER_MS)?;
             for id in &ids {
                 b.archive(id)?;
-                changes.log(b, id, TaskEventKind::Archived, &Actor::Hub, "7 days in Done", json!({}))?;
+                changes.log(
+                    b,
+                    id,
+                    TaskEventKind::Archived,
+                    &Actor::Hub,
+                    "7 days in Done",
+                    json!({}),
+                )?;
             }
             Ok::<_, rusqlite::Error>(ids.len())
         })?;
@@ -1312,14 +2102,27 @@ impl Hub {
 
     /// Adds a comment, question, answer, link or worker start/finish to a task's log. Workers may
     /// only report their own start and finish.
-    pub fn add_task_event(&self, id: &str, workspace: Option<&str>, req: &TaskEventRequest) -> HubResult<TaskEvent> {
+    pub fn add_task_event(
+        &self,
+        id: &str,
+        workspace: Option<&str>,
+        req: &TaskEventRequest,
+    ) -> HubResult<TaskEvent> {
         use TaskEventKind::*;
         let task = self.task(id, workspace)?;
         let actor = self.actor(&req.actor, &task.workspace)?;
-        if !matches!(req.kind, Comment | Question | Answer | Link | WorkerStarted | WorkerFinished) {
-            return Err(HubError::BadRequest(format!("{} events are written by the hub", req.kind)));
+        if !matches!(
+            req.kind,
+            Comment | Question | Answer | Link | WorkerStarted | WorkerFinished
+        ) {
+            return Err(HubError::BadRequest(format!(
+                "{} events are written by the hub",
+                req.kind
+            )));
         }
-        if matches!(actor, Actor::Worker { .. }) && !matches!(req.kind, WorkerStarted | WorkerFinished) {
+        if matches!(actor, Actor::Worker { .. })
+            && !matches!(req.kind, WorkerStarted | WorkerFinished)
+        {
             return Err(HubError::Forbidden(
                 "workers can read the Board but not change it; report to your Coordinator".into(),
             ));
@@ -1328,16 +2131,33 @@ impl Hub {
             return Err(HubError::BadRequest("the comment is empty".into()));
         }
         let mut changes = Changes::default();
-        let limit = (req.kind == WorkerFinished).then(|| usage_limit(&req.meta)).flatten();
+        let limit = (req.kind == WorkerFinished)
+            .then(|| usage_limit(&req.meta))
+            .flatten();
         let mut flagged = false;
         let event = self.db.board(|b| {
-            changes.log(b, &task.id, req.kind, &actor, req.body.trim(), req.meta.clone())?;
-            let event = changes.events.last().cloned().ok_or(HubError::NotFound("task event"))?;
+            changes.log(
+                b,
+                &task.id,
+                req.kind,
+                &actor,
+                req.body.trim(),
+                req.meta.clone(),
+            )?;
+            let event = changes
+                .events
+                .last()
+                .cloned()
+                .ok_or(HubError::NotFound("task event"))?;
             // A worker stopped by the usage limit (E7): the task waits until the reset, unless it
             // already waits for the user's answer.
             if let Some((resets, until, resume)) = &limit {
                 let mut task = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
-                if task.waiting.as_ref().is_none_or(|w| w.kind == WaitingKind::UsageLimit) {
+                if task
+                    .waiting
+                    .as_ref()
+                    .is_none_or(|w| w.kind == WaitingKind::UsageLimit)
+                {
                     task.waiting = Some(jgt_core::Waiting {
                         kind: WaitingKind::UsageLimit,
                         reason: format!("usage limit, resets {resets}"),
@@ -1348,7 +2168,14 @@ impl Hub {
                     let waiting = crate::db::to_json(&task.waiting);
                     b.set_columns(&task.id, &[("waiting", &waiting)])?;
                     let meta = json!({ "waiting": task.waiting, "resume_brief": resume });
-                    changes.log(b, &task.id, TaskEventKind::Waiting, &Actor::Hub, &format!("usage limit, resets {resets}"), meta)?;
+                    changes.log(
+                        b,
+                        &task.id,
+                        TaskEventKind::Waiting,
+                        &Actor::Hub,
+                        &format!("usage limit, resets {resets}"),
+                        meta,
+                    )?;
                     flagged = true;
                 }
             }
@@ -1361,7 +2188,12 @@ impl Hub {
         // A comment of the user's reaches the Coordinator like a chat message (K13); the client
         // wakes it, as after a queue move.
         if req.kind == Comment && actor == Actor::User {
-            let text = format!("[jg-team-dev] Comment on {} \"{}\": {}", task.key, task.title, req.body.trim());
+            let text = format!(
+                "[jg-team-dev] Comment on {} \"{}\": {}",
+                task.key,
+                task.title,
+                req.body.trim()
+            );
             self.tell_coordinator(&task, &text)?;
         }
         Ok(event)
@@ -1376,7 +2208,10 @@ mod tests {
     fn workspaces_lose_the_trailing_slash() {
         assert_eq!(normalize_workspace("/work/app/"), "/work/app");
         assert_eq!(normalize_workspace("/work/app"), "/work/app");
-        assert_eq!(normalize_workspace("/work/app/.team/worktrees/jgt-5"), "/work/app");
+        assert_eq!(
+            normalize_workspace("/work/app/.team/worktrees/jgt-5"),
+            "/work/app"
+        );
         assert_eq!(normalize_workspace("/"), "/");
         assert_eq!(normalize_workspace("  "), "");
     }

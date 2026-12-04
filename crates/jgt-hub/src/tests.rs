@@ -5,10 +5,13 @@ use crate::{
     state::{Hub, HubError, SharedHub},
 };
 use jgt_core::{
-    Delivery, Direction, Harness, MessageKind, QuestionStatus, ReconnectMode, SessionStatus, api::*,
+    Delivery, Direction, Harness, MessageKind, QuestionStatus, ReconnectMode, SessionStatus,
+    api::*,
     config::{Config, TeamType},
 };
 use std::time::Duration;
+
+mod reviewer_launch;
 
 /// The hub tests' registry folder: a per-process temp dir, emptied once per run, so tests never
 /// touch the user's data directory.
@@ -53,7 +56,15 @@ fn register(hub: &Hub, harness: Harness, ext: &str, pid: Option<i64>) -> jgt_cor
 }
 
 fn say(hub: &Hub, id: &str, kind: MessageKind, body: &str) {
-    hub.agent_message(id, &AgentMessageRequest { kind, body: body.into(), meta: serde_json::Value::Null }).unwrap();
+    hub.agent_message(
+        id,
+        &AgentMessageRequest {
+            kind,
+            body: body.into(),
+            meta: serde_json::Value::Null,
+        },
+    )
+    .unwrap();
 }
 
 #[test]
@@ -63,7 +74,10 @@ fn register_is_idempotent_and_keeps_the_same_chat() {
     let b = register(&hub, Harness::ClaudeCode, "abc", None);
     assert_eq!(a.id, b.id);
     let other = register(&hub, Harness::Opencode, "abc", None);
-    assert_ne!(a.id, other.id, "the same id in another harness is another session");
+    assert_ne!(
+        a.id, other.id,
+        "the same id in another harness is another session"
+    );
     assert_eq!(hub.db.sessions(true).unwrap().len(), 2);
 }
 
@@ -90,6 +104,10 @@ fn token_test_hub_with_cli(
         worker_cli,
     );
     (hub, data_dir)
+}
+
+fn coordinator_token(data: &std::path::Path, project: &std::path::Path) -> String {
+    jgt_core::sandbox_token::issue_launch(data, project, Some(jgt_core::COORDINATOR), None, None, false).unwrap().0
 }
 
 fn register_req(
@@ -121,21 +139,49 @@ fn a_sandbox_token_tags_the_session_with_its_project_and_not_the_reported_cwd() 
     std::fs::create_dir_all(&worktree).unwrap();
     std::fs::create_dir_all(&foreign).unwrap();
     let project = project.canonicalize().unwrap();
-    let token = jgt_core::sandbox_token::issue(&data_dir, &project).unwrap();
+    let token = coordinator_token(&data_dir, &project);
 
     // A sandboxed agent reporting a folder inside another (default) project is tagged with its
     // own project; the foreign cwd is not kept.
-    let session = hub.register(&register_req("sandbox-coord", &foreign, Some(jgt_core::COORDINATOR), Some(token.clone()))).unwrap();
-    assert_eq!(session.sandbox_project.as_deref(), Some(project.to_string_lossy().as_ref()));
-    assert_eq!(session.cwd.as_deref(), Some(project.to_string_lossy().as_ref()));
+    let session = hub
+        .register(&register_req(
+            "sandbox-coord",
+            &foreign,
+            Some(jgt_core::COORDINATOR),
+            Some(token.clone()),
+        ))
+        .unwrap();
+    assert_eq!(
+        session.sandbox_project.as_deref(),
+        Some(project.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        session.cwd.as_deref(),
+        Some(project.to_string_lossy().as_ref())
+    );
 
     // A worktree inside the tagged project is kept, so a worker still resumes where it ran.
-    let worker = hub.register(&register_req("sandbox-worker", &worktree, Some("coder"), Some(token.clone()))).unwrap();
-    assert_eq!(worker.sandbox_project.as_deref(), Some(project.to_string_lossy().as_ref()));
-    assert_eq!(worker.cwd.as_deref(), Some(worktree.to_string_lossy().as_ref()));
+    let worker = hub
+        .register(&register_req(
+            "sandbox-worker",
+            &worktree,
+            Some("coder"),
+            Some(jgt_core::sandbox_token::issue_launch(&data_dir, &project, Some("coder"), None, Some("sandbox-worker"), false).unwrap().0),
+        ))
+        .unwrap();
+    assert_eq!(
+        worker.sandbox_project.as_deref(),
+        Some(project.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        worker.cwd.as_deref(),
+        Some(worktree.to_string_lossy().as_ref())
+    );
 
     // No list API output may carry the token (only the project tag, which is not secret).
-    let list = SessionsResponse { sessions: hub.db.sessions(true).unwrap() };
+    let list = SessionsResponse {
+        sessions: hub.db.sessions(true).unwrap(),
+    };
     let json = serde_json::to_string(&list).unwrap();
     assert!(!json.contains(&token), "{json}");
     assert!(json.contains(session.sandbox_project.as_deref().unwrap()));
@@ -151,13 +197,28 @@ fn a_register_with_an_unknown_or_malformed_token_is_rejected() {
 
     let zero = "0".repeat(64);
     for token in ["not-a-token", "", zero.as_str()] {
-        let error = hub.register(&register_req("sandbox-coord", &project, Some(jgt_core::COORDINATOR), Some(token.into()))).unwrap_err();
-        assert!(matches!(error, HubError::Forbidden(_)), "{token}: {error:?}");
+        let error = hub
+            .register(&register_req(
+                "sandbox-coord",
+                &project,
+                Some(jgt_core::COORDINATOR),
+                Some(token.into()),
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(error, HubError::Forbidden(_)),
+            "{token}: {error:?}"
+        );
     }
-    assert!(hub.db.sessions(true).unwrap().is_empty(), "a rejected register creates no session");
+    assert!(
+        hub.db.sessions(true).unwrap().is_empty(),
+        "a rejected register creates no session"
+    );
 
     // A request without a token is the unchanged default-team flow.
-    let untagged = hub.register(&register_req("plain", &project, None, None)).unwrap();
+    let untagged = hub
+        .register(&register_req("plain", &project, None, None))
+        .unwrap();
     assert_eq!(untagged.sandbox_project, None);
     let _ = std::fs::remove_dir_all(&data_dir);
 }
@@ -181,7 +242,7 @@ async fn the_sandbox_socket_rejects_untagged_registers_and_tags_token_registers(
     let project = data_dir.join("team-project");
     std::fs::create_dir_all(&project).unwrap();
     let project = project.canonicalize().unwrap();
-    let token = jgt_core::sandbox_token::issue(&data_dir, &project).unwrap();
+    let token = coordinator_token(&data_dir, &project);
     let host_socket = data_dir.join("host.sock");
     let sandbox_socket = jgt_core::paths::sandbox_socket_path(&data_dir);
     let host_server = serve_hub(routes::router(hub.clone()), &host_socket).await;
@@ -192,6 +253,14 @@ async fn the_sandbox_socket_rejects_untagged_registers_and_tags_token_registers(
     let anonymous = HubClient::new(sandbox_socket.clone());
     let error = anonymous
         .get::<jgt_core::api::HealthResponse>("/v1/health")
+        .await
+        .unwrap_err();
+    let text = error.to_string();
+    assert!(forbidden(error), "{text}");
+
+    // A cleared sandbox token cannot establish trusted Hub session state either.
+    let error = anonymous
+        .get::<SessionsResponse>("/v1/sessions?archived=true")
         .await
         .unwrap_err();
     let text = error.to_string();
@@ -208,22 +277,38 @@ async fn the_sandbox_socket_rejects_untagged_registers_and_tags_token_registers(
 
     // A valid header but no register token is rejected, never stored as an untagged session.
     let with_token = HubClient::new(sandbox_socket.clone()).with_token(Some(token.clone()));
-    let untagged = register_req("sandbox-untagged", &project, Some(jgt_core::COORDINATOR), None);
+    let untagged = register_req(
+        "sandbox-untagged",
+        &project,
+        Some(jgt_core::COORDINATOR),
+        None,
+    );
     let error = with_token
         .post::<_, jgt_core::Session>("/v1/sessions/register", &untagged)
         .await
         .unwrap_err();
     let text = error.to_string();
     assert!(forbidden(error), "{text}");
-    assert!(hub.db.sessions(true).unwrap().is_empty(), "rejected registers create no session");
+    assert!(
+        hub.db.sessions(true).unwrap().is_empty(),
+        "rejected registers create no session"
+    );
 
     // With its launch token the session is tagged with the token's project.
-    let tagged = register_req("sandbox-tagged", &project, Some(jgt_core::COORDINATOR), Some(token));
+    let tagged = register_req(
+        "sandbox-tagged",
+        &project,
+        Some(jgt_core::COORDINATOR),
+        Some(token),
+    );
     let session = with_token
         .post::<_, jgt_core::Session>("/v1/sessions/register", &tagged)
         .await
         .unwrap();
-    assert_eq!(session.sandbox_project.as_deref(), Some(project.to_string_lossy().as_ref()));
+    assert_eq!(
+        session.sandbox_project.as_deref(),
+        Some(project.to_string_lossy().as_ref())
+    );
 
     // The original socket still accepts an untagged registration (the default-team flow).
     let host = HubClient::new(host_socket.clone());
@@ -236,6 +321,50 @@ async fn the_sandbox_socket_rejects_untagged_registers_and_tags_token_registers(
 
     host_server.abort();
     sandbox_server.abort();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn sandbox_session_registration_waits_for_host_identity_registration_lock() {
+    let (hub, data_dir) = token_test_hub("sandbox-registration-lock");
+    let project = data_dir.join("team-project");
+    std::fs::create_dir_all(&project).unwrap();
+    let project = project.canonicalize().unwrap();
+    let token = coordinator_token(&data_dir, &project);
+    let lock = jgt_core::repository_identity::RepositoryIdentityStore::new(&data_dir)
+        .registration_lock()
+        .unwrap();
+    let req = register_req(
+        "locked-sandbox-session",
+        &project,
+        Some(jgt_core::COORDINATOR),
+        Some(token),
+    );
+    let hub_for_thread = hub.clone();
+    let project_for_thread = project.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        done_tx
+            .send(hub_for_thread.register_sandbox(&req, &project_for_thread))
+            .unwrap();
+    });
+
+    started_rx.recv().unwrap();
+    assert!(done_rx.recv_timeout(Duration::from_millis(25)).is_err());
+    assert!(hub.db.sessions(true).unwrap().is_empty());
+    drop(lock);
+    let session = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        session.sandbox_project.as_deref(),
+        Some(project.to_string_lossy().as_ref())
+    );
+    thread.join().unwrap();
+
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
@@ -256,22 +385,41 @@ fn a_sandboxed_reset_plans_the_replacement_in_the_tokens_project() {
     config.commands.claude = Some(claude.to_string_lossy().into_owned());
     *hub.config.write().unwrap() = config;
 
-    let token = jgt_core::sandbox_token::issue(&data_dir, &project).unwrap();
+    let token = coordinator_token(&data_dir, &project);
     // The session reports another (default) project's cwd; only the token decides the project.
-    let session =
-        hub.register(&register_req("sandbox-coord", &foreign, Some(jgt_core::COORDINATOR), Some(token.clone()))).unwrap();
+    let session = hub
+        .register(&register_req(
+            "sandbox-coord",
+            &foreign,
+            Some(jgt_core::COORDINATOR),
+            Some(token.clone()),
+        ))
+        .unwrap();
     let prepared = hub
         .reset_plan(
             &session.id,
-            &ResetRequest { token: token.clone(), summary: Some(".team/tasks/task-1.md".into()) },
+            &ResetRequest {
+                token: token.clone(),
+                summary: Some(".team/tasks/task-1.md".into()),
+            },
         )
         .unwrap();
 
     assert_eq!(prepared.project, project);
     assert_eq!(prepared.plan.cwd.as_deref(), Some(project.as_path()));
-    assert_eq!(prepared.plan.args.first().map(String::as_str), Some("-p"), "a sandboxed Coordinator runs in the foreground");
-    assert!(!prepared.plan.wait, "the replacement is detached from the hub");
-    assert!(prepared.plan.log.is_some(), "the replacement keeps the team's log");
+    assert_eq!(
+        prepared.plan.args.first().map(String::as_str),
+        Some("-p"),
+        "a sandboxed Coordinator runs in the foreground"
+    );
+    assert!(
+        !prepared.plan.wait,
+        "the replacement is detached from the hub"
+    );
+    assert!(
+        prepared.plan.log.is_some(),
+        "the replacement keeps the team's log"
+    );
     let prompt = prepared.plan.args.get(1).unwrap();
     assert!(prompt.starts_with("/jg-team-dev:coordinator "), "{prompt}");
     assert!(prompt.contains(".team/tasks/task-1.md"), "{prompt}");
@@ -288,22 +436,53 @@ fn a_sandboxed_reset_rejects_a_missing_or_foreign_token() {
     std::fs::write(project.join(".team/tasks/x.md"), "x").unwrap();
     let project = project.canonicalize().unwrap();
     let other = other.canonicalize().unwrap();
-    let token_a = jgt_core::sandbox_token::issue(&data_dir, &project).unwrap();
-    let token_b = jgt_core::sandbox_token::issue(&data_dir, &other).unwrap();
+    let token_a = coordinator_token(&data_dir, &project);
+    let token_b = coordinator_token(&data_dir, &other);
 
-    let session =
-        hub.register(&register_req("sandbox-coord", &project, Some(jgt_core::COORDINATOR), Some(token_b.clone()))).unwrap();
+    let session = hub
+        .register(&register_req(
+            "sandbox-coord",
+            &project,
+            Some(jgt_core::COORDINATOR),
+            Some(token_b.clone()),
+        ))
+        .unwrap();
     let unknown = "0".repeat(64);
     for token in ["", "not-a-token", unknown.as_str()] {
-        let error = hub.reset_plan(&session.id, &ResetRequest { token: token.into(), summary: None }).unwrap_err();
-        assert!(matches!(error, HubError::Forbidden(_)), "{token}: {error:?}");
+        let error = hub
+            .reset_plan(
+                &session.id,
+                &ResetRequest {
+                    token: token.into(),
+                    summary: None,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, HubError::Forbidden(_)),
+            "{token}: {error:?}"
+        );
     }
     // A valid token for another project cannot reset this session.
-    let error = hub.reset_plan(&session.id, &ResetRequest { token: token_a, summary: None }).unwrap_err();
+    let error = hub
+        .reset_plan(
+            &session.id,
+            &ResetRequest {
+                token: token_a,
+                summary: None,
+            },
+        )
+        .unwrap_err();
     assert!(matches!(error, HubError::Forbidden(_)), "{error:?}");
     // A summary outside the token's project is refused before anything starts.
     let error = hub
-        .reset_plan(&session.id, &ResetRequest { token: token_b.clone(), summary: Some("/etc/passwd".into()) })
+        .reset_plan(
+            &session.id,
+            &ResetRequest {
+                token: token_b.clone(),
+                summary: Some("/etc/passwd".into()),
+            },
+        )
         .unwrap_err();
     assert!(matches!(error, HubError::BadRequest(_)), "{error:?}");
     let _ = std::fs::remove_dir_all(&data_dir);
@@ -322,10 +501,16 @@ fn a_sandboxed_worker_start_plans_the_host_run_in_the_tokens_project() {
     std::fs::create_dir_all(&foreign).unwrap();
     std::fs::write(project.join(".team/briefs/fix.md"), "fix it").unwrap();
     let project = project.canonicalize().unwrap();
-    let token = jgt_core::sandbox_token::issue(&data_dir, &project).unwrap();
+    let token = coordinator_token(&data_dir, &project);
     // The Coordinator reports another project's cwd; only the token decides the project.
-    let parent =
-        hub.register(&register_req("sandbox-coord", &foreign, Some(jgt_core::COORDINATOR), Some(token.clone()))).unwrap();
+    let parent = hub
+        .register(&register_req(
+            "sandbox-coord",
+            &foreign,
+            Some(jgt_core::COORDINATOR),
+            Some(token.clone()),
+        ))
+        .unwrap();
     let req = WorkerStartRequest {
         token: token.clone(),
         parent: parent.id.clone(),
@@ -336,6 +521,7 @@ fn a_sandboxed_worker_start_plans_the_host_run_in_the_tokens_project() {
         cwd: ".".into(),
         run_dir: ".team/runs/r1".into(),
         worktree: Some("jgt-12".into()),
+        review_round: None,
         task_id: Some("JGT-12".into()),
         model: Some("opus".into()),
         effort: Some("high".into()),
@@ -344,24 +530,51 @@ fn a_sandboxed_worker_start_plans_the_host_run_in_the_tokens_project() {
     let prepared = hub.worker_start_plan(&req).unwrap();
     assert_eq!(prepared.project, project);
     assert_eq!(prepared.run, "r1");
-    assert_eq!(prepared.plan.program, std::path::PathBuf::from("/fake/jg-team-dev"));
+    assert_eq!(
+        prepared.plan.program,
+        std::path::PathBuf::from("/fake/jg-team-dev")
+    );
     assert_eq!(prepared.plan.cwd.as_deref(), Some(project.as_path()));
     let brief = project.join(".team/briefs/fix.md");
     let args = prepared.plan.args.join(" ");
-    assert!(args.starts_with("worker-run --skill coder --task fix navbar"), "{args}");
+    assert!(
+        args.starts_with("worker-run --skill coder --task fix navbar"),
+        "{args}"
+    );
     // `worker-run` reads the hub's private copy; the sandboxed worker is shown the project's file.
     let copy = data_dir.join("briefs/worker-1.md");
-    assert!(args.contains(&format!("--brief-file {}", copy.display())), "{args}");
-    assert!(args.contains(&format!("--project-brief {}", brief.display())), "{args}");
+    assert!(
+        args.contains(&format!("--brief-file {}", copy.display())),
+        "{args}"
+    );
+    assert!(
+        args.contains(&format!("--project-brief {}", brief.display())),
+        "{args}"
+    );
     assert_eq!(prepared.brief, "fix it");
     assert_eq!(prepared.brief_copy, copy);
     assert!(!copy.exists(), "planning writes nothing");
     assert!(args.contains(&format!("--parent {}", parent.id)), "{args}");
-    assert!(args.contains(&format!("--cwd {}", project.display())), "{args}");
-    assert!(args.contains(&format!("--run-dir {}", project.join(".team/runs/r1").display())), "{args}");
+    assert!(
+        args.contains(&format!("--cwd {}", project.display())),
+        "{args}"
+    );
+    assert!(
+        args.contains(&format!(
+            "--run-dir {}",
+            project.join(".team/runs/r1").display()
+        )),
+        "{args}"
+    );
     assert!(args.contains("--task-id JGT-12"), "{args}");
-    assert!(args.contains("--model opus") && args.contains("--effort high"), "{args}");
-    assert!(!args.contains(&token), "the launch token never reaches the host command line");
+    assert!(
+        args.contains("--model opus") && args.contains("--effort high"),
+        "{args}"
+    );
+    assert!(
+        !args.contains(&token),
+        "the launch token never reaches the host command line"
+    );
     let env = |name: &str| {
         prepared
             .plan
@@ -370,19 +583,55 @@ fn a_sandboxed_worker_start_plans_the_host_run_in_the_tokens_project() {
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
     };
-    assert_eq!(env(jgt_core::sandbox::FORCED_PROJECT_ENV), Some(project.to_string_lossy().as_ref()));
-    assert_eq!(env("JGT_DATA_DIR"), Some(data_dir.to_string_lossy().as_ref()));
-    assert!(prepared.plan.env_remove.iter().any(|name| name == jgt_core::sandbox_token::ENV));
+    assert_eq!(
+        env(jgt_core::sandbox::FORCED_PROJECT_ENV),
+        Some(project.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        env("JGT_DATA_DIR"),
+        Some(data_dir.to_string_lossy().as_ref())
+    );
+    assert!(
+        prepared
+            .plan
+            .env_remove
+            .iter()
+            .any(|name| name == jgt_core::sandbox_token::ENV)
+    );
 
     // A folder, brief or run folder outside the token's project is refused before anything starts.
-    let outside = WorkerStartRequest { cwd: foreign.to_string_lossy().into_owned(), ..req.clone() };
-    assert!(matches!(hub.worker_start_plan(&outside).unwrap_err(), HubError::BadRequest(_)));
-    let outside = WorkerStartRequest { brief_file: "/etc/passwd".into(), ..req.clone() };
-    assert!(matches!(hub.worker_start_plan(&outside).unwrap_err(), HubError::BadRequest(_)));
-    let outside = WorkerStartRequest { run_dir: foreign.to_string_lossy().into_owned(), ..req.clone() };
-    assert!(matches!(hub.worker_start_plan(&outside).unwrap_err(), HubError::BadRequest(_)));
-    let outside = WorkerStartRequest { session_id: "../escape".into(), ..req };
-    assert!(matches!(hub.worker_start_plan(&outside).unwrap_err(), HubError::BadRequest(_)));
+    let outside = WorkerStartRequest {
+        cwd: foreign.to_string_lossy().into_owned(),
+        ..req.clone()
+    };
+    assert!(matches!(
+        hub.worker_start_plan(&outside).unwrap_err(),
+        HubError::BadRequest(_)
+    ));
+    let outside = WorkerStartRequest {
+        brief_file: "/etc/passwd".into(),
+        ..req.clone()
+    };
+    assert!(matches!(
+        hub.worker_start_plan(&outside).unwrap_err(),
+        HubError::BadRequest(_)
+    ));
+    let outside = WorkerStartRequest {
+        run_dir: foreign.to_string_lossy().into_owned(),
+        ..req.clone()
+    };
+    assert!(matches!(
+        hub.worker_start_plan(&outside).unwrap_err(),
+        HubError::BadRequest(_)
+    ));
+    let outside = WorkerStartRequest {
+        session_id: "../escape".into(),
+        ..req
+    };
+    assert!(matches!(
+        hub.worker_start_plan(&outside).unwrap_err(),
+        HubError::BadRequest(_)
+    ));
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
@@ -397,10 +646,16 @@ fn a_sandboxed_worker_start_rejects_a_missing_or_foreign_token() {
     std::fs::write(project.join(".team/briefs/fix.md"), "fix it").unwrap();
     let project = project.canonicalize().unwrap();
     let other = other.canonicalize().unwrap();
-    let token_a = jgt_core::sandbox_token::issue(&data_dir, &project).unwrap();
-    let token_b = jgt_core::sandbox_token::issue(&data_dir, &other).unwrap();
-    let parent =
-        hub.register(&register_req("sandbox-coord", &project, Some(jgt_core::COORDINATOR), Some(token_b.clone()))).unwrap();
+    let token_a = coordinator_token(&data_dir, &project);
+    let token_b = coordinator_token(&data_dir, &other);
+    let parent = hub
+        .register(&register_req(
+            "sandbox-coord",
+            &project,
+            Some(jgt_core::COORDINATOR),
+            Some(token_b.clone()),
+        ))
+        .unwrap();
     let req = WorkerStartRequest {
         token: token_b,
         parent: parent.id.clone(),
@@ -411,6 +666,7 @@ fn a_sandboxed_worker_start_rejects_a_missing_or_foreign_token() {
         cwd: ".".into(),
         run_dir: ".team/runs/r1".into(),
         worktree: None,
+        review_round: None,
         task_id: None,
         model: None,
         effort: None,
@@ -418,15 +674,40 @@ fn a_sandboxed_worker_start_rejects_a_missing_or_foreign_token() {
 
     let zero = "0".repeat(64);
     for token in ["", "not-a-token", zero.as_str()] {
-        let error = hub.worker_start_plan(&WorkerStartRequest { token: token.into(), ..req.clone() }).unwrap_err();
-        assert!(matches!(error, HubError::Forbidden(_)), "{token}: {error:?}");
+        let error = hub
+            .worker_start_plan(&WorkerStartRequest {
+                token: token.into(),
+                ..req.clone()
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, HubError::Forbidden(_)),
+            "{token}: {error:?}"
+        );
     }
     // A valid token for another project cannot start a worker for this Coordinator.
-    let error = hub.worker_start_plan(&WorkerStartRequest { token: token_a, ..req.clone() }).unwrap_err();
+    let error = hub
+        .worker_start_plan(&WorkerStartRequest {
+            token: token_a,
+            ..req.clone()
+        })
+        .unwrap_err();
     assert!(matches!(error, HubError::Forbidden(_)), "{error:?}");
     // A worker cannot be the parent: only a Coordinator starts workers.
-    let worker = hub.register(&register_req("sandbox-worker", &project, Some("coder"), Some(req.token.clone()))).unwrap();
-    let error = hub.worker_start_plan(&WorkerStartRequest { parent: worker.id, ..req }).unwrap_err();
+    let worker = hub
+        .register(&register_req(
+            "sandbox-worker",
+            &project,
+            Some("coder"),
+            Some(jgt_core::sandbox_token::issue_launch(&data_dir, &project, Some("coder"), None, Some("sandbox-worker"), false).unwrap().0),
+        ))
+        .unwrap();
+    let error = hub
+        .worker_start_plan(&WorkerStartRequest {
+            parent: worker.id,
+            ..req
+        })
+        .unwrap_err();
     assert!(matches!(error, HubError::Forbidden(_)), "{error:?}");
     let _ = std::fs::remove_dir_all(&data_dir);
 }
@@ -439,9 +720,15 @@ fn a_sandboxed_worker_start_enforces_the_limits_on_the_host() {
     std::fs::create_dir_all(project.join(".team/runs/r1")).unwrap();
     std::fs::write(project.join(".team/briefs/fix.md"), "fix it").unwrap();
     let project = project.canonicalize().unwrap();
-    let token = jgt_core::sandbox_token::issue(&data_dir, &project).unwrap();
-    let parent =
-        hub.register(&register_req("sandbox-coord", &project, Some(jgt_core::COORDINATOR), Some(token.clone()))).unwrap();
+    let token = coordinator_token(&data_dir, &project);
+    let parent = hub
+        .register(&register_req(
+            "sandbox-coord",
+            &project,
+            Some(jgt_core::COORDINATOR),
+            Some(token.clone()),
+        ))
+        .unwrap();
     let request = |skill: &str| WorkerStartRequest {
         token: token.clone(),
         parent: parent.id.clone(),
@@ -452,12 +739,13 @@ fn a_sandboxed_worker_start_enforces_the_limits_on_the_host() {
         cwd: ".".into(),
         run_dir: ".team/runs/r1".into(),
         worktree: None,
+        review_round: None,
         task_id: None,
         model: None,
         effort: None,
     };
     let worker = |id: &str, role: &str| {
-        let mut req = register_req(id, &project, Some(role), Some(token.clone()));
+        let mut req = register_req(id, &project, Some(role), None);
         req.parent = Some(parent.id.clone());
         hub.register(&req).unwrap()
     };
@@ -465,13 +753,19 @@ fn a_sandboxed_worker_start_enforces_the_limits_on_the_host() {
     // One coder at a time, as on the host.
     worker("w1", "coder");
     let error = hub.worker_start_plan(&request("coder")).unwrap_err();
-    assert!(matches!(error, HubError::Conflict(ref why) if why.contains("only one coder")), "{error:?}");
+    assert!(
+        matches!(error, HubError::Conflict(ref why) if why.contains("only one coder")),
+        "{error:?}"
+    );
 
     // At most three workers at a time, any roles.
-    worker("w2", "reviewer");
+    worker("w2", "git-coder");
     worker("w3", "git-coder");
     let error = hub.worker_start_plan(&request("reviewer")).unwrap_err();
-    assert!(matches!(error, HubError::Conflict(ref why) if why.contains("at most 3 workers")), "{error:?}");
+    assert!(
+        matches!(error, HubError::Conflict(ref why) if why.contains("at most 3 workers")),
+        "{error:?}"
+    );
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
@@ -479,7 +773,8 @@ fn a_sandboxed_worker_start_enforces_the_limits_on_the_host() {
 fn a_sandboxed_worker_start_runs_the_host_worker_in_the_tokens_project() {
     use std::os::unix::fs::PermissionsExt;
 
-    let data_dir = std::env::temp_dir().join(format!("jgt-hub-sandbox-worker-run-{}", std::process::id()));
+    let data_dir =
+        std::env::temp_dir().join(format!("jgt-hub-sandbox-worker-run-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data_dir);
     std::fs::create_dir_all(&data_dir).unwrap();
     let project = data_dir.join("project");
@@ -492,9 +787,9 @@ fn a_sandboxed_worker_start_runs_the_host_worker_in_the_tokens_project() {
     std::fs::write(
         &cli,
         format!(
-            "#!/bin/sh\n{{ pwd; printf '%s\\n' \"$@\"; printf 'token=%s\\n' \"${{JGT_SANDBOX_TOKEN-unset}}\"; \
+            "#!/bin/sh\n{{ pwd; printf '%s\\n' \"$@\"; if [ -n \"${{JGT_SANDBOX_TOKEN+x}}\" ]; then echo token=present; else echo token=unset; fi; \
              printf 'project=%s\\n' \"${{JGT_SANDBOX_PROJECT-unset}}\"; printf 'data=%s\\n' \"${{JGT_DATA_DIR-unset}}\"; \
-             }} > '{}'\n",
+             }} > '{0}.tmp' && mv '{0}.tmp' '{0}'\n",
             marker.display()
         ),
     )
@@ -506,19 +801,26 @@ fn a_sandboxed_worker_start_runs_the_host_worker_in_the_tokens_project() {
         data_dir.clone(),
         Some(cli),
     );
-    let token = jgt_core::sandbox_token::issue(&data_dir, &project).unwrap();
-    let parent =
-        hub.register(&register_req("sandbox-coord", &project, Some(jgt_core::COORDINATOR), Some(token.clone()))).unwrap();
+    let token = coordinator_token(&data_dir, &project);
+    let parent = hub
+        .register(&register_req(
+            "sandbox-coord",
+            &project,
+            Some(jgt_core::COORDINATOR),
+            Some(token.clone()),
+        ))
+        .unwrap();
     let req = WorkerStartRequest {
         token,
         parent: parent.id.clone(),
         session_id: "abc-123".into(),
-        skill: "reviewer".into(),
+        skill: "coder".into(),
         task: "review".into(),
         brief_file: ".team/briefs/fix.md".into(),
         cwd: ".".into(),
         run_dir: ".team/runs/r1".into(),
         worktree: None,
+        review_round: None,
         task_id: None,
         model: None,
         effort: None,
@@ -528,7 +830,7 @@ fn a_sandboxed_worker_start_runs_the_host_worker_in_the_tokens_project() {
     assert_eq!(answer.project, project.to_string_lossy());
     assert_eq!(
         answer.started,
-        jgt_core::team::worker_started_line("reviewer", "abc-123", "review", "r1")
+        jgt_core::team::worker_started_line("coder", "abc-123", "review", "r1")
     );
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     while !marker.exists() && std::time::Instant::now() < deadline {
@@ -537,22 +839,56 @@ fn a_sandboxed_worker_start_runs_the_host_worker_in_the_tokens_project() {
     let seen = std::fs::read_to_string(&marker).expect("the host worker-run started");
     let project_text = project.to_string_lossy().into_owned();
     let mut lines = seen.lines();
-    assert_eq!(lines.next(), Some(project_text.as_str()), "worker-run starts in the worktree");
+    assert_eq!(
+        lines.next(),
+        Some(project_text.as_str()),
+        "worker-run starts in the worktree"
+    );
     let args: Vec<&str> = lines.collect();
-    assert!(args.windows(2).any(|w| w == ["worker-run", "--skill"]), "{seen}");
-    assert!(args.windows(2).any(|w| w == ["--skill", "reviewer"]), "{seen}");
-    let copy = data_dir.join("briefs/abc-123.md");
-    assert!(args.windows(2).any(|w| w == ["--brief-file", copy.to_string_lossy().as_ref()]), "{seen}");
     assert!(
-        args.windows(2).any(|w| w[0] == "--project-brief" && w[1].ends_with(".team/briefs/fix.md")),
+        args.windows(2).any(|w| w == ["worker-run", "--skill"]),
         "{seen}"
     );
-    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "fix it", "the hub hands over the brief it read");
+    assert!(
+        args.windows(2).any(|w| w == ["--skill", "coder"]),
+        "{seen}"
+    );
+    let copy = data_dir.join("briefs/abc-123.md");
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--brief-file", copy.to_string_lossy().as_ref()]),
+        "{seen}"
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w[0] == "--project-brief" && w[1].ends_with(".team/briefs/fix.md")),
+        "{seen}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&copy).unwrap(),
+        "fix it",
+        "the hub hands over the brief it read"
+    );
     let mode = std::fs::metadata(&copy).unwrap().permissions();
-    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600, "the copy is host-private");
-    assert!(args.windows(2).any(|w| w == ["--parent", parent.id.as_str()]), "{seen}");
-    assert!(args.windows(2).any(|w| w == ["--run-dir", ".team/runs/r1"] || w[1].ends_with(".team/runs/r1")), "{seen}");
-    assert!(seen.contains("token=unset"), "the sandbox token is not passed to the host worker: {seen}");
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+        0o600,
+        "the copy is host-private"
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--parent", parent.id.as_str()]),
+        "{seen}"
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--run-dir", ".team/runs/r1"] || w[1].ends_with(".team/runs/r1")),
+        "{seen}"
+    );
+    assert!(
+        seen.contains("token=unset"),
+        "the sandbox token is not passed to the host worker: {seen}"
+    );
     assert!(
         seen.contains(&format!("project={}", project.display())),
         "the hub tells the worker to stay wrapped in the token's project: {seen}"
@@ -578,9 +914,15 @@ fn a_sandboxed_brief_swapped_for_a_symlink_after_the_check_is_refused() {
     std::fs::write(project.join(".team/briefs/fix.md"), "fix it").unwrap();
     std::fs::write(host.join("id_ed25519"), "host secret").unwrap();
     let project = project.canonicalize().unwrap();
-    let token = jgt_core::sandbox_token::issue(&data_dir, &project).unwrap();
-    let parent =
-        hub.register(&register_req("sandbox-coord", &project, Some(jgt_core::COORDINATOR), Some(token.clone()))).unwrap();
+    let token = coordinator_token(&data_dir, &project);
+    let parent = hub
+        .register(&register_req(
+            "sandbox-coord",
+            &project,
+            Some(jgt_core::COORDINATOR),
+            Some(token.clone()),
+        ))
+        .unwrap();
     let req = WorkerStartRequest {
         token,
         parent: parent.id.clone(),
@@ -591,12 +933,16 @@ fn a_sandboxed_brief_swapped_for_a_symlink_after_the_check_is_refused() {
         cwd: ".".into(),
         run_dir: ".team/runs/r1".into(),
         worktree: None,
+        review_round: None,
         task_id: None,
         model: None,
         effort: None,
     };
     let brief = project.join(".team/briefs/fix.md");
-    assert_eq!(crate::state::read_sandbox_brief(&project, &brief).unwrap(), "fix it");
+    assert_eq!(
+        crate::state::read_sandbox_brief(&project, &brief).unwrap(),
+        "fix it"
+    );
 
     // The path was checked; now the sandbox swaps the brief for a link to a host file.
     std::fs::remove_file(&brief).unwrap();
@@ -618,8 +964,14 @@ fn a_sandboxed_brief_swapped_for_a_symlink_after_the_check_is_refused() {
     std::fs::create_dir_all(project.join(".team/briefs")).unwrap();
     std::fs::write(&brief, "x".repeat(1024 * 1024 + 1)).unwrap();
     let error = hub.worker_start_plan(&req).unwrap_err();
-    assert!(matches!(error, HubError::BadRequest(ref why) if why.contains("too large")), "{error:?}");
-    assert!(!data_dir.join("briefs").exists(), "nothing was handed to worker-run");
+    assert!(
+        matches!(error, HubError::BadRequest(ref why) if why.contains("too large")),
+        "{error:?}"
+    );
+    assert!(
+        !data_dir.join("briefs").exists(),
+        "nothing was handed to worker-run"
+    );
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
@@ -641,7 +993,12 @@ fn sessions_by_prefix_matches_alphanumeric_prefix_only() {
     assert!(hub.db.sessions_by_prefix("").unwrap().is_empty());
     assert!(hub.db.sessions_by_prefix("%").unwrap().is_empty());
     assert!(hub.db.sessions_by_prefix("_").unwrap().is_empty());
-    assert!(hub.db.sessions_by_prefix(&format!("{}%", &s.id[..5])).unwrap().is_empty());
+    assert!(
+        hub.db
+            .sessions_by_prefix(&format!("{}%", &s.id[..5]))
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -653,7 +1010,10 @@ fn messages_queue_until_taken_and_are_taken_once() {
     assert_eq!(hub.session(&s.id).unwrap().queued, 2);
 
     let taken = hub.take(&s.id).unwrap();
-    assert_eq!(taken.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), ["first", "second"]);
+    assert_eq!(
+        taken.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(),
+        ["first", "second"]
+    );
     assert!(taken.iter().all(|m| m.delivery == Delivery::Delivered));
     assert!(hub.take(&s.id).unwrap().is_empty());
     let s = hub.session(&s.id).unwrap();
@@ -665,8 +1025,18 @@ fn messages_queue_until_taken_and_are_taken_once() {
 fn messages_to_a_disconnected_session_are_kept() {
     let hub = hub();
     let s = register(&hub, Harness::ClaudeCode, "s1", None);
-    hub.end(&s.id, &EndRequest { reason: "exit".into(), gone: false }).unwrap();
-    assert_eq!(hub.session(&s.id).unwrap().status, SessionStatus::Disconnected);
+    hub.end(
+        &s.id,
+        &EndRequest {
+            reason: "exit".into(),
+            gone: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        hub.session(&s.id).unwrap().status,
+        SessionStatus::Disconnected
+    );
     hub.send_from_user(&s.id, "while away").unwrap();
     // The agent comes back (resume) and receives it.
     let back = register(&hub, Harness::ClaudeCode, "s1", None);
@@ -680,14 +1050,32 @@ fn ended_sessions_are_read_only_and_fail_queued_messages() {
     let hub = hub();
     let s = register(&hub, Harness::ClaudeCode, "s1", None);
     let queued = hub.send_from_user(&s.id, "never delivered").unwrap();
-    hub.end(&s.id, &EndRequest { reason: "context deleted".into(), gone: true }).unwrap();
+    hub.end(
+        &s.id,
+        &EndRequest {
+            reason: "context deleted".into(),
+            gone: true,
+        },
+    )
+    .unwrap();
 
     let s = hub.session(&s.id).unwrap();
     assert_eq!(s.status, SessionStatus::Ended);
-    assert_eq!(hub.db.message(queued.id).unwrap().unwrap().delivery, Delivery::Undeliverable);
-    assert!(matches!(hub.send_from_user(&s.id, "hello?"), Err(HubError::Gone(_))));
+    assert_eq!(
+        hub.db.message(queued.id).unwrap().unwrap().delivery,
+        Delivery::Undeliverable
+    );
     assert!(matches!(
-        hub.prepare_reconnect(&s.id, &ReconnectRequest { mode: ReconnectMode::Background }),
+        hub.send_from_user(&s.id, "hello?"),
+        Err(HubError::Gone(_))
+    ));
+    assert!(matches!(
+        hub.prepare_reconnect(
+            &s.id,
+            &ReconnectRequest {
+                mode: ReconnectMode::Background
+            }
+        ),
         Err(HubError::Gone(_))
     ));
 }
@@ -696,9 +1084,16 @@ fn ended_sessions_are_read_only_and_fail_queued_messages() {
 fn final_reply_is_mirrored_only_for_turns_started_from_the_app() {
     let hub = hub();
     let s = register(&hub, Harness::ClaudeCode, "s1", None);
-    let idle = |reply: &str| StateRequest { status: SessionStatus::Idle, last_reply: Some(reply.into()) };
+    let idle = |reply: &str| StateRequest {
+        status: SessionStatus::Idle,
+        last_reply: Some(reply.into()),
+    };
     let replies = |hub: &Hub| {
-        hub.messages(&s.id, None, 100).unwrap().into_iter().filter(|m| m.kind == MessageKind::Reply).count()
+        hub.messages(&s.id, None, 100)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.kind == MessageKind::Reply)
+            .count()
     };
 
     // A turn the user started in the terminal: not mirrored.
@@ -721,7 +1116,15 @@ fn final_reply_is_mirrored_only_for_turns_started_from_the_app() {
     assert_eq!(replies(&hub), 1);
 
     // "All replies" mirrors everything.
-    hub.patch(&s.id, &PatchSessionRequest { mirror: Some(true), ..Default::default() }, true).unwrap();
+    hub.patch(
+        &s.id,
+        &PatchSessionRequest {
+            mirror: Some(true),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap();
     hub.set_state(&s.id, &idle("mirrored anyway")).unwrap();
     assert_eq!(replies(&hub), 2);
 }
@@ -738,7 +1141,11 @@ async fn wait_returns_as_soon_as_the_user_writes() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(hub.session(&s.id).unwrap().status, SessionStatus::Listening);
     hub.send_from_user(&s.id, "ping").unwrap();
-    let got = tokio::time::timeout(Duration::from_secs(2), waiter).await.unwrap().unwrap().unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(got[0].body, "ping");
     assert_eq!(hub.session(&s.id).unwrap().status, SessionStatus::Active);
 }
@@ -747,7 +1154,10 @@ async fn wait_returns_as_soon_as_the_user_writes() {
 async fn wait_times_out_back_to_idle() {
     let hub = hub();
     let s = register(&hub, Harness::ClaudeCode, "s1", None);
-    let got = hub.wait_messages(&s.id, Duration::from_millis(200)).await.unwrap();
+    let got = hub
+        .wait_messages(&s.id, Duration::from_millis(200))
+        .await
+        .unwrap();
     assert!(got.is_empty());
     assert_eq!(hub.session(&s.id).unwrap().status, SessionStatus::Idle);
 }
@@ -760,11 +1170,18 @@ async fn message_taken_by_an_abandoned_chat_wait_reaches_the_next_take() {
     let waiter = {
         let hub = hub.clone();
         let id = s.id.clone();
-        tokio::spawn(async move { hub.wait_messages_unacked(&id, Duration::from_secs(10)).await })
+        tokio::spawn(async move {
+            hub.wait_messages_unacked(&id, Duration::from_secs(10))
+                .await
+        })
     };
     tokio::time::sleep(Duration::from_millis(100)).await;
     hub.send_from_user(&s.id, "build the pkg please").unwrap();
-    let got = tokio::time::timeout(Duration::from_secs(2), waiter).await.unwrap().unwrap().unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(got[0].body, "build the pkg please");
     // No ack came: the Stop hook / chat_inbox still gets it, once.
     let taken = hub.take(&s.id).unwrap();
@@ -780,18 +1197,31 @@ async fn acked_chat_wait_gets_the_message_exactly_once() {
     let waiter = {
         let hub = hub.clone();
         let id = s.id.clone();
-        tokio::spawn(async move { hub.wait_messages_unacked(&id, Duration::from_secs(10)).await })
+        tokio::spawn(async move {
+            hub.wait_messages_unacked(&id, Duration::from_secs(10))
+                .await
+        })
     };
     tokio::time::sleep(Duration::from_millis(100)).await;
     hub.send_from_user(&s.id, "ping").unwrap();
-    let got = tokio::time::timeout(Duration::from_secs(2), waiter).await.unwrap().unwrap().unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].body, "ping");
     hub.ack(&s.id).unwrap();
     assert!(hub.take(&s.id).unwrap().is_empty());
     // A plain wait (the Stop hook) still confirms on hand-out.
     hub.send_from_user(&s.id, "pong").unwrap();
-    assert_eq!(hub.wait_messages(&s.id, Duration::from_secs(1)).await.unwrap()[0].body, "pong");
+    assert_eq!(
+        hub.wait_messages(&s.id, Duration::from_secs(1))
+            .await
+            .unwrap()[0]
+            .body,
+        "pong"
+    );
     assert!(hub.take(&s.id).unwrap().is_empty());
 }
 
@@ -800,13 +1230,16 @@ async fn questions_are_answered_once() {
     let hub = hub();
     let s = register(&hub, Harness::ClaudeCode, "s1", None);
     let q = hub
-        .ask(&s.id, &QuestionRequest {
+        .ask(
+            &s.id,
+            &QuestionRequest {
             kind: MessageKind::Permission,
             prompt: "Allow Bash?".into(),
             options: vec!["Allow".into(), "Deny".into()],
             meta: serde_json::Value::Null,
             timeout_secs: Some(60),
-        })
+            },
+        )
         .unwrap();
     let waiter = {
         let hub = hub.clone();
@@ -818,7 +1251,10 @@ async fn questions_are_answered_once() {
     let answered = waiter.await.unwrap().unwrap();
     assert_eq!(answered.status, QuestionStatus::Answered);
     assert_eq!(answered.answer.as_deref(), Some("Allow"));
-    assert!(matches!(hub.answer(&q.id, "Deny"), Err(HubError::Conflict(_))));
+    assert!(matches!(
+        hub.answer(&q.id, "Deny"),
+        Err(HubError::Conflict(_))
+    ));
 }
 
 #[test]
@@ -826,26 +1262,51 @@ fn disconnecting_expires_pending_questions() {
     let hub = hub();
     let s = register(&hub, Harness::ClaudeCode, "s1", None);
     let q = hub
-        .ask(&s.id, &QuestionRequest {
+        .ask(
+            &s.id,
+            &QuestionRequest {
             kind: MessageKind::Question,
             prompt: "Deploy?".into(),
             options: vec![],
             meta: serde_json::Value::Null,
             timeout_secs: None,
-        })
+            },
+        )
         .unwrap();
-    hub.end(&s.id, &EndRequest { reason: "exit".into(), gone: false }).unwrap();
-    assert_eq!(hub.db.question(&q.id).unwrap().unwrap().status, QuestionStatus::Expired);
+    hub.end(
+        &s.id,
+        &EndRequest {
+            reason: "exit".into(),
+            gone: false,
+        },
+    )
+        .unwrap();
+    assert_eq!(
+        hub.db.question(&q.id).unwrap().unwrap().status,
+        QuestionStatus::Expired
+    );
 }
 
 #[test]
 fn reconnect_needs_a_disconnected_session_and_keeps_messages_queued() {
     let hub = hub();
     let s = register(&hub, Harness::ClaudeCode, "s1", None);
-    let req = ReconnectRequest { mode: ReconnectMode::Background };
-    assert!(matches!(hub.prepare_reconnect(&s.id, &req), Err(HubError::Conflict(_))));
+    let req = ReconnectRequest {
+        mode: ReconnectMode::Background,
+    };
+    assert!(matches!(
+        hub.prepare_reconnect(&s.id, &req),
+        Err(HubError::Conflict(_))
+    ));
 
-    hub.end(&s.id, &EndRequest { reason: "exit".into(), gone: false }).unwrap();
+    hub.end(
+        &s.id,
+        &EndRequest {
+            reason: "exit".into(),
+            gone: false,
+        },
+    )
+    .unwrap();
     let ticket = hub.prepare_reconnect(&s.id, &req).unwrap();
     assert!(ticket.prompt.is_none(), "nothing waiting, no prompt");
     assert!(ticket.session.listen, "background sessions keep listening");
@@ -857,8 +1318,18 @@ fn reconnect_needs_a_disconnected_session_and_keeps_messages_queued() {
     assert_eq!(hub.session(&s.id).unwrap().queued, 1);
 
     let custom = register(&hub, Harness::Custom, "script", None);
-    hub.end(&custom.id, &EndRequest { reason: "exit".into(), gone: false }).unwrap();
-    assert!(matches!(hub.prepare_reconnect(&custom.id, &req), Err(HubError::BadRequest(_))));
+    hub.end(
+        &custom.id,
+        &EndRequest {
+            reason: "exit".into(),
+            gone: false,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        hub.prepare_reconnect(&custom.id, &req),
+        Err(HubError::BadRequest(_))
+    ));
 }
 
 #[tokio::test]
@@ -867,10 +1338,20 @@ async fn pending_lists_idle_sessions_of_a_process() {
     let pid = std::process::id() as i64;
     let a = register(&hub, Harness::Opencode, "a", Some(pid));
     let b = register(&hub, Harness::Opencode, "b", Some(pid));
-    hub.set_state(&b.id, &StateRequest { status: SessionStatus::Active, last_reply: None }).unwrap();
+    hub.set_state(
+        &b.id,
+        &StateRequest {
+            status: SessionStatus::Active,
+            last_reply: None,
+        },
+    )
+    .unwrap();
     hub.send_from_user(&a.id, "for a").unwrap();
     hub.send_from_user(&b.id, "for busy b").unwrap();
-    let pending = hub.pending_for_pid(pid, Duration::from_millis(100)).await.unwrap();
+    let pending = hub
+        .pending_for_pid(pid, Duration::from_millis(100))
+        .await
+        .unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].external_id, "a");
 }
@@ -904,9 +1385,14 @@ fn coordinators_listen_from_the_start() {
         parent: None,
         token: None,
     };
-    let coordinator = hub.register(&req("coord", Some(jgt_core::COORDINATOR))).unwrap();
+    let coordinator = hub
+        .register(&req("coord", Some(jgt_core::COORDINATOR)))
+        .unwrap();
     assert!(coordinator.is_coordinator());
-    assert!(coordinator.listen, "the Coordinator only hears the user through the app");
+    assert!(
+        coordinator.listen,
+        "the Coordinator only hears the user through the app"
+    );
 
     let plain = hub.register(&req("plain", None)).unwrap();
     assert_eq!(plain.role, None);
@@ -932,7 +1418,9 @@ fn coordinators_listen_from_the_start() {
             parent: None,
             token: None,
         };
-        let s = hub.register(&req(Some(jgt_core::COORDINATOR.into()))).unwrap();
+    let s = hub
+        .register(&req(Some(jgt_core::COORDINATOR.into())))
+        .unwrap();
         assert_eq!(s.role.as_deref(), Some(jgt_core::COORDINATOR));
 
         // Re-register with empty role:
@@ -989,7 +1477,14 @@ fn coordinators_listen_from_the_start() {
         assert_eq!(s3_claimed.role.as_deref(), Some(jgt_core::COORDINATOR));
 
         // If Session 1 in folder A ends, Session 2 can now claim coordinator:
-        hub.end(&s1.id, &EndRequest { reason: "ended".into(), gone: false }).unwrap();
+    hub.end(
+        &s1.id,
+        &EndRequest {
+            reason: "ended".into(),
+            gone: false,
+        },
+    )
+    .unwrap();
         let s2_claimed = hub.claim_coordinator(&s2.id).unwrap();
         assert_eq!(s2_claimed.role.as_deref(), Some(jgt_core::COORDINATOR));
 
@@ -999,7 +1494,10 @@ fn coordinators_listen_from_the_start() {
         let err = hub.claim_coordinator(&w.id).unwrap_err();
         match err {
             HubError::Forbidden(msg) => {
-                assert!(msg.contains("coder worker, not a Coordinator"), "unexpected message: {msg}");
+            assert!(
+                msg.contains("coder worker, not a Coordinator"),
+                "unexpected message: {msg}"
+            );
             }
             other => panic!("expected Forbidden, got {other:?}"),
         }
@@ -1010,7 +1508,10 @@ fn coordinators_listen_from_the_start() {
         let err2 = hub.claim_coordinator(&w2.id).unwrap_err();
         match err2 {
             HubError::Forbidden(msg) => {
-                assert!(msg.contains("reviewer worker, not a Coordinator"), "unexpected message: {msg}");
+            assert!(
+                msg.contains("reviewer worker, not a Coordinator"),
+                "unexpected message: {msg}"
+            );
             }
             other => panic!("expected Forbidden, got {other:?}"),
         }
@@ -1018,9 +1519,16 @@ fn coordinators_listen_from_the_start() {
 
 /// The sessions schema before version 7 added what a worker runs on (`model`, `effort`, tokens).
 fn schema_6() -> String {
-    ["model           TEXT", "effort          TEXT", "tokens_in       INTEGER", "tokens_out      INTEGER"]
+    [
+        "model           TEXT",
+        "effort          TEXT",
+        "tokens_in       INTEGER",
+        "tokens_out      INTEGER",
+    ]
         .iter()
-        .fold(crate::db::SCHEMA.to_string(), |s, col| s.replace(&format!("    {col},\n"), ""))
+    .fold(crate::db::SCHEMA.to_string(), |s, col| {
+        s.replace(&format!("    {col},\n"), "")
+    })
         .replace("    sandbox_project TEXT,\n", "")
 }
 
@@ -1037,7 +1545,9 @@ fn schema_1_databases_are_upgraded() {
     let _ = std::fs::remove_file(&path);
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
-        let v1 = schema_6().replace("    role            TEXT,\n", "").replace("    parent_id       TEXT,\n", "")
+        let v1 = schema_6()
+            .replace("    role            TEXT,\n", "")
+            .replace("    parent_id       TEXT,\n", "")
             .replace("    cost_usd        REAL,\n", "")
             .replace("    run_secs        INTEGER,\n", "");
         conn.execute_batch(&v1).unwrap();
@@ -1078,24 +1588,47 @@ fn workers_link_to_their_coordinator_and_relay_results() {
         parent,
         token: None,
     };
-    let coordinator = hub.register(&req("coord", jgt_core::COORDINATOR, None)).unwrap();
-    let worker = hub.register(&req("w1", "coder", Some(coordinator.id.clone()))).unwrap();
+    let coordinator = hub
+        .register(&req("coord", jgt_core::COORDINATOR, None))
+        .unwrap();
+    let worker = hub
+        .register(&req("w1", "coder", Some(coordinator.id.clone())))
+        .unwrap();
     assert!(worker.is_worker());
     assert!(!worker.listen, "workers never listen");
     assert_eq!(worker.parent_id.as_deref(), Some(coordinator.id.as_str()));
 
     say(&hub, &coordinator.id, MessageKind::Text, "unread greeting");
     let relayed = hub
-        .relay(&coordinator.id, &RelayRequest { from_session: Some(worker.id.clone()), text: "Worker finished".into() })
+        .relay(
+            &coordinator.id,
+            &RelayRequest {
+                from_session: Some(worker.id.clone()),
+                text: "Worker finished".into(),
+            },
+        )
         .unwrap();
     assert_eq!(relayed.direction, Direction::ToAgent);
     assert_eq!(relayed.meta_str("relay_from"), Some(worker.id.as_str()));
-    assert_eq!(hub.session(&coordinator.id).unwrap().unread, 1, "a relay does not mark the chat read");
+    assert_eq!(
+        hub.session(&coordinator.id).unwrap().unread,
+        1,
+        "a relay does not mark the chat read"
+    );
 
     let taken = hub.take(&coordinator.id).unwrap();
     assert_eq!(taken.len(), 1);
     assert_eq!(taken[0].body, "Worker finished");
-    assert!(hub.relay(&coordinator.id, &RelayRequest { from_session: None, text: "  ".into() }).is_err());
+    assert!(
+        hub.relay(
+            &coordinator.id,
+            &RelayRequest {
+                from_session: None,
+                text: "  ".into()
+            }
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -1117,13 +1650,27 @@ fn a_reset_retires_the_old_coordinator() {
         .unwrap();
     assert!(!old.is_retired());
     let retired = hub
-        .end(&old.id, &EndRequest { reason: format!("{}: a fresh Coordinator took over", jgt_core::RETIRED), gone: true })
+        .end(
+            &old.id,
+            &EndRequest {
+                reason: format!("{}: a fresh Coordinator took over", jgt_core::RETIRED),
+                gone: true,
+            },
+        )
         .unwrap();
     assert!(retired.is_retired());
     assert_eq!(retired.status, SessionStatus::Ended);
     // A plain end is not a retirement.
     let other = register(&hub, Harness::ClaudeCode, "plain", None);
-    let ended = hub.end(&other.id, &EndRequest { reason: "transcript deleted".into(), gone: true }).unwrap();
+    let ended = hub
+        .end(
+            &other.id,
+            &EndRequest {
+                reason: "transcript deleted".into(),
+                gone: true,
+            },
+        )
+        .unwrap();
     assert!(!ended.is_retired());
 }
 
@@ -1132,12 +1679,32 @@ fn a_finished_run_records_cost_and_duration() {
     let hub = hub();
     let worker = register(&hub, Harness::ClaudeCode, "w", None);
     let patched = hub
-        .patch(&worker.id, &PatchSessionRequest { run_secs: Some(95), cost_usd: Some(0.42), ..Default::default() }, false)
+        .patch(
+            &worker.id,
+            &PatchSessionRequest {
+                run_secs: Some(95),
+                cost_usd: Some(0.42),
+                ..Default::default()
+            },
+            false,
+        )
         .unwrap();
     assert_eq!((patched.cost_usd, patched.run_secs), (Some(0.42), Some(95)));
     // Other patches leave them alone.
-    let patched = hub.patch(&worker.id, &PatchSessionRequest { archived: Some(true), ..Default::default() }, false).unwrap();
-    assert_eq!((patched.cost_usd, patched.run_secs, patched.archived), (Some(0.42), Some(95), true));
+    let patched = hub
+        .patch(
+            &worker.id,
+            &PatchSessionRequest {
+                archived: Some(true),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        (patched.cost_usd, patched.run_secs, patched.archived),
+        (Some(0.42), Some(95), true)
+    );
 }
 
 #[test]
@@ -1174,9 +1741,16 @@ fn schema_4_databases_are_upgraded_without_data_loss() {
         let db = Db::open(&path).unwrap();
         let hub = hub_with(db, Config::default());
         let conn = rusqlite::Connection::open(&path).unwrap();
-        assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), crate::db::SCHEMA_VERSION);
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            crate::db::SCHEMA_VERSION
+        );
         assert_eq!(before(&conn), rows);
-        assert_eq!(hub.session("s1").unwrap().role.as_deref(), Some("coordinator"));
+        assert_eq!(
+            hub.session("s1").unwrap().role.as_deref(),
+            Some("coordinator")
+        );
         assert_eq!(hub.db.question("q1").unwrap().unwrap().prompt, "Deploy?");
         let task = hub
             .create_task(&CreateTaskRequest {
@@ -1206,7 +1780,8 @@ fn round_limit_tasks_move_to_review_on_upgrade() {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(&schema_6()).unwrap();
         conn.execute_batch(crate::db::TASKS_SCHEMA).unwrap();
-        let waiting = r#"{"kind":"round_limit","reason":"1 critical finding(s) after round 3","since":1}"#;
+        let waiting =
+            r#"{"kind":"round_limit","reason":"1 critical finding(s) after round 3","since":1}"#;
         conn.execute(
             "INSERT INTO tasks (id, workspace, number, title, status, position, waiting, review_rounds, created_at, updated_at)
              VALUES ('t1', '/w', 1, 'stuck', 'review', 0, ?1, 2, 1, 1),
@@ -1218,9 +1793,15 @@ fn round_limit_tasks_move_to_review_on_upgrade() {
     }
     let hub = hub_with(Db::open(&path).unwrap(), Config::default());
     let stuck = hub.task("t1", None).unwrap();
-    assert_eq!((stuck.status, stuck.waiting), (jgt_core::TaskStatus::Review, None));
+    assert_eq!(
+        (stuck.status, stuck.waiting),
+        (jgt_core::TaskStatus::Review, None)
+    );
     let asking = hub.task("t2", None).unwrap();
-    assert_eq!(asking.waiting.map(|w| w.kind), Some(jgt_core::WaitingKind::Question));
+    assert_eq!(
+        asking.waiting.map(|w| w.kind),
+        Some(jgt_core::WaitingKind::Question)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1246,7 +1827,9 @@ fn schema_7_orchestrator_review_tasks_move_to_review_on_upgrade() {
     let task = hub.task("t1", None).unwrap();
     assert_eq!(task.status, jgt_core::TaskStatus::Review);
     let conn = rusqlite::Connection::open(&path).unwrap();
-    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
     assert_eq!(version, crate::db::SCHEMA_VERSION);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1274,7 +1857,9 @@ fn schema_8_database_with_review_task_opens_at_the_current_version_with_task_unc
     assert_eq!(task.status, jgt_core::TaskStatus::Review);
     assert_eq!(task.title, "in_review_task");
     let conn = rusqlite::Connection::open(&path).unwrap();
-    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
     assert_eq!(version, crate::db::SCHEMA_VERSION);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1301,18 +1886,179 @@ fn schema_9_to_merge_tasks_move_to_to_push_on_upgrade() {
     }
     let hub = hub_with(Db::open(&path).unwrap(), Config::default());
     // The old To merge card was committed but not merged: its next step is now the push.
-    assert_eq!(hub.task("t1", None).unwrap().status, jgt_core::TaskStatus::ToPush);
-    assert_eq!(hub.task("t2", None).unwrap().status, jgt_core::TaskStatus::ToPush);
-    assert_eq!(hub.task("t3", None).unwrap().status, jgt_core::TaskStatus::ToCommit);
+    assert_eq!(
+        hub.task("t1", None).unwrap().status,
+        jgt_core::TaskStatus::ToPush
+    );
+    assert_eq!(
+        hub.task("t2", None).unwrap().status,
+        jgt_core::TaskStatus::ToPush
+    );
+    assert_eq!(
+        hub.task("t3", None).unwrap().status,
+        jgt_core::TaskStatus::ToCommit
+    );
     let conn = rusqlite::Connection::open(&path).unwrap();
-    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
     assert_eq!(version, crate::db::SCHEMA_VERSION);
     drop(conn);
     // Opening it again changes nothing: a card the user later puts in To merge stays there.
-    hub.move_task("t1", None, &MoveTaskRequest { actor: ActorRequest::User, to: jgt_core::TaskStatus::ToMerge, position: None, reason: None }).unwrap();
+    hub.move_task(
+        "t1",
+        None,
+        &MoveTaskRequest {
+            actor: ActorRequest::User,
+            to: jgt_core::TaskStatus::ToMerge,
+            position: None,
+            reason: None,
+        },
+    )
+    .unwrap();
     drop(hub);
     let hub = hub_with(Db::open(&path).unwrap(), Config::default());
-    assert_eq!(hub.task("t1", None).unwrap().status, jgt_core::TaskStatus::ToMerge);
+    assert_eq!(
+        hub.task("t1", None).unwrap().status,
+        jgt_core::TaskStatus::ToMerge
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn completed_review_rounds_upgrade_counts_only_retained_results() {
+    let dir = std::env::temp_dir().join(format!("jgt-review-upgrade-{}", ulid::Ulid::generate()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("hub.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(crate::db::SCHEMA).unwrap();
+        conn.execute_batch(crate::db::TASKS_SCHEMA).unwrap();
+        conn.execute_batch("ALTER TABLE tasks ADD COLUMN pr_url TEXT; ALTER TABLE tasks ADD COLUMN pipeline_status TEXT NOT NULL DEFAULT 'unknown'; ALTER TABLE tasks ADD COLUMN repository_prs TEXT NOT NULL DEFAULT '{}';").unwrap();
+        conn.execute("INSERT INTO tasks (id, workspace, number, title, status, position, review_rounds, review_result, created_at, updated_at) VALUES
+            ('t1', '/w', 1, 'failed tests', 'working', 0, 5, NULL, 1, 1),
+            ('t2', '/w', 2, 'reviewed', 'review', 0, 5, ?1, 1, 1)",
+            [r#"{"decision":"approved","round":6,"worker":"r","findings":[],"at":1}"#]).unwrap();
+        conn.pragma_update(None, "user_version", 16).unwrap();
+    }
+    for _ in 0..2 {
+        let hub = hub_with(Db::open(&path).unwrap(), Config::default());
+        assert_eq!(hub.task("t1", None).unwrap().completed_review_rounds, 0);
+        let reviewed = hub.task("t2", None).unwrap();
+        assert_eq!(reviewed.completed_review_rounds, 1);
+        assert_eq!(reviewed.review_history, vec![reviewed.review_result.unwrap()]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn schema_11_adds_display_metadata_without_changing_old_column_cards_or_history() {
+    let dir = std::env::temp_dir().join(format!("jgt-upgrade12-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("hub.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(crate::db::SCHEMA).unwrap();
+        conn.execute_batch(crate::db::TASKS_SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO tasks (id, workspace, number, title, status, position, created_at, updated_at)
+             VALUES ('t1', '/w', 1, 'commit', 'to_commit', 0, 1, 1),
+                    ('t2', '/w', 2, 'push', 'to_push', 0, 1, 1),
+                    ('t3', '/w', 3, 'open PR', 'to_open_pr', 0, 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO task_events (task_id, kind, actor, body, meta, created_at)
+             VALUES ('t1', 'comment', '{\"kind\":\"user\"}', 'keep this note', '{}', 2)",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 11).unwrap();
+    }
+
+    let hub = hub_with(Db::open(&path).unwrap(), Config::default());
+    let tasks = hub.tasks("/w", false).unwrap();
+    assert_eq!(tasks.len(), 3);
+    for (id, status) in [
+        ("t1", jgt_core::TaskStatus::ToCommit),
+        ("t2", jgt_core::TaskStatus::ToPush),
+        ("t3", jgt_core::TaskStatus::ToOpenPr),
+    ] {
+        let task = hub.task(id, None).unwrap();
+        assert_eq!(task.status, status);
+        assert_eq!(task.pr_url, None);
+        assert_eq!(task.pipeline_status, jgt_core::PipelineStatus::Unknown);
+        assert!(task.repository_prs.is_empty());
+    }
+    assert_eq!(
+        hub.task_events("t1", None).unwrap()[0].body,
+        "keep this note"
+    );
+    drop(hub);
+
+    let hub = hub_with(Db::open(&path).unwrap(), Config::default());
+    assert_eq!(hub.tasks("/w", false).unwrap().len(), 3);
+    assert_eq!(
+        hub.task("t1", None).unwrap().status,
+        jgt_core::TaskStatus::ToCommit
+    );
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn schema_13_upgrades_repository_metadata_without_changing_legacy_pr() {
+    let dir = std::env::temp_dir().join(format!("jgt-upgrade14-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("hub.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(crate::db::SCHEMA).unwrap();
+        conn.execute_batch(crate::db::TASKS_SCHEMA).unwrap();
+        conn.execute_batch("ALTER TABLE tasks ADD COLUMN pr_url TEXT; ALTER TABLE tasks ADD COLUMN pipeline_status TEXT NOT NULL DEFAULT 'unknown';").unwrap();
+        conn.execute("INSERT INTO tasks (id, workspace, number, title, status, position, created_at, updated_at, pr_url, pipeline_status) VALUES ('t1', '/w', 1, 'old card', 'to_merge', 0, 1, 1, 'https://example.test/pull/1', 'passed')", []).unwrap();
+        conn.pragma_update(None, "user_version", 13).unwrap();
+    }
+    let hub = hub_with(Db::open(&path).unwrap(), Config::default());
+    let task = hub.task("t1", None).unwrap();
+    assert!(task.repository_prs.is_empty());
+    assert_eq!(task.pr_url.as_deref(), Some("https://example.test/pull/1"));
+    assert_eq!(task.pipeline_status, jgt_core::PipelineStatus::Passed);
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn schema_11_partial_display_metadata_upgrade_resumes() {
+    let dir = std::env::temp_dir().join(format!("jgt-upgrade12-partial-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("hub.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(crate::db::SCHEMA).unwrap();
+        conn.execute_batch(crate::db::TASKS_SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO tasks (id, workspace, number, title, status, position, created_at, updated_at)
+             VALUES ('t1', '/w', 1, 'old card', 'to_commit', 0, 1, 1)",
+            [],
+        )
+        .unwrap();
+        // Simulate a process stopping after the first added column but before the version bump.
+        conn.execute_batch("ALTER TABLE tasks ADD COLUMN pr_url TEXT")
+            .unwrap();
+        conn.pragma_update(None, "user_version", 11).unwrap();
+    }
+
+    let hub = hub_with(Db::open(&path).unwrap(), Config::default());
+    let task = hub.task("t1", None).unwrap();
+    assert_eq!(task.status, jgt_core::TaskStatus::ToCommit);
+    assert_eq!(task.pr_url, None);
+    assert_eq!(task.pipeline_status, jgt_core::PipelineStatus::Unknown);
+    drop(hub);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1320,11 +2066,16 @@ fn schema_9_to_merge_tasks_move_to_to_push_on_upgrade() {
 
 mod board {
     use super::*;
-    use jgt_core::{
-        Actor, Event, FindingCategory, ROUND_LIMIT, ReviewDecision, Session, Task, TaskEvent, TaskEventKind, TaskPriority, TaskStatus,
-        TestStatus, WaitingKind,
+    use crate::state::merge_verification::{
+        ExpectedPullRequest, HostingProvider, MergeVerificationError, MergeVerifier,
+        ObservedPullRequest, ProviderCommand, PullRequestVerification, TrustedRepository,
+        TrustedRepositoryResolver, ReviewedTree, cli_merge_verifier_for_test,
     };
     use TaskStatus::*;
+    use jgt_core::{
+        Actor, Event, FindingCategory, ROUND_LIMIT, ReviewDecision, Session, Task, TaskEvent,
+        TaskEventKind, TaskPriority, TaskStatus, TestStatus, WaitingKind,
+    };
 
     const WS: &str = "/tmp/jgt-board-test/app";
 
@@ -1361,7 +2112,9 @@ mod board {
     }
 
     fn as_session(s: &Session) -> ActorRequest {
-        ActorRequest::Session { session: s.id.clone() }
+        ActorRequest::Session {
+            session: s.id.clone(),
+        }
     }
 
     /// A hub with a Coordinator for `WS`, its coder and its reviewer.
@@ -1374,6 +2127,81 @@ mod board {
         ws: String,
     }
 
+    struct FakeMergeVerifier {
+        workspace: String,
+        repository: Result<Option<String>, MergeVerificationError>,
+        result: Result<Option<PullRequestVerification>, MergeVerificationError>,
+        requests: std::sync::Mutex<Vec<ExpectedPullRequest>>,
+        on_verify: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        tree: std::sync::Mutex<Option<ReviewedTree>>,
+    }
+
+    struct FakeRepositoryResolver {
+        workspace: String,
+        repository: TrustedRepository,
+    }
+
+    impl TrustedRepositoryResolver for FakeRepositoryResolver {
+        fn resolve(
+            &self,
+            workspace: &str,
+        ) -> Result<Option<TrustedRepository>, MergeVerificationError> {
+            if workspace == self.workspace {
+                Ok(Some(self.repository.clone()))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    impl FakeMergeVerifier {
+        fn new(
+            workspace: &str,
+            repository: Result<Option<String>, MergeVerificationError>,
+            result: Result<Option<PullRequestVerification>, MergeVerificationError>,
+        ) -> Self {
+            Self {
+                workspace: workspace.into(),
+                repository,
+                result,
+                requests: std::sync::Mutex::new(Vec::new()),
+                on_verify: std::sync::Mutex::new(None),
+                tree: std::sync::Mutex::new(None),
+            }
+        }
+    }
+
+    impl MergeVerifier for FakeMergeVerifier {
+        fn verify_tree(&self, _expected: &ExpectedPullRequest, tree: &ReviewedTree) -> Result<(), MergeVerificationError> {
+            if self.tree.lock().unwrap().as_ref() == Some(tree) { Ok(()) } else { Err(MergeVerificationError::ProviderError) }
+        }
+        fn trusted_repository(
+            &self,
+            workspace: &str,
+        ) -> Result<Option<TrustedRepository>, MergeVerificationError> {
+            if workspace != self.workspace {
+                return Ok(None);
+            }
+            let Some(repository) = self.repository.clone()? else {
+                return Ok(None);
+            };
+            TrustedRepository::new(HostingProvider::GitHub, "example.test", repository)
+                .map(Some)
+                .map_err(|_| MergeVerificationError::ProviderError)
+        }
+
+        fn verify(
+            &self,
+            expected: &ExpectedPullRequest,
+        ) -> Result<Option<PullRequestVerification>, MergeVerificationError> {
+            self.requests.lock().unwrap().push(expected.clone());
+            if let Some(on_verify) = self.on_verify.lock().unwrap().take() {
+                on_verify();
+            }
+            self.result.clone()
+        }
+    }
+
     fn team() -> Team {
         team_in(WS)
     }
@@ -1381,10 +2209,58 @@ mod board {
     /// A team whose workspace is `ws`.
     fn team_in(ws: &str) -> Team {
         let hub = hub();
+        team_for_hub(hub, ws)
+    }
+
+    fn team_with_verifier_in(
+        ws: &str,
+        data_dir: &std::path::Path,
+        db_path: &std::path::Path,
+        verifier: std::sync::Arc<dyn MergeVerifier>,
+    ) -> Team {
+        let mut config = Config::default();
+        config.notifications.enabled = false;
+        config.git.auto_commit = true;
+        config.git.auto_push = true;
+        config.git.auto_open_pr = true;
+        config.git.auto_merge_pr = true;
+        config.git.branch_pattern = "feature/{key}-{slug}".into();
+        let hub = Hub::with_data_dir_and_verifier_for_test(
+            Db::open(db_path).unwrap(),
+            config,
+            data_dir.to_path_buf(),
+            verifier,
+        );
+        team_for_hub(hub, ws)
+    }
+
+    fn team_with_host_verifier_in(
+        ws: &str,
+        data_dir: &std::path::Path,
+        db_path: &std::path::Path,
+    ) -> Team {
+        let mut config = Config::default();
+        config.notifications.enabled = false;
+        config.git.auto_commit = true;
+        config.git.auto_push = true;
+        config.git.auto_open_pr = true;
+        config.git.auto_merge_pr = true;
+        let hub = Hub::with_data_dir(Db::open(db_path).unwrap(), config, data_dir.to_path_buf());
+        team_for_hub(hub, ws)
+    }
+
+    fn team_for_hub(hub: SharedHub, ws: &str) -> Team {
         let coord = session(&hub, "coord", jgt_core::COORDINATOR, ws, None);
         let coder = session(&hub, "coder", "coder", ws, Some(&coord.id));
-        let reviewer = session(&hub, "reviewer", "reviewer", ws, Some(&coord.id));
-        Team { hub, coord, coder, reviewer, ws: ws.into() }
+        let reviewer = hub.db.session_by_external(Harness::ClaudeCode, "reviewer").unwrap()
+            .unwrap_or_else(|| session(&hub, "reviewer", "reviewer", ws, Some(&coord.id)));
+        Team {
+            hub,
+            coord,
+            coder,
+            reviewer,
+            ws: ws.into(),
+        }
     }
 
     fn temp_project(name: &str) -> std::path::PathBuf {
@@ -1399,6 +2275,111 @@ mod board {
             .team
             .set_team_type_in(test_data_dir(), std::path::Path::new(&team.ws), team_type)
             .unwrap();
+    }
+
+    fn set_team_type_at(team: &Team, data_dir: &std::path::Path, team_type: TeamType) {
+        Config::default()
+            .team
+            .set_team_type_in(data_dir, std::path::Path::new(&team.ws), team_type)
+            .unwrap();
+    }
+
+    fn provider_resolver(
+        workspace: &str,
+        provider: HostingProvider,
+        repository: &str,
+    ) -> std::sync::Arc<dyn TrustedRepositoryResolver> {
+        std::sync::Arc::new(FakeRepositoryResolver {
+            workspace: workspace.into(),
+            repository: TrustedRepository::new(provider, "example.test", repository).unwrap(),
+        })
+    }
+
+    fn recording_cli_verifier(
+        workspace: &str,
+        provider: HostingProvider,
+        repository: &str,
+        response: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+        commands: std::sync::Arc<std::sync::Mutex<Vec<ProviderCommand>>>,
+    ) -> std::sync::Arc<dyn MergeVerifier> {
+        cli_merge_verifier_for_test(
+            provider_resolver(workspace, provider, repository),
+            move |command| {
+                commands.lock().unwrap().push(command.clone());
+                response.lock().unwrap().clone()
+            },
+        )
+    }
+
+    fn synthetic_provider_response(
+        provider: HostingProvider,
+        repository: &str,
+        observed_repository: &str,
+        branch: &str,
+        observed_branch: &str,
+        merged: bool,
+    ) -> String {
+        match provider {
+            HostingProvider::GitHub => serde_json::json!({
+                "number": 42,
+                "state": if merged { "closed" } else { "open" },
+                "merged": merged,
+                "merged_at": if merged { serde_json::json!("2026-12-03T12:00:00Z") } else { serde_json::Value::Null },
+                "head": {
+                    "ref": observed_branch,
+                    "repo": { "full_name": observed_repository }
+                },
+                "base": { "repo": { "full_name": repository } }
+            })
+            .to_string(),
+            HostingProvider::GitLab => serde_json::json!({
+                "iid": 42,
+                "state": if merged { "merged" } else { "opened" },
+                "source_branch": observed_branch,
+                "source_project_id": 17,
+                "target_project_id": 17,
+                "references": { "full": format!("{observed_repository}!42") },
+                "source_project": { "path_with_namespace": observed_repository },
+                "target_project": { "path_with_namespace": observed_repository }
+            })
+            .to_string(),
+        }
+    }
+
+    fn expected_merge_identity(team: &Team, task: &Task) -> ExpectedPullRequest {
+        ExpectedPullRequest {
+            task_id: task.id.clone(),
+            task_updated_at: task.updated_at,
+            workspace: task.workspace.clone(),
+            provider: HostingProvider::GitHub,
+            hostname: "example.test".into(),
+            repository: "org/project".into(),
+            branch: team.hub.config().git.branch_name(&task.key, &task.title),
+            number: 42,
+        }
+    }
+
+    fn observed_merge(identity: &ExpectedPullRequest) -> ObservedPullRequest {
+        ObservedPullRequest {
+            number: Some(identity.number),
+            repository: Some(identity.repository.clone()),
+            head_branch: Some(identity.branch.clone()),
+            merged: Some(true),
+        }
+    }
+
+    fn task_in_to_merge(team: &Team, title: &str, include_pr_url: bool) -> Task {
+        let working = team.working(title);
+        let reviewed = team.pass(&working, ReviewDecision::Approved, vec![]);
+        let mut task = team.mv_full(&reviewed, Done).unwrap().task;
+        assert_eq!(task.status, ToMerge);
+        if include_pr_url {
+            let mut patch = PatchTaskRequest::new(team.coordinator());
+            patch.pr_url = Some(Some("https://example.test/org/project/pull/42".into()));
+            patch.pipeline_status = Some(jgt_core::PipelineStatus::Failed);
+            task = team.hub.patch_task(&task.id, None, &patch).unwrap();
+        }
+        task
     }
 
     fn finding(critical: Option<bool>, category: Option<FindingCategory>) -> FindingInput {
@@ -1422,15 +2403,24 @@ mod board {
 
     /// A high finding: not critical, but it starts the fix round (PRD E3, Q13).
     fn high() -> FindingInput {
-        FindingInput { severity: Some("high".into()), ..finding(Some(false), Some(FindingCategory::Behavior)) }
+        FindingInput {
+            severity: Some("high".into()),
+            ..finding(Some(false), Some(FindingCategory::Behavior))
+        }
     }
 
     fn medium_finding() -> FindingInput {
-        FindingInput { severity: Some("medium".into()), ..finding(Some(false), None) }
+        FindingInput {
+            severity: Some("medium".into()),
+            ..finding(Some(false), None)
+        }
     }
 
     fn low_finding() -> FindingInput {
-        FindingInput { severity: Some("low".into()), ..finding(Some(false), None) }
+        FindingInput {
+            severity: Some("low".into()),
+            ..finding(Some(false), None)
+        }
     }
 
     fn conflict<T: std::fmt::Debug>(r: Result<T, HubError>) -> String {
@@ -1441,11 +2431,17 @@ mod board {
     }
 
     fn forbidden<T: std::fmt::Debug>(r: Result<T, HubError>) {
-        assert!(matches!(r, Err(HubError::Forbidden(_))), "expected 403, got {r:?}");
+        assert!(
+            matches!(r, Err(HubError::Forbidden(_))),
+            "expected 403, got {r:?}"
+        );
     }
 
     fn bad_request<T: std::fmt::Debug>(r: Result<T, HubError>) {
-        assert!(matches!(r, Err(HubError::BadRequest(_))), "expected 400, got {r:?}");
+        assert!(
+            matches!(r, Err(HubError::BadRequest(_))),
+            "expected 400, got {r:?}"
+        );
     }
 
     impl Team {
@@ -1453,7 +2449,12 @@ mod board {
             as_session(&self.coord)
         }
 
-        fn create(&self, actor: ActorRequest, title: &str, status: Option<TaskStatus>) -> Result<Task, HubError> {
+        fn create(
+            &self,
+            actor: ActorRequest,
+            title: &str,
+            status: Option<TaskStatus>,
+        ) -> Result<Task, HubError> {
             self.hub.create_task(&CreateTaskRequest {
                 actor,
                 workspace: self.ws.clone(),
@@ -1482,7 +2483,16 @@ mod board {
 
         fn move_as(&self, actor: ActorRequest, t: &Task, to: TaskStatus) -> Result<Task, HubError> {
             self.hub
-                .move_task(&t.id, None, &MoveTaskRequest { actor, to, position: None, reason: None })
+                .move_task(
+                    &t.id,
+                    None,
+                    &MoveTaskRequest {
+                        actor,
+                        to,
+                        position: None,
+                        reason: None,
+                    },
+                )
                 .map(|r| r.task)
         }
 
@@ -1491,21 +2501,34 @@ mod board {
         }
 
         fn mv_full(&self, t: &Task, to: TaskStatus) -> Result<MoveResponse, HubError> {
-            self.hub.move_task(&t.id, None, &MoveTaskRequest {
+            self.hub.move_task(
+                &t.id,
+                None,
+                &MoveTaskRequest {
                 actor: self.coordinator(),
                 to,
                 position: None,
                 reason: None,
-            })
+                },
+            )
         }
 
-        fn mv_with_reason(&self, t: &Task, to: TaskStatus, reason: &str) -> Result<MoveResponse, HubError> {
-            self.hub.move_task(&t.id, None, &MoveTaskRequest {
+        fn mv_with_reason(
+            &self,
+            t: &Task,
+            to: TaskStatus,
+            reason: &str,
+        ) -> Result<MoveResponse, HubError> {
+            self.hub.move_task(
+                &t.id,
+                None,
+                &MoveTaskRequest {
                 actor: self.coordinator(),
                 to,
                 position: None,
                 reason: Some(reason.into()),
-            })
+                },
+            )
         }
 
         fn user_move(&self, t: &Task, to: TaskStatus) -> Task {
@@ -1513,16 +2536,26 @@ mod board {
         }
 
         fn user_mv_full(&self, t: &Task, to: TaskStatus) -> Result<MoveResponse, HubError> {
-            self.hub.move_task(&t.id, None, &MoveTaskRequest {
+            self.hub.move_task(
+                &t.id,
+                None,
+                &MoveTaskRequest {
                 actor: ActorRequest::User,
                 to,
                 position: None,
                 reason: None,
-            })
+                },
+            )
         }
 
         /// The `[git]` switches, in the order of their steps.
-        fn set_git_switches(&self, auto_commit: bool, auto_push: bool, auto_open_pr: bool, auto_merge_pr: bool) {
+        fn set_git_switches(
+            &self,
+            auto_commit: bool,
+            auto_push: bool,
+            auto_open_pr: bool,
+            auto_merge_pr: bool,
+        ) {
             let mut config = self.hub.config();
             config.git.auto_commit = auto_commit;
             config.git.auto_push = auto_push;
@@ -1532,7 +2565,10 @@ mod board {
         }
 
         fn test(&self, t: &Task, status: TestStatus) -> Result<Task, HubError> {
-            self.hub.record_results(&t.id, None, &ResultRequest {
+            self.hub.record_results(
+                &t.id,
+                None,
+                &ResultRequest {
                 actor: self.coordinator(),
                 test: Some(TestResultInput {
                     status,
@@ -1541,15 +2577,45 @@ mod board {
                     failures: vec![],
                 }),
                 review: None,
-            })
+                },
+            )
         }
 
-        fn review(&self, t: &Task, decision: ReviewDecision, findings: Vec<FindingInput>) -> Result<Task, HubError> {
-            self.hub.record_results(&t.id, None, &ResultRequest {
+        fn review(
+            &self,
+            t: &Task,
+            decision: ReviewDecision,
+            findings: Vec<FindingInput>,
+        ) -> Result<Task, HubError> {
+            let reviewer = if self.hub.config().team.team_type_in(self.hub.data_dir(), std::path::Path::new(&self.ws))
+                == TeamType::Independent {
+                let ext = ulid::Ulid::generate().to_string();
+                let project = std::path::Path::new(&self.ws);
+                let (token, launch) = jgt_core::sandbox_token::issue_launch(self.hub.data_dir(), project,
+                    Some("reviewer"), Some(&self.coord.id), Some(&ext), false).unwrap();
+                let round = self.get(t).review_rounds + 1;
+                self.hub.db.board(|b| b.reserve_worker(&launch, Some(&t.id), Some(round)))?;
+                let token = jgt_core::sandbox_token::worker_credential(self.hub.data_dir(), &token, Harness::ClaudeCode).unwrap();
+                let mut req = super::register_req(&ext, project, Some("reviewer"), Some(token));
+                req.parent = Some(self.coord.id.clone());
+                self.hub.register(&req)?
+            } else {
+                self.reviewer.clone()
+            };
+            self.hub.record_results(
+                &t.id,
+                None,
+                &ResultRequest {
                 actor: self.coordinator(),
                 test: None,
-                review: Some(ReviewResultInput { decision, worker: self.reviewer.id.clone(), findings }),
-            })
+                    review: Some(ReviewResultInput {
+                scope: None,
+                        decision,
+                        worker: reviewer.id,
+                        findings,
+                    }),
+                },
+            )
         }
 
         /// From Working: a green test, then the review.
@@ -1585,12 +2651,26 @@ mod board {
                 parent_id: None,
             })
             .unwrap();
-        assert_eq!((other.key.as_str(), other.workspace.as_str()), ("JGT-1", "/tmp/jgt-board-test/other"));
-        t.hub.delete_task(&two.id, None, &ActorRequest::User).unwrap();
+        assert_eq!(
+            (other.key.as_str(), other.workspace.as_str()),
+            ("JGT-1", "/tmp/jgt-board-test/other")
+        );
+        t.hub
+            .delete_task(&two.id, None, &ActorRequest::User)
+            .unwrap();
         let three = t.create(ActorRequest::User, "three", None).unwrap();
-        assert_eq!(three.key, "JGT-3", "a deleted key is never handed out again");
-        assert_eq!(t.hub.task("jgt-3", Some(&format!("{WS}/"))).unwrap().id, three.id);
-        assert!(matches!(t.hub.task("JGT-2", Some(WS)), Err(HubError::NotFound(_))));
+        assert_eq!(
+            three.key, "JGT-3",
+            "a deleted key is never handed out again"
+        );
+        assert_eq!(
+            t.hub.task("jgt-3", Some(&format!("{WS}/"))).unwrap().id,
+            three.id
+        );
+        assert!(matches!(
+            t.hub.task("JGT-2", Some(WS)),
+            Err(HubError::NotFound(_))
+        ));
     }
 
     #[test]
@@ -1600,13 +2680,22 @@ mod board {
         let b = t.create(ActorRequest::User, "b", Some(OnQueue)).unwrap();
         let c = t.create(ActorRequest::User, "c", None).unwrap();
         let d = t.create(ActorRequest::User, "d", Some(OnQueue)).unwrap();
-        let order: Vec<_> = t.hub.tasks(WS, false).unwrap().into_iter().map(|x| (x.title, x.status, x.position)).collect();
-        assert_eq!(order, [
+        let order: Vec<_> = t
+            .hub
+            .tasks(WS, false)
+            .unwrap()
+            .into_iter()
+            .map(|x| (x.title, x.status, x.position))
+            .collect();
+        assert_eq!(
+            order,
+            [
             ("c".to_string(), Backlog, 0),
             ("a".to_string(), Backlog, 1),
             ("d".to_string(), OnQueue, 0),
             ("b".to_string(), OnQueue, 1),
-        ]);
+            ]
+        );
         let _ = (a, b, c, d);
     }
 
@@ -1620,7 +2709,9 @@ mod board {
         .into_iter()
         .enumerate()
         {
-            let task = t.create(ActorRequest::User, &format!("card-{index}"), None).unwrap();
+            let task = t
+                .create(ActorRequest::User, &format!("card-{index}"), None)
+                .unwrap();
             if status != Backlog {
                 t.user_move(&task, status);
             }
@@ -1629,23 +2720,38 @@ mod board {
         let coordinator = t.hub.actor(&t.coordinator(), &t.ws).unwrap();
         let worker = t
             .hub
-            .actor(&ActorRequest::Session { session: t.coder.id.clone() }, &t.ws)
+            .actor(
+                &ActorRequest::Session {
+                    session: t.coder.id.clone(),
+                },
+                &t.ws,
+            )
             .unwrap();
 
         set_team_type(&t, TeamType::Independent);
         assert_eq!(t.hub.tasks(&t.ws, true).unwrap(), before);
-        assert_eq!(t.hub.tasks_for_actor(&t.ws, true, &Actor::User).unwrap(), before);
+        assert_eq!(
+            t.hub.tasks_for_actor(&t.ws, true, &Actor::User).unwrap(),
+            before
+        );
         for actor in [&coordinator, &worker] {
             let listed = t.hub.tasks_for_actor(&t.ws, true, actor).unwrap();
             assert_eq!(listed.len(), 7);
             assert!(listed.iter().any(|task| task.status == ToMerge));
             assert!(listed.iter().any(|task| task.status == Done));
-            assert!(listed.iter().all(|task| !matches!(task.status, ToCommit | ToPush | ToOpenPr)));
+            assert!(
+                listed
+                    .iter()
+                    .all(|task| !matches!(task.status, ToCommit | ToPush | ToOpenPr))
+            );
         }
 
         set_team_type(&t, TeamType::Default);
         assert_eq!(t.hub.tasks(&t.ws, true).unwrap(), before);
-        assert_eq!(t.hub.tasks_for_actor(&t.ws, true, &coordinator).unwrap(), before);
+        assert_eq!(
+            t.hub.tasks_for_actor(&t.ws, true, &coordinator).unwrap(),
+            before
+        );
         let _ = std::fs::remove_dir_all(&folder);
     }
 
@@ -1664,13 +2770,22 @@ mod board {
         assert_eq!(t.get(&second).position, 1);
         assert_eq!(t.get(&first).position, 2);
 
-        let backlog: Vec<(String, i64)> =
-            t.hub.tasks(WS, false).unwrap().into_iter().filter(|x| x.status == Backlog).map(|x| (x.title, x.position)).collect();
-        assert_eq!(backlog, [
+        let backlog: Vec<(String, i64)> = t
+            .hub
+            .tasks(WS, false)
+            .unwrap()
+            .into_iter()
+            .filter(|x| x.status == Backlog)
+            .map(|x| (x.title, x.position))
+            .collect();
+        assert_eq!(
+            backlog,
+            [
             ("third".to_string(), 0),
             ("second".to_string(), 1),
             ("first".to_string(), 2),
-        ]);
+            ]
+        );
     }
 
     #[test]
@@ -1681,16 +2796,43 @@ mod board {
         let c = t.create(ActorRequest::User, "c", Some(OnQueue)).unwrap();
         // Into On Queue, before c.
         t.hub
-            .move_task(&a.id, None, &MoveTaskRequest { actor: ActorRequest::User, to: OnQueue, position: Some(0), reason: None })
+            .move_task(
+                &a.id,
+                None,
+                &MoveTaskRequest {
+                    actor: ActorRequest::User,
+                    to: OnQueue,
+                    position: Some(0),
+                    reason: None,
+                },
+            )
             .unwrap();
         // Reorder inside On Queue: c to the top.
         t.hub
-            .move_task(&c.id, None, &MoveTaskRequest { actor: ActorRequest::User, to: OnQueue, position: Some(0), reason: None })
+            .move_task(
+                &c.id,
+                None,
+                &MoveTaskRequest {
+                    actor: ActorRequest::User,
+                    to: OnQueue,
+                    position: Some(0),
+                    reason: None,
+                },
+            )
             .unwrap();
         let titles = |status| -> Vec<(String, i64)> {
-            t.hub.tasks(WS, false).unwrap().into_iter().filter(|x| x.status == status).map(|x| (x.title, x.position)).collect()
+            t.hub
+                .tasks(WS, false)
+                .unwrap()
+                .into_iter()
+                .filter(|x| x.status == status)
+                .map(|x| (x.title, x.position))
+                .collect()
         };
-        assert_eq!(titles(OnQueue), [("c".to_string(), 0), ("a".to_string(), 1)]);
+        assert_eq!(
+            titles(OnQueue),
+            [("c".to_string(), 0), ("a".to_string(), 1)]
+        );
         assert_eq!(titles(Backlog), [("b".to_string(), 0)]);
         let _ = b;
     }
@@ -1698,12 +2840,23 @@ mod board {
     #[test]
     fn leaving_a_column_keeps_its_positions_contiguous() {
         let t = team();
-        let [a, b, c, d, e] = ["a", "b", "c", "d", "e"].map(|x| t.create(ActorRequest::User, x, None).unwrap());
+        let [a, b, c, d, e] =
+            ["a", "b", "c", "d", "e"].map(|x| t.create(ActorRequest::User, x, None).unwrap());
         let column = |status| -> Vec<(String, i64)> {
-            t.hub.tasks(WS, false).unwrap().into_iter().filter(|x| x.status == status).map(|x| (x.title, x.position)).collect()
+            t.hub
+                .tasks(WS, false)
+                .unwrap()
+                .into_iter()
+                .filter(|x| x.status == status)
+                .map(|x| (x.title, x.position))
+                .collect()
         };
         let expect = |titles: &[&str]| -> Vec<(String, i64)> {
-            titles.iter().enumerate().map(|(i, x)| (x.to_string(), i as i64)).collect()
+            titles
+                .iter()
+                .enumerate()
+                .map(|(i, x)| (x.to_string(), i as i64))
+                .collect()
         };
         // A move out of Backlog.
         t.user_move(&b, OnQueue);
@@ -1717,9 +2870,23 @@ mod board {
         t.hub.delete_task(&a.id, None, &ActorRequest::User).unwrap();
         assert_eq!(column(Backlog), expect(&["e", "d", "c"]));
         // Archived tasks take no position: new tasks and moves number the others from 0.
-        t.hub.db.board::<_, rusqlite::Error>(|bd| bd.set_columns(&d.id, &[("archived", &true as &dyn rusqlite::ToSql)])).unwrap();
         t.hub
-            .move_task(&e.id, None, &MoveTaskRequest { actor: ActorRequest::User, to: Backlog, position: Some(0), reason: None })
+            .db
+            .board::<_, rusqlite::Error>(|bd| {
+                bd.set_columns(&d.id, &[("archived", &true as &dyn rusqlite::ToSql)])
+            })
+            .unwrap();
+        t.hub
+            .move_task(
+                &e.id,
+                None,
+                &MoveTaskRequest {
+                    actor: ActorRequest::User,
+                    to: Backlog,
+                    position: Some(0),
+                    reason: None,
+                },
+            )
             .unwrap();
         assert_eq!(column(Backlog), expect(&["e", "c"]));
         t.user_move(&e, OnQueue);
@@ -1751,9 +2918,164 @@ mod board {
 
         let mut req = PatchTaskRequest::new(ActorRequest::User);
         req.description = Some("my new words".into());
-        assert_eq!(t.hub.patch_task(&task.id, None, &req).unwrap().description, "my new words");
+        assert_eq!(
+            t.hub.patch_task(&task.id, None, &req).unwrap().description,
+            "my new words"
+        );
         let kinds: Vec<_> = t.events(&task).iter().map(|e| e.kind).collect();
-        assert_eq!(kinds, [TaskEventKind::Created, TaskEventKind::Details, TaskEventKind::Link, TaskEventKind::Edited]);
+        assert_eq!(
+            kinds,
+            [
+                TaskEventKind::Created,
+                TaskEventKind::Details,
+                TaskEventKind::Link,
+                TaskEventKind::Edited
+            ]
+        );
+    }
+
+    #[test]
+    fn only_the_coordinator_can_set_or_clear_pr_display_metadata() {
+        let t = team();
+        let created = t
+            .create(ActorRequest::User, "display metadata", None)
+            .unwrap();
+        assert_eq!(created.pipeline_status, jgt_core::PipelineStatus::Unknown);
+
+        let mut user_req = PatchTaskRequest::new(ActorRequest::User);
+        user_req.pr_url = Some(Some("https://example.test/pull/42".into()));
+        user_req.pipeline_status = Some(jgt_core::PipelineStatus::Pending);
+        forbidden(t.hub.patch_task(&created.id, None, &user_req));
+
+        let mut worker_req = PatchTaskRequest::new(as_session(&t.coder));
+        worker_req.pr_url = Some(None);
+        forbidden(t.hub.patch_task(&created.id, None, &worker_req));
+
+        let mut coordinator_req = PatchTaskRequest::new(t.coordinator());
+        coordinator_req.pr_url = Some(Some("https://example.test/pull/42".into()));
+        coordinator_req.pipeline_status = Some(jgt_core::PipelineStatus::Pending);
+        let task = t
+            .hub
+            .patch_task(&created.id, None, &coordinator_req)
+            .unwrap();
+        assert_eq!(task.status, created.status);
+        assert_eq!(task.pr_url.as_deref(), Some("https://example.test/pull/42"));
+        assert_eq!(task.pipeline_status, jgt_core::PipelineStatus::Pending);
+
+        let mut omitted_req = PatchTaskRequest::new(t.coordinator());
+        omitted_req.details = Some("keep metadata".into());
+        let task = t.hub.patch_task(&created.id, None, &omitted_req).unwrap();
+        assert_eq!(task.pr_url.as_deref(), Some("https://example.test/pull/42"));
+        assert_eq!(task.pipeline_status, jgt_core::PipelineStatus::Pending);
+
+        let mut bad_url_req = PatchTaskRequest::new(t.coordinator());
+        bad_url_req.pr_url = Some(Some("javascript:alert(1)".into()));
+        bad_request(t.hub.patch_task(&created.id, None, &bad_url_req));
+
+        let mut clear_req = PatchTaskRequest::new(t.coordinator());
+        clear_req.pr_url = Some(None);
+        clear_req.pipeline_status = Some(jgt_core::PipelineStatus::Unknown);
+        let task = t.hub.patch_task(&created.id, None, &clear_req).unwrap();
+        assert_eq!(task.status, created.status);
+        assert_eq!(task.pr_url, None);
+        assert_eq!(task.pipeline_status, jgt_core::PipelineStatus::Unknown);
+        let events = t.events(&task);
+        assert_eq!(
+            events.iter().map(|event| event.kind).collect::<Vec<_>>(),
+            [
+                TaskEventKind::Created,
+                TaskEventKind::Link,
+                TaskEventKind::Details,
+                TaskEventKind::Link
+            ]
+        );
+        assert!(events.last().unwrap().meta["pr_url"].is_null());
+        assert_eq!(events.last().unwrap().meta["pipeline_status"], "unknown");
+    }
+
+    #[test]
+    fn pr_display_metadata_persists_after_hub_restart() {
+        let dir = temp_project("pr-display-restart");
+        let path = dir.join("hub.db");
+        let hub = hub_with(Db::open(&path).unwrap(), Config::default());
+        let coord = session(&hub, "pr-display-coord", jgt_core::COORDINATOR, WS, None);
+        let task = hub
+            .create_task(&CreateTaskRequest {
+                actor: ActorRequest::User,
+                workspace: WS.into(),
+                title: "persist display data".into(),
+                description: "original description".into(),
+                priority: None,
+                status: None,
+                parent_id: None,
+            })
+            .unwrap();
+        let mut req = PatchTaskRequest::new(as_session(&coord));
+        req.pr_url = Some(Some("https://example.test/pull/314".into()));
+        req.pipeline_status = Some(jgt_core::PipelineStatus::Failed);
+        req.repository_prs = Some(
+            [
+                ("api".into(), jgt_core::RepositoryPrMetadata {
+                    pr_url: Some("https://example.test/api/pull/1".into()),
+                    pipeline_status: jgt_core::PipelineStatus::Passed,
+                }),
+                ("web".into(), jgt_core::RepositoryPrMetadata {
+                    pr_url: None,
+                    pipeline_status: jgt_core::PipelineStatus::Pending,
+                }),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        req.details = Some("existing details".into());
+        let task = hub.patch_task(&task.id, None, &req).unwrap();
+        drop(hub);
+
+        let hub = hub_with(Db::open(&path).unwrap(), Config::default());
+        let reopened = hub.task(&task.id, None).unwrap();
+        assert_eq!(
+            reopened.pr_url.as_deref(),
+            Some("https://example.test/pull/314")
+        );
+        assert_eq!(reopened.pipeline_status, jgt_core::PipelineStatus::Failed);
+        assert_eq!(reopened.repository_prs, task.repository_prs);
+        assert_eq!(reopened.description, "original description");
+        assert_eq!(reopened.details.as_deref(), Some("existing details"));
+        assert_eq!(reopened.status, task.status);
+        drop(hub);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repository_pr_metadata_validates_permissions_values_and_clearing() {
+        let t = team();
+        let task = t
+            .create(ActorRequest::User, "repository metadata", None)
+            .unwrap();
+        let metadata = jgt_core::RepositoryPrMetadata {
+            pr_url: Some("https://example.test/api/pull/1".into()),
+            pipeline_status: jgt_core::PipelineStatus::Passed,
+        };
+        let mut req = PatchTaskRequest::new(ActorRequest::User);
+        req.repository_prs = Some([("api".into(), metadata.clone())].into_iter().collect());
+        forbidden(t.hub.patch_task(&task.id, None, &req));
+        req.actor = t.coordinator();
+        for key in ["", ".", "..", "../api", "api\\web", " api", "api\n"] {
+            req.repository_prs = Some([(key.into(), metadata.clone())].into_iter().collect());
+            bad_request(t.hub.patch_task(&task.id, None, &req));
+        }
+        let mut invalid = metadata.clone();
+        invalid.pr_url = Some("javascript:alert(1)".into());
+        req.repository_prs = Some([("api".into(), invalid)].into_iter().collect());
+        bad_request(t.hub.patch_task(&task.id, None, &req));
+        req.repository_prs = Some([("api".into(), metadata)].into_iter().collect());
+        assert_eq!(t.hub.patch_task(&task.id, None, &req).unwrap().repository_prs.len(), 1);
+        req.repository_prs = Some(Default::default());
+        assert!(t.hub.patch_task(&task.id, None, &req).unwrap().repository_prs.is_empty());
+        assert!(serde_json::from_value::<jgt_core::RepositoryPrMetadata>(
+            serde_json::json!({"pipeline_status": "invalid"})
+        )
+        .is_err());
     }
 
     #[test]
@@ -1767,21 +3089,29 @@ mod board {
         forbidden(t.hub.patch_task(&task.id, None, &req));
         forbidden(t.move_as(w.clone(), &task, Working));
         forbidden(t.hub.delete_task(&task.id, None, &w));
-        forbidden(t.hub.add_task_event(&task.id, None, &TaskEventRequest {
+        forbidden(t.hub.add_task_event(
+            &task.id,
+            None,
+            &TaskEventRequest {
             actor: w.clone(),
             kind: TaskEventKind::Comment,
             body: "hi".into(),
             meta: serde_json::Value::Null,
-        }));
+            },
+        ));
         // Reading is fine, and so is reporting its own start.
         assert_eq!(t.hub.task(&task.key, Some(WS)).unwrap().id, task.id);
         t.hub
-            .add_task_event(&task.id, None, &TaskEventRequest {
+            .add_task_event(
+                &task.id,
+                None,
+                &TaskEventRequest {
                 actor: w,
                 kind: TaskEventKind::WorkerStarted,
                 body: String::new(),
                 meta: serde_json::json!({ "worker": "coder" }),
-            })
+                },
+            )
             .unwrap();
         assert_eq!(t.get(&task).current_worker.as_deref(), Some("coder"));
         // Only the user deletes.
@@ -1803,7 +3133,10 @@ mod board {
                 meta: serde_json::json!({ "worker": git_coder.id.clone(), "skill": "git-coder" }),
             })
             .unwrap();
-        assert_eq!(t.get(&task).current_worker.as_deref(), Some(git_coder.id.as_str()));
+        assert_eq!(
+            t.get(&task).current_worker.as_deref(),
+            Some(git_coder.id.as_str())
+        );
 
         // It is a worker, not a second Coordinator: it reads the Board but cannot change it.
         assert!(git_coder.is_worker());
@@ -1826,7 +3159,13 @@ mod board {
     #[test]
     fn only_the_workspace_coordinator_acts_as_coordinator() {
         let t = team();
-        let elsewhere = session(&t.hub, "coord2", jgt_core::COORDINATOR, "/tmp/jgt-board-test/other", None);
+        let elsewhere = session(
+            &t.hub,
+            "coord2",
+            jgt_core::COORDINATOR,
+            "/tmp/jgt-board-test/other",
+            None,
+        );
         forbidden(t.create(as_session(&elsewhere), "x", None));
 
         let no_role = t
@@ -1868,7 +3207,13 @@ mod board {
         };
         hub.create_task(&req).unwrap();
         // Coordinator without trailing slash matching workspace with trailing slash.
-        let coord2 = session(&hub, "c2", jgt_core::COORDINATOR, "/tmp/jgt-board-test/no-slash", None);
+        let coord2 = session(
+            &hub,
+            "c2",
+            jgt_core::COORDINATOR,
+            "/tmp/jgt-board-test/no-slash",
+            None,
+        );
         let req2 = CreateTaskRequest {
             actor: as_session(&coord2),
             workspace: "/tmp/jgt-board-test/no-slash/".into(),
@@ -1879,10 +3224,31 @@ mod board {
             parent_id: None,
         };
         hub.create_task(&req2).unwrap();
-        assert_eq!(hub.db.current_coordinator("/tmp/jgt-board-test/no-slash/").unwrap().unwrap().id, coord2.id);
-        assert_eq!(hub.db.current_coordinator("/tmp/jgt-board-test/no-slash").unwrap().unwrap().id, coord2.id);
+        assert_eq!(
+            hub.db
+                .current_coordinator("/tmp/jgt-board-test/no-slash/")
+                .unwrap()
+                .unwrap()
+                .id,
+            coord2.id
+        );
+        assert_eq!(
+            hub.db
+                .current_coordinator("/tmp/jgt-board-test/no-slash")
+                .unwrap()
+                .unwrap()
+                .id,
+            coord2.id
+        );
         // Retired (ended) Coordinators are refused.
-        hub.end(&coord.id, &EndRequest { reason: format!("{}: reset", jgt_core::RETIRED), gone: true }).unwrap();
+        hub.end(
+            &coord.id,
+            &EndRequest {
+                reason: format!("{}: reset", jgt_core::RETIRED),
+                gone: true,
+            },
+        )
+        .unwrap();
         forbidden(hub.create_task(&req));
     }
 
@@ -1892,7 +3258,12 @@ mod board {
         forbidden(t.create(t.coordinator(), "queued", Some(OnQueue)));
         let task = t.create(t.coordinator(), "from the planner", None).unwrap();
         assert_eq!(task.status, Backlog);
-        assert_eq!(t.events(&task)[0].actor, Actor::Coordinator { session: t.coord.id.clone() });
+        assert_eq!(
+            t.events(&task)[0].actor,
+            Actor::Coordinator {
+                session: t.coord.id.clone()
+            }
+        );
         bad_request(t.create(ActorRequest::User, "straight to work", Some(Working)));
     }
 
@@ -1925,7 +3296,9 @@ mod board {
         let sub = subtask(&big);
         assert_eq!(t.mv(&sub, OnQueue).unwrap().status, OnQueue);
         // A parent created straight into On Queue by the user counts too.
-        let queued = t.create(ActorRequest::User, "queued at once", Some(OnQueue)).unwrap();
+        let queued = t
+            .create(ActorRequest::User, "queued at once", Some(OnQueue))
+            .unwrap();
         let sub = subtask(&queued);
         t.mv(&sub, OnQueue).unwrap();
     }
@@ -1981,7 +3354,11 @@ mod board {
         assert!(conflict(t.mv(&task, Working)).contains("no automatic fix round"));
         let back = t.user_move(&task, Working);
         assert_eq!(back.review_rounds, 1, "user move starts fix round");
-        assert_eq!(back.test_result.map(|r| r.status), Some(TestStatus::Fail), "the coder sees the failures");
+        assert_eq!(
+            back.test_result.map(|r| r.status),
+            Some(TestStatus::Fail),
+            "the coder sees the failures"
+        );
         let task = t.mv(&task, Testing).unwrap();
         assert_eq!(task.test_result, None, "a new pass starts without a test");
         // Red again: still no automatic fix, the user decides.
@@ -2003,18 +3380,28 @@ mod board {
         // No review yet.
         assert!(conflict(t.mv(&task, Done)).contains("K6"));
         // Changes requested in round 1.
-        t.review(&task, ReviewDecision::Changes, vec![high()]).unwrap();
+        t.review(&task, ReviewDecision::Changes, vec![high()])
+            .unwrap();
         assert!(conflict(t.mv(&task, Done)).contains("the reviewer requested changes"));
         assert!(conflict(t.mv(&task, Working)).contains("no automatic fix round"));
         let task = t.user_move(&task, Working);
         assert_eq!(task.review_rounds, 1);
-        assert_eq!(task.test_result, None, "the green test of the old pass is gone");
+        assert_eq!(
+            task.test_result, None,
+            "the green test of the old pass is gone"
+        );
         t.mv(&task, Testing).unwrap();
         t.mv(&task, Working).unwrap_err();
         t.test(&task, TestStatus::Pass).unwrap();
         let task = t.mv(&task, Review).unwrap();
         assert_eq!(task.review_result, None, "the old review is gone");
-        let task = t.review(&task, ReviewDecision::Approved, vec![minor()]).unwrap();
+        let history = t.get(&task).review_history;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].decision, ReviewDecision::Changes);
+        assert_eq!(history[0].findings.len(), 1);
+        let task = t
+            .review(&task, ReviewDecision::Approved, vec![minor()])
+            .unwrap();
         assert_eq!(task.review_result.as_ref().map(|r| r.round), Some(2));
         // Approved at round 2 is accepted directly.
         let done = t.mv(&task, Done).unwrap();
@@ -2032,9 +3419,22 @@ mod board {
         let task = t.working("feature");
         let task = t.pass(&task, ReviewDecision::Approved, vec![minor()]);
         t.mv(&task, Done).unwrap();
-        let follow = t.hub.tasks(WS, false).unwrap().into_iter().find(|x| x.id != task.id).unwrap();
-        assert_eq!((follow.status, follow.parent_id.as_deref()), (Backlog, Some(task.id.as_str())));
-        assert!(follow.description.contains("review round 1"), "{}", follow.description);
+        let follow = t
+            .hub
+            .tasks(WS, false)
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id != task.id)
+            .unwrap();
+        assert_eq!(
+            (follow.status, follow.parent_id.as_deref()),
+            (Backlog, Some(task.id.as_str()))
+        );
+        assert!(
+            follow.description.contains("review round 1"),
+            "{}",
+            follow.description
+        );
         assert!(follow.description.contains("a problem — fix it"));
         // A clean approval leaves none.
         let clean = t.working("clean");
@@ -2053,19 +3453,40 @@ mod board {
         let mut stale = t.get(&task);
         stale.details = Some("plan".into());
         let moved = t.user_move(&task, Working);
-        assert_eq!((moved.review_rounds, moved.test_result.is_none()), (1, true));
-        t.hub.db.board::<_, rusqlite::Error>(|b| b.set_columns(&stale.id, &[("details", &stale.details)])).unwrap();
+        assert_eq!(
+            (moved.review_rounds, moved.test_result.is_none()),
+            (1, true)
+        );
+        t.hub
+            .db
+            .board::<_, rusqlite::Error>(|b| {
+                b.set_columns(&stale.id, &[("details", &stale.details)])
+            })
+            .unwrap();
         let task = t.get(&task);
         assert_eq!(task.details.as_deref(), Some("plan"));
-        assert_eq!((task.review_rounds, task.test_result.is_none(), task.status), (1, true, Working));
+        assert_eq!(
+            (task.review_rounds, task.test_result.is_none(), task.status),
+            (1, true, Working)
+        );
         assert_eq!(task.review_result, moved.review_result);
 
         let mut req = PatchTaskRequest::new(t.coordinator());
         req.details = Some("plan 2".into());
         req.run_id = Some("run".into());
         let task = t.hub.patch_task(&task.id, None, &req).unwrap();
-        assert_eq!((task.details.as_deref(), task.run_id.as_deref()), (Some("plan 2"), Some("run")));
-        assert_eq!((task.review_rounds, task.round_limit, task.test_result.is_none()), (1, 1, true));
+        assert_eq!(
+            (task.details.as_deref(), task.run_id.as_deref()),
+            (Some("plan 2"), Some("run"))
+        );
+        assert_eq!(
+            (
+                task.review_rounds,
+                task.round_limit,
+                task.test_result.is_none()
+            ),
+            (1, 1, true)
+        );
         assert_eq!(task.review_result, moved.review_result);
     }
 
@@ -2093,7 +3514,10 @@ mod board {
         t.mv(&task, Testing).unwrap();
         t.test(&task, TestStatus::Pass).unwrap();
         let task = t.mv(&task, Review).unwrap();
-        assert_eq!(task.test_result.as_ref().map(|r| r.status), Some(TestStatus::Pass));
+        assert_eq!(
+            task.test_result.as_ref().map(|r| r.status),
+            Some(TestStatus::Pass)
+        );
         let task = t.user_move(&task, Backlog);
         // The user sends it straight to Review: the old green test is not this pass's test.
         let review = t.user_move(&task, Review);
@@ -2126,12 +3550,53 @@ mod board {
             let moved = moved.unwrap().task;
             patched.unwrap();
             let task = t.get(&task);
-            assert_eq!((task.status, task.review_rounds, task.round_limit), (Working, 1, 1));
+            assert_eq!(
+                (task.status, task.review_rounds, task.round_limit),
+                (Working, 1, 1)
+            );
             assert_eq!(task.test_result, None);
             assert_eq!(task.review_result, moved.review_result);
-            assert_eq!(task.review_result.as_ref().map(|r| r.decision), Some(ReviewDecision::Changes));
-            assert_eq!((task.details.as_deref(), task.run_id.as_deref()), (Some("plan"), Some("run")));
+            assert_eq!(
+                task.review_result.as_ref().map(|r| r.decision),
+                Some(ReviewDecision::Changes)
+            );
+            assert_eq!(
+                (task.details.as_deref(), task.run_id.as_deref()),
+                (Some("plan"), Some("run"))
+            );
         }
+    }
+
+    #[test]
+    fn review_scope_validation_and_persistence() {
+        use jgt_core::{ReviewScope, ReviewScopeKind};
+        let folder = temp_project("review-scope");
+        let db_path = folder.join("board.db");
+        let t = team_with_host_verifier_in(WS, &folder, &db_path);
+        let task = t.working("scoped review");
+        t.mv(&task, Testing).unwrap();
+        t.test(&task, TestStatus::Pass).unwrap();
+        t.mv(&task, Review).unwrap();
+        let record = |scope| t.hub.record_results(&task.id, None, &ResultRequest {
+            actor: t.coordinator(), test: None,
+            review: Some(ReviewResultInput { decision: ReviewDecision::Approved,
+                worker: t.reviewer.id.clone(), findings: vec![], scope: Some(scope) }),
+        });
+        for kind in [ReviewScopeKind::Limited, ReviewScopeKind::FixOnly] {
+            bad_request(record(ReviewScope { kind: kind.clone(), reviewed: " ".into(), limitations: "not reviewed".into() }));
+            bad_request(record(ReviewScope { kind, reviewed: "fixes".into(), limitations: " ".into() }));
+        }
+        assert!(t.get(&task).review_result.is_none());
+        let scope = ReviewScope { kind: ReviewScopeKind::FixOnly, reviewed: "fixes since abc".into(), limitations: "other changes not reviewed".into() };
+        assert_eq!(record(scope.clone()).unwrap().review_result.unwrap().scope, Some(scope.clone()));
+        drop(t);
+        let db = Db::open(&db_path).unwrap();
+        let reopened = db.board(|b| b.task(&task.id)).unwrap().unwrap();
+        assert_eq!(reopened.review_result.unwrap().scope, Some(scope.clone()));
+        let history = db.board(|b| b.review_history(&task.id)).unwrap();
+        assert_eq!(history[0].scope, Some(scope));
+        drop(db);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
@@ -2142,19 +3607,33 @@ mod board {
         t.test(&task, TestStatus::Pass).unwrap();
         t.mv(&task, Review).unwrap();
         bad_request(t.review(&task, ReviewDecision::Changes, vec![finding(None, None)]));
-        bad_request(t.review(&task, ReviewDecision::Changes, vec![finding(Some(true), None)]));
+        bad_request(t.review(
+            &task,
+            ReviewDecision::Changes,
+            vec![finding(Some(true), None)],
+        ));
         bad_request(t.review(&task, ReviewDecision::Approved, vec![critical()]));
         bad_request(t.review(&task, ReviewDecision::Approved, vec![high()]));
         bad_request(t.review(&task, ReviewDecision::Changes, vec![]));
         // Findings that are neither critical nor high never start a fix round (E4).
         bad_request(t.review(&task, ReviewDecision::Changes, vec![minor()]));
-        let task = t.review(&task, ReviewDecision::Changes, vec![critical(), high(), minor()]).unwrap();
+        let task = t
+            .review(
+                &task,
+                ReviewDecision::Changes,
+                vec![critical(), high(), minor()],
+            )
+            .unwrap();
         let review = task.review_result.unwrap();
         assert_eq!(review.round, 1);
         assert_eq!(review.findings[0].category, Some(FindingCategory::Security));
         assert!(review.has_critical());
         // Each finding is stored with one of the three severities.
-        let levels: Vec<&str> = review.findings.iter().map(|f| f.severity.as_deref().unwrap()).collect();
+        let levels: Vec<&str> = review
+            .findings
+            .iter()
+            .map(|f| f.severity.as_deref().unwrap())
+            .collect();
         assert_eq!(levels, ["critical", "high", "other"]);
     }
 
@@ -2164,7 +3643,10 @@ mod board {
         let task = t.working("x");
         t.mv(&task, Testing).unwrap();
         // The reviewer is not a coder.
-        bad_request(t.hub.record_results(&task.id, None, &ResultRequest {
+        bad_request(t.hub.record_results(
+            &task.id,
+            None,
+            &ResultRequest {
             actor: t.coordinator(),
             test: Some(TestResultInput {
                 status: TestStatus::Pass,
@@ -2173,21 +3655,33 @@ mod board {
                 failures: vec![],
             }),
             review: None,
-        }));
+            },
+        ));
         t.test(&task, TestStatus::Pass).unwrap();
         t.mv(&task, Review).unwrap();
-        let other = session(&t.hub, "coord2", jgt_core::COORDINATOR, "/tmp/jgt-board-test/other", None);
+        let other = session(
+            &t.hub,
+            "coord2",
+            jgt_core::COORDINATOR,
+            "/tmp/jgt-board-test/other",
+            None,
+        );
         let stranger = session(&t.hub, "r2", "reviewer", WS, Some(&other.id));
         for worker in [&t.coder, &stranger] {
-            bad_request(t.hub.record_results(&task.id, None, &ResultRequest {
+            bad_request(t.hub.record_results(
+                &task.id,
+                None,
+                &ResultRequest {
                 actor: t.coordinator(),
                 test: None,
                 review: Some(ReviewResultInput {
+                    scope: None,
                     decision: ReviewDecision::Approved,
                     worker: worker.id.clone(),
                     findings: vec![],
                 }),
-            }));
+                },
+            ));
         }
         t.review(&task, ReviewDecision::Approved, vec![]).unwrap();
     }
@@ -2195,15 +3689,47 @@ mod board {
     #[test]
     fn worker_id_exact_and_prefix_lookups() {
         let hub = hub();
-        let coord = session_with_id(&hub, "01ARZ3NDEK0000000000000001", "coord", jgt_core::COORDINATOR, WS, None);
-        let coder = session_with_id(&hub, "01BRZ3NDEK0000000000000002", "coder", "coder", WS, Some(&coord.id));
-        let reviewer = session_with_id(&hub, "01CRZ3NDEK0000000000000003", "reviewer", "reviewer", WS, Some(&coord.id));
-        let t = Team { hub, coord, coder, reviewer, ws: WS.into() };
+        let coord = session_with_id(
+            &hub,
+            "01ARZ3NDEK0000000000000001",
+            "coord",
+            jgt_core::COORDINATOR,
+            WS,
+            None,
+        );
+        let coder = session_with_id(
+            &hub,
+            "01BRZ3NDEK0000000000000002",
+            "coder",
+            "coder",
+            WS,
+            Some(&coord.id),
+        );
+        let reviewer = session_with_id(
+            &hub,
+            "01CRZ3NDEK0000000000000003",
+            "reviewer",
+            "reviewer",
+            WS,
+            Some(&coord.id),
+        );
+        let t = Team {
+            hub,
+            coord,
+            coder,
+            reviewer,
+            ws: WS.into(),
+        };
         let task = t.working("task1");
         t.mv(&task, Testing).unwrap();
 
         // 1. Exact id works for test result (and stores full id)
-        let res = t.hub.record_results(&task.id, None, &ResultRequest {
+        let res = t
+            .hub
+            .record_results(
+                &task.id,
+                None,
+                &ResultRequest {
             actor: t.coordinator(),
             test: Some(TestResultInput {
                 status: TestStatus::Pass,
@@ -2212,22 +3738,32 @@ mod board {
                 failures: vec![],
             }),
             review: None,
-        }).unwrap();
+                },
+            )
+            .unwrap();
         assert_eq!(res.test_result.as_ref().unwrap().worker, t.coder.id);
 
         // Move to Review
         t.mv(&task, Review).unwrap();
 
         // 1. Exact id works for review result (and stores full id)
-        let res = t.hub.record_results(&task.id, None, &ResultRequest {
+        let res = t
+            .hub
+            .record_results(
+                &task.id,
+                None,
+                &ResultRequest {
             actor: t.coordinator(),
             test: None,
             review: Some(ReviewResultInput {
+                scope: None,
                 decision: ReviewDecision::Approved,
                 worker: t.reviewer.id.clone(),
                 findings: vec![],
             }),
-        }).unwrap();
+                },
+            )
+            .unwrap();
         assert_eq!(res.review_result.as_ref().unwrap().worker, t.reviewer.id);
         t.mv(&task, Done).unwrap();
 
@@ -2235,7 +3771,12 @@ mod board {
         let task2 = t.working("task2");
         t.mv(&task2, Testing).unwrap();
         let coder_prefix = &t.coder.id[..10];
-        let res = t.hub.record_results(&task2.id, None, &ResultRequest {
+        let res = t
+            .hub
+            .record_results(
+                &task2.id,
+                None,
+                &ResultRequest {
             actor: t.coordinator(),
             test: Some(TestResultInput {
                 status: TestStatus::Pass,
@@ -2244,55 +3785,89 @@ mod board {
                 failures: vec![],
             }),
             review: None,
-        }).unwrap();
+                },
+            )
+            .unwrap();
         assert_eq!(res.test_result.as_ref().unwrap().worker, t.coder.id);
 
         // Verify task events also store the resolved full id
         let events = t.events(&task2);
-        let test_event = events.iter().find(|e| e.kind == TaskEventKind::TestResult).unwrap();
+        let test_event = events
+            .iter()
+            .find(|e| e.kind == TaskEventKind::TestResult)
+            .unwrap();
         assert_eq!(test_event.meta["worker"], t.coder.id);
 
         // 2. 10-char prefix works for review result, and stores full id
         t.mv(&task2, Review).unwrap();
         let reviewer_prefix = &t.reviewer.id[..10];
-        let res = t.hub.record_results(&task2.id, None, &ResultRequest {
+        let res = t
+            .hub
+            .record_results(
+                &task2.id,
+                None,
+                &ResultRequest {
             actor: t.coordinator(),
             test: None,
             review: Some(ReviewResultInput {
+                scope: None,
                 decision: ReviewDecision::Approved,
                 worker: reviewer_prefix.to_string(),
                 findings: vec![],
             }),
-        }).unwrap();
+                },
+            )
+            .unwrap();
         assert_eq!(res.review_result.as_ref().unwrap().worker, t.reviewer.id);
 
         let events = t.events(&task2);
-        let review_event = events.iter().find(|e| e.kind == TaskEventKind::ReviewResult).unwrap();
+        let review_event = events
+            .iter()
+            .find(|e| e.kind == TaskEventKind::ReviewResult)
+            .unwrap();
         assert_eq!(review_event.meta["worker"], t.reviewer.id);
         t.mv(&task2, Done).unwrap();
 
         // 3. Ambiguous prefix rejected (two sessions sharing a prefix)
         let shared_prefix = &t.reviewer.id[..10];
         let fake_reviewer_id = format!("{shared_prefix}9999999999999999");
-        session_with_id(&t.hub, &fake_reviewer_id, "rev2", "reviewer", WS, Some(&t.coord.id));
+        session_with_id(
+            &t.hub,
+            &fake_reviewer_id,
+            "rev2",
+            "reviewer",
+            WS,
+            Some(&t.coord.id),
+        );
 
         let task3 = t.working("task3");
         t.mv(&task3, Testing).unwrap();
         t.test(&task3, TestStatus::Pass).unwrap();
         t.mv(&task3, Review).unwrap();
 
-        let err = t.hub.record_results(&task3.id, None, &ResultRequest {
+        let err = t
+            .hub
+            .record_results(
+                &task3.id,
+                None,
+                &ResultRequest {
             actor: t.coordinator(),
             test: None,
             review: Some(ReviewResultInput {
+                scope: None,
                 decision: ReviewDecision::Approved,
                 worker: shared_prefix.to_string(),
                 findings: vec![],
             }),
-        }).unwrap_err();
+                },
+            )
+            .unwrap_err();
         match err {
             HubError::BadRequest(msg) => {
-                assert!(msg.contains("2 sessions match"), "unexpected message: {msg}");
+                assert!(
+                    msg.contains("2 sessions match"),
+                    "unexpected message: {msg}"
+                );
                 assert!(msg.contains(shared_prefix), "unexpected message: {msg}");
                 assert!(msg.contains(&fake_reviewer_id), "unexpected message: {msg}");
                 assert!(msg.contains(&t.reviewer.id), "unexpected message: {msg}");
@@ -2301,15 +3876,23 @@ mod board {
         }
 
         // 4. Unknown id gives the hint
-        let err = t.hub.record_results(&task3.id, None, &ResultRequest {
+        let err = t
+            .hub
+            .record_results(
+                &task3.id,
+                None,
+                &ResultRequest {
             actor: t.coordinator(),
             test: None,
             review: Some(ReviewResultInput {
+                scope: None,
                 decision: ReviewDecision::Approved,
                 worker: "01UNKNOWN000000000".to_string(),
                 findings: vec![],
             }),
-        }).unwrap_err();
+                },
+            )
+            .unwrap_err();
         match err {
             HubError::BadRequest(msg) => {
                 assert!(
@@ -2321,15 +3904,23 @@ mod board {
         }
 
         // Short unknown id (< 8 chars) also gives the hint
-        let err_short = t.hub.record_results(&task3.id, None, &ResultRequest {
+        let err_short = t
+            .hub
+            .record_results(
+                &task3.id,
+                None,
+                &ResultRequest {
             actor: t.coordinator(),
             test: None,
             review: Some(ReviewResultInput {
+                scope: None,
                 decision: ReviewDecision::Approved,
                 worker: "short".to_string(),
                 findings: vec![],
             }),
-        }).unwrap_err();
+                },
+            )
+            .unwrap_err();
         match err_short {
             HubError::BadRequest(msg) => {
                 assert!(
@@ -2341,19 +3932,41 @@ mod board {
         }
 
         // 5. A prefix of a session started by ANOTHER Coordinator is still rejected
-        let other_coord = session_with_id(&t.hub, "01DRZ3NDEK0000000000000004", "coord_other", jgt_core::COORDINATOR, "/tmp/jgt-board-test/other_ws", None);
-        let stranger = session_with_id(&t.hub, "01ERZ3NDEK0000000000000005", "stranger_rev", "reviewer", WS, Some(&other_coord.id));
+        let other_coord = session_with_id(
+            &t.hub,
+            "01DRZ3NDEK0000000000000004",
+            "coord_other",
+            jgt_core::COORDINATOR,
+            "/tmp/jgt-board-test/other_ws",
+            None,
+        );
+        let stranger = session_with_id(
+            &t.hub,
+            "01ERZ3NDEK0000000000000005",
+            "stranger_rev",
+            "reviewer",
+            WS,
+            Some(&other_coord.id),
+        );
         let stranger_prefix = &stranger.id[..10];
 
-        let err_stranger = t.hub.record_results(&task3.id, None, &ResultRequest {
+        let err_stranger = t
+            .hub
+            .record_results(
+                &task3.id,
+                None,
+                &ResultRequest {
             actor: t.coordinator(),
             test: None,
             review: Some(ReviewResultInput {
+                scope: None,
                 decision: ReviewDecision::Approved,
                 worker: stranger_prefix.to_string(),
                 findings: vec![],
             }),
-        }).unwrap_err();
+                },
+            )
+            .unwrap_err();
         match err_stranger {
             HubError::BadRequest(msg) => {
                 assert!(
@@ -2372,13 +3985,27 @@ mod board {
         let task = t.pass(&task, ReviewDecision::Approved, vec![minor(), minor()]);
         let done = t.mv(&task, Done).unwrap();
         assert_eq!(done.status, Done);
-        let follow = t.hub.tasks(WS, false).unwrap().into_iter().find(|x| x.id != task.id).unwrap();
+        let follow = t
+            .hub
+            .tasks(WS, false)
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id != task.id)
+            .unwrap();
         assert_eq!(follow.status, Backlog);
         assert_eq!(follow.parent_id.as_deref(), Some(task.id.as_str()));
         assert_eq!(follow.title, "Follow-up: feature");
         assert!(follow.description.contains("a problem — fix it"));
-        assert!(t.events(&task).iter().any(|e| e.kind == TaskEventKind::FollowUp && e.body.contains(&follow.key)));
-        assert!(t.events(&follow).iter().any(|e| e.kind == TaskEventKind::FollowUp && e.actor == Actor::Hub));
+        assert!(
+            t.events(&task)
+                .iter()
+                .any(|e| e.kind == TaskEventKind::FollowUp && e.body.contains(&follow.key))
+        );
+        assert!(
+            t.events(&follow)
+                .iter()
+                .any(|e| e.kind == TaskEventKind::FollowUp && e.actor == Actor::Hub)
+        );
     }
 
     #[test]
@@ -2395,12 +4022,22 @@ mod board {
         let done = t.user_move(&task, Done);
         assert_eq!(done.status, Done);
         assert!(done.done_at.is_some());
-        let follow = t.hub.tasks(WS, false).unwrap().into_iter().find(|x| x.id != task.id).unwrap();
+        let follow = t
+            .hub
+            .tasks(WS, false)
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id != task.id)
+            .unwrap();
         assert_eq!(follow.status, Backlog);
         assert_eq!(follow.priority, TaskPriority::High);
         assert_eq!(follow.parent_id.as_deref(), Some(task.id.as_str()));
         assert!(follow.description.contains("a problem"));
-        assert!(t.events(&task).iter().any(|e| e.kind == TaskEventKind::FollowUp && e.body.contains(&follow.key)));
+        assert!(
+            t.events(&task)
+                .iter()
+                .any(|e| e.kind == TaskEventKind::FollowUp && e.body.contains(&follow.key))
+        );
     }
 
     #[test]
@@ -2417,7 +4054,13 @@ mod board {
         t.pass(&task, ReviewDecision::Changes, findings);
         let done = t.user_move(&task, Done);
         assert_eq!(done.status, Done);
-        let follow = t.hub.tasks(WS, false).unwrap().into_iter().find(|x| x.id != task.id).unwrap();
+        let follow = t
+            .hub
+            .tasks(WS, false)
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id != task.id)
+            .unwrap();
         assert_eq!(follow.priority, TaskPriority::High);
         assert_eq!(follow.status, Backlog);
         assert_eq!(follow.parent_id.as_deref(), Some(task.id.as_str()));
@@ -2434,7 +4077,13 @@ mod board {
         t.pass(&task, ReviewDecision::Approved, findings);
         let done = t.mv(&task, Done).unwrap();
         assert_eq!(done.status, Done);
-        let follow = t.hub.tasks(WS, false).unwrap().into_iter().find(|x| x.id != task.id).unwrap();
+        let follow = t
+            .hub
+            .tasks(WS, false)
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id != task.id)
+            .unwrap();
         assert_eq!(follow.priority, TaskPriority::Normal);
         assert_eq!(follow.status, Backlog);
         assert_eq!(follow.parent_id.as_deref(), Some(task.id.as_str()));
@@ -2444,10 +4093,20 @@ mod board {
     fn follow_up_priority_normal_with_medium_and_low_findings() {
         let t = team();
         let task = t.working("feature");
-        let task = t.pass(&task, ReviewDecision::Approved, vec![medium_finding(), low_finding()]);
+        let task = t.pass(
+            &task,
+            ReviewDecision::Approved,
+            vec![medium_finding(), low_finding()],
+        );
         let done = t.mv(&task, Done).unwrap();
         assert_eq!(done.status, Done);
-        let follow = t.hub.tasks(WS, false).unwrap().into_iter().find(|x| x.id != task.id).unwrap();
+        let follow = t
+            .hub
+            .tasks(WS, false)
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id != task.id)
+            .unwrap();
         assert_eq!(follow.priority, TaskPriority::Normal);
         assert_eq!(follow.status, Backlog);
         assert_eq!(follow.parent_id.as_deref(), Some(task.id.as_str()));
@@ -2457,10 +4116,20 @@ mod board {
     fn follow_up_priority_low_with_only_low_findings() {
         let t = team();
         let task = t.working("feature");
-        let task = t.pass(&task, ReviewDecision::Approved, vec![low_finding(), low_finding()]);
+        let task = t.pass(
+            &task,
+            ReviewDecision::Approved,
+            vec![low_finding(), low_finding()],
+        );
         let done = t.mv(&task, Done).unwrap();
         assert_eq!(done.status, Done);
-        let follow = t.hub.tasks(WS, false).unwrap().into_iter().find(|x| x.id != task.id).unwrap();
+        let follow = t
+            .hub
+            .tasks(WS, false)
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id != task.id)
+            .unwrap();
         assert_eq!(follow.priority, TaskPriority::Low);
         assert_eq!(follow.status, Backlog);
         assert_eq!(follow.parent_id.as_deref(), Some(task.id.as_str()));
@@ -2473,7 +4142,10 @@ mod board {
         let first = t.pass(&task, ReviewDecision::Changes, vec![critical()]);
         assert!(!first.fix_round_left());
         let err = conflict(t.mv(&task, Done));
-        assert!(err.contains("the reviewer requested changes"), "expected requested changes refusal, got {err}");
+        assert!(
+            err.contains("the reviewer requested changes"),
+            "expected requested changes refusal, got {err}"
+        );
     }
 
     #[test]
@@ -2498,7 +4170,10 @@ mod board {
         t.user_move(&task, Review);
         t.review(&task, ReviewDecision::Approved, vec![]).unwrap();
         let err = conflict(t.mv(&task, Done));
-        assert!(err.contains("green test"), "expected green test error, got {err}");
+        assert!(
+            err.contains("green test"),
+            "expected green test error, got {err}"
+        );
         t.user_move(&task, Backlog);
 
         // Case 2: In Review with a green test, but without a review.
@@ -2507,7 +4182,10 @@ mod board {
         t.test(&task2, TestStatus::Pass).unwrap();
         t.mv(&task2, Review).unwrap();
         let err2 = conflict(t.mv(&task2, Done));
-        assert!(err2.contains("review of this pass"), "expected review error, got {err2}");
+        assert!(
+            err2.contains("review of this pass"),
+            "expected review error, got {err2}"
+        );
     }
 
     #[test]
@@ -2518,10 +4196,14 @@ mod board {
         let task = t.mv(&task, Done).unwrap();
 
         let n = notices(&t.hub, &t.coord);
-        let note = n.iter().find(|m| m.meta_str("title") == Some("JGT-1 is Done")).expect("done notice");
+        let note = n
+            .iter()
+            .find(|m| m.meta_str("title") == Some("JGT-1 is Done"))
+            .expect("done notice");
         assert_eq!(note.meta_str("level"), Some("success"));
         assert!(
-            note.body.contains("A normal-priority follow-up JGT-2 is in Backlog."),
+            note.body
+                .contains("A normal-priority follow-up JGT-2 is in Backlog."),
             "body was: {}",
             note.body
         );
@@ -2533,8 +4215,15 @@ mod board {
         t.mv(&task, Done).unwrap();
 
         let n = notices(&t.hub, &t.coord);
-        let note = n.iter().rfind(|m| m.meta_str("title") == Some("JGT-1 is Done")).expect("second done notice");
-        assert!(!note.body.contains("follow-up"), "reopened done notice should not mention old follow-up: {}", note.body);
+        let note = n
+            .iter()
+            .rfind(|m| m.meta_str("title") == Some("JGT-1 is Done"))
+            .expect("second done notice");
+        assert!(
+            !note.body.contains("follow-up"),
+            "reopened done notice should not mention old follow-up: {}",
+            note.body
+        );
     }
 
     #[test]
@@ -2545,7 +4234,10 @@ mod board {
         let verifier = session(&t.hub, "verifier", "verifier", WS, Some(&t.coord.id));
         t.mv(&task, Testing).unwrap();
         for worker in [&tester, &verifier] {
-            bad_request(t.hub.record_results(&task.id, None, &ResultRequest {
+            bad_request(t.hub.record_results(
+                &task.id,
+                None,
+                &ResultRequest {
                 actor: t.coordinator(),
                 test: Some(TestResultInput {
                     status: TestStatus::Pass,
@@ -2554,20 +4246,26 @@ mod board {
                     failures: vec![],
                 }),
                 review: None,
-            }));
+                },
+            ));
         }
         t.test(&task, TestStatus::Pass).unwrap();
         t.mv(&task, Review).unwrap();
         for worker in [&tester, &verifier] {
-            bad_request(t.hub.record_results(&task.id, None, &ResultRequest {
+            bad_request(t.hub.record_results(
+                &task.id,
+                None,
+                &ResultRequest {
                 actor: t.coordinator(),
                 test: None,
                 review: Some(ReviewResultInput {
+                    scope: None,
                     decision: ReviewDecision::Approved,
                     worker: worker.id.clone(),
                     findings: vec![],
                 }),
-            }));
+                },
+            ));
         }
     }
 
@@ -2577,17 +4275,294 @@ mod board {
         let task = t.create(ActorRequest::User, "x", None).unwrap();
         let done = t.user_move(&task, Done);
         assert_eq!(done.status, Done);
-        let moved = t.events(&task).into_iter().rfind(|e| e.kind == TaskEventKind::Moved).unwrap();
+        let moved = t
+            .events(&task)
+            .into_iter()
+            .rfind(|e| e.kind == TaskEventKind::Moved)
+            .unwrap();
         assert_eq!(moved.actor, Actor::User);
         assert_eq!(moved.body, "moved by you");
-        assert!(moved.meta["gate_skipped"].as_str().unwrap().contains("Backlog"));
+        assert!(
+            moved.meta["gate_skipped"]
+                .as_str()
+                .unwrap()
+                .contains("Backlog")
+        );
         assert_eq!(moved.meta["from"], "backlog");
         assert_eq!(moved.meta["to"], "done");
         // A move the team could make is logged without a skipped gate.
         let task = t.create(ActorRequest::User, "y", None).unwrap();
         t.user_move(&task, OnQueue);
-        let moved = t.events(&task).into_iter().rfind(|e| e.kind == TaskEventKind::Moved).unwrap();
+        let moved = t
+            .events(&task)
+            .into_iter()
+            .rfind(|e| e.kind == TaskEventKind::Moved)
+            .unwrap();
         assert!(moved.meta.get("gate_skipped").is_none());
+    }
+
+    #[tokio::test]
+    async fn review_boundary_api_checks_and_retries() {
+        use jgt_core::{HubClient, ReviewBoundary};
+        let dir = temp_project("boundary-api");
+        let path = dir.join("hub.db");
+        let t = team_for_hub(hub_with(Db::open(&path).unwrap(), Config::default()), dir.to_str().unwrap());
+        let task = t.working("boundary api");
+        t.pass(&task, ReviewDecision::Approved, vec![]);
+        let socket = dir.join("hub.sock");
+        let server = serve_hub(crate::routes::router(t.hub.clone()), &socket).await;
+        let client = HubClient::new(socket);
+        let url = format!("/v1/tasks/{}/review-boundary", task.id);
+        let get = format!("{url}?round=1");
+        let initial: ReviewBoundaryResponse = client.get(&get).await.unwrap();
+        assert_eq!(initial.cycle, 1);
+        assert!(initial.boundary.is_none());
+        let boundary = ReviewBoundary { task_id: task.id.clone(), cycle: 1, round: 1,
+            branch: t.hub.config().git.branch_name(&task.key, &task.title), commit_id: "a".repeat(40) };
+        let req = ReviewBoundaryRequest { actor: t.coordinator(), boundary: boundary.clone() };
+        let denied = ReviewBoundaryRequest { actor: as_session(&t.coder), boundary: boundary.clone() };
+        assert!(client.post::<_, ReviewBoundaryResponse>(&url, &denied).await.is_err());
+        for invalid in [
+            ReviewBoundary { task_id: "other".into(), ..boundary.clone() },
+            ReviewBoundary { cycle: 2, ..boundary.clone() },
+            ReviewBoundary { round: 2, ..boundary.clone() },
+            ReviewBoundary { branch: "wrong".into(), ..boundary.clone() },
+            ReviewBoundary { commit_id: "abc".into(), ..boundary.clone() },
+        ] {
+            assert!(client.post::<_, ReviewBoundaryResponse>(&url, &ReviewBoundaryRequest { actor: t.coordinator(), boundary: invalid }).await.is_err());
+        }
+        for _ in 0..2 {
+            let saved: ReviewBoundaryResponse = client.post(&url, &req).await.unwrap();
+            assert_eq!(saved.boundary, Some(boundary.clone()));
+        }
+        let conflict = ReviewBoundaryRequest { actor: t.coordinator(), boundary: ReviewBoundary { commit_id: "b".repeat(40), ..boundary.clone() } };
+        assert!(client.post::<_, ReviewBoundaryResponse>(&url, &conflict).await.is_err());
+        server.abort();
+        let restarted = hub_with(Db::open(&path).unwrap(), Config::default());
+        let server = serve_hub(crate::routes::router(restarted), &dir.join("hub.sock")).await;
+        let saved: ReviewBoundaryResponse = client.get(&get).await.unwrap();
+        assert_eq!(saved.boundary, Some(boundary));
+        t.user_move(&task, Done);
+        t.user_move(&task, OnQueue);
+        let reopened: ReviewBoundaryResponse = client.get(&get).await.unwrap();
+        assert_eq!(reopened.cycle, 2);
+        assert!(reopened.boundary.is_none());
+        assert!(client.post::<_, ReviewBoundaryResponse>(&url, &req).await.is_err());
+        server.abort();
+        drop(t);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn review_boundary_migrates_legacy_tasks() {
+        let dir = temp_project("boundary-legacy");
+        let path = dir.join("hub.db");
+        let ws = dir.to_str().unwrap();
+        let t = team_for_hub(hub_with(Db::open(&path).unwrap(), Config::default()), ws);
+        let task = t.working("legacy");
+        t.pass(&task, ReviewDecision::Approved, vec![]);
+        t.hub.db.board(|b| b.c.execute_batch("DROP TABLE task_review_boundaries; PRAGMA user_version = 18;" )).unwrap();
+        drop(t);
+        let restarted = hub_with(Db::open(&path).unwrap(), Config::default());
+        assert_eq!(restarted.review_boundary(&task.id, None, 1).unwrap(), (1, None));
+        assert_eq!(restarted.task(&task.id, None).unwrap().review_history.len(), 1);
+        drop(restarted);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn review_boundary_survives_restart_and_is_isolated_on_reopen() {
+        for mode in [TeamType::Default, TeamType::Independent] {
+            let dir = temp_project(&format!("boundary-{}", mode.as_str()));
+            let path = dir.join("hub.db");
+            let ws = dir.to_str().unwrap();
+            let t = team_for_hub(hub_with(Db::open(&path).unwrap(), Config::default()), ws);
+            set_team_type(&t, mode);
+            let task = t.working("boundary");
+            assert_eq!(t.hub.review_boundary(&task.id, None, 1).unwrap(), (1, None));
+            let boundary = jgt_core::ReviewBoundary { task_id: task.id.clone(), cycle: 1, round: 1,
+                branch: t.hub.config().git.branch_name(&task.key, &task.title), commit_id: "a".repeat(40) };
+            let record = |value: &jgt_core::ReviewBoundary| t.hub.record_review_boundary(&task.id, None, &t.coordinator(), value);
+            assert!(record(&boundary).is_err());
+            t.pass(&task, ReviewDecision::Approved, vec![]);
+            for changed in [
+                jgt_core::ReviewBoundary { task_id: "other".into(), ..boundary.clone() },
+                jgt_core::ReviewBoundary { cycle: 2, ..boundary.clone() },
+                jgt_core::ReviewBoundary { round: 2, ..boundary.clone() },
+                jgt_core::ReviewBoundary { branch: "wrong".into(), ..boundary.clone() },
+                jgt_core::ReviewBoundary { commit_id: "abc".into(), ..boundary.clone() },
+                jgt_core::ReviewBoundary { commit_id: "g".repeat(40), ..boundary.clone() },
+            ] { assert!(record(&changed).is_err()); }
+            record(&boundary).unwrap();
+            record(&boundary).unwrap();
+            assert!(record(&jgt_core::ReviewBoundary { commit_id: "b".repeat(40), ..boundary.clone() }).is_err());
+            let restarted = hub_with(Db::open(&path).unwrap(), Config::default());
+            assert_eq!(restarted.review_boundary(&task.id, None, 1).unwrap(), (1, Some(boundary.clone())));
+            drop(restarted);
+            t.user_move(&task, Done);
+            t.user_move(&task, OnQueue);
+            assert_eq!(t.hub.review_boundary(&task.id, None, 1).unwrap(), (2, None));
+            assert!(record(&boundary).is_err());
+            drop(t);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn three_completed_reviews_pass_with_findings_in_both_modes() {
+        for mode in [TeamType::Default, TeamType::Independent] {
+            let dir = temp_project(&format!("three-review-rule-{}", mode.as_str()));
+            let path = dir.join("hub.db");
+            let ws = dir.to_str().unwrap();
+            let t = team_for_hub(hub_with(Db::open(&path).unwrap(), Config::default()), ws);
+            set_team_type(&t, mode);
+            let task = t.working("three reviews");
+            for round in 1..=3 {
+                let mut second = high();
+                second.problem = "another problem".into();
+                let reviewed = t.pass(&task, ReviewDecision::Changes, vec![critical(), second]);
+                assert_eq!(reviewed.completed_review_rounds, round);
+                if round < 3 {
+                    assert!(conflict(t.mv(&task, Done)).contains("reviewer requested changes"));
+                    assert_eq!(t.hub.tasks(ws, false).unwrap().len(), 1);
+                    t.user_move(&task, Working);
+                }
+            }
+            let reopened_db = hub_with(Db::open(&path).unwrap(), Config::default());
+            assert_eq!(reopened_db.task(&task.id, None).unwrap().completed_review_rounds, 3);
+            drop(reopened_db);
+            t.hub.db.board(|b| b.c.execute_batch(
+                "CREATE TRIGGER reject_follow_up BEFORE INSERT ON tasks WHEN (SELECT COUNT(*) FROM tasks WHERE parent_id = NEW.parent_id) > 0 BEGIN SELECT RAISE(ABORT, 'follow-up failed'); END;"
+            )).unwrap();
+            assert!(t.mv(&task, Done).is_err());
+            assert_eq!(t.get(&task).status, Review);
+            assert_eq!(t.hub.tasks(ws, false).unwrap().len(), 1);
+            t.hub.db.board(|b| b.c.execute_batch("DROP TRIGGER reject_follow_up")).unwrap();
+            let moved = t.mv(&task, Done).unwrap();
+            assert!(moved.status.is_past_review());
+            assert_eq!(moved.review_result.as_ref().unwrap().decision, ReviewDecision::Changes);
+            let issues: Vec<_> = t.hub.tasks(ws, false).unwrap().into_iter()
+                .filter(|issue| issue.parent_id.as_deref() == Some(&task.id)).collect();
+            assert_eq!(issues.len(), 2);
+            for (problem, category, severity) in [("a problem", "security", "true"), ("another problem", "behavior", "high")] {
+                let issue = issues.iter().find(|issue| issue.description.contains(problem)).unwrap();
+                assert_eq!(issue.status, Backlog);
+                for detail in ["src/lib.rs:1", "fix it", category, "critical", severity] {
+                    assert!(issue.description.contains(detail), "missing {detail}");
+                }
+            }
+            let events = t.events(&task);
+            let event = events.iter().rev().find(|e| e.kind == TaskEventKind::Moved).unwrap();
+            assert_eq!(event.meta["review_pass_rule"], "three_completed_reviews");
+            assert_eq!(event.meta["original_review_decision"], "changes");
+            assert_eq!(event.meta["completed_review_rounds"], 3);
+            assert!(t.mv(&moved, moved.status).is_err());
+            assert_eq!(t.hub.tasks(ws, false).unwrap().iter().filter(|i| i.parent_id.as_deref() == Some(&task.id)).count(), 2);
+            let reopened = t.user_move(&moved, OnQueue);
+            assert_eq!(reopened.completed_review_rounds, 0);
+            t.mv(&reopened, Working).unwrap();
+            let first = t.pass(&task, ReviewDecision::Changes, vec![high()]);
+            assert_eq!(first.completed_review_rounds, 1);
+            assert!(conflict(t.mv(&task, Done)).contains("reviewer requested changes"));
+            drop(t);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn completed_review_rounds_count_distinct_results_in_both_modes() {
+        for mode in [TeamType::Default, TeamType::Independent] {
+            let dir = temp_project(&format!("completed-reviews-{}", mode.as_str()));
+            let path = dir.join("hub.db");
+            let ws = dir.to_str().unwrap();
+            let t = team_for_hub(hub_with(Db::open(&path).unwrap(), Config::default()), ws);
+            set_team_type(&t, mode);
+            let task = t.working("reviews");
+            t.mv(&task, Testing).unwrap();
+            t.test(&task, TestStatus::Fail).unwrap();
+            assert_eq!(t.user_move(&task, Working).completed_review_rounds, 0);
+            for expected in 1..=3 {
+                let decision = if expected == 3 { ReviewDecision::Approved } else { ReviewDecision::Changes };
+                let findings = || if expected == 3 { vec![] } else { vec![high()] };
+                let reviewed = t.pass(&task, decision, findings());
+                assert_eq!(reviewed.completed_review_rounds, expected);
+                assert_eq!(reviewed.review_history.len(), expected as usize);
+                let history = reviewed.review_history.clone();
+                let result = reviewed.review_result.unwrap();
+                let retry = t.hub.record_results(&task.id, None, &ResultRequest {
+                    actor: t.coordinator(),
+                    test: None,
+                    review: Some(ReviewResultInput {
+                scope: None,
+                        decision,
+                        worker: result.worker.clone(),
+                        findings: findings(),
+                    }),
+                });
+                assert_eq!(retry.unwrap().review_result, Some(result.clone()));
+                assert_eq!(t.get(&task).completed_review_rounds, expected);
+                assert_eq!(t.get(&task).review_history, history);
+                if expected < 3 { t.user_move(&task, Working); }
+            }
+            let reopened_db = hub_with(Db::open(&path).unwrap(), Config::default());
+            assert_eq!(reopened_db.task(&task.id, None).unwrap().completed_review_rounds, 3);
+            assert_eq!(reopened_db.task(&task.id, None).unwrap().review_history.len(), 3);
+            drop(reopened_db);
+            let done = t.user_move(&task, Done);
+            assert_eq!(done.completed_review_rounds, 3);
+            let reopened = t.user_move(&done, OnQueue);
+            assert_eq!(reopened.completed_review_rounds, 0);
+            assert!(reopened.review_history.is_empty());
+            t.mv(&reopened, Working).unwrap();
+            assert_eq!(t.pass(&reopened, ReviewDecision::Approved, vec![]).completed_review_rounds, 1);
+            drop(t);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn review_retries_preserve_history_and_reject_conflicts_in_both_modes() {
+        use jgt_core::{ReviewScope, ReviewScopeKind};
+        for mode in [TeamType::Default, TeamType::Independent] {
+            let dir = temp_project(&format!("review-retries-{}", mode.as_str()));
+            let path = dir.join("hub.db");
+            let t = team_for_hub(hub_with(Db::open(&path).unwrap(), Config::default()), dir.to_str().unwrap());
+            set_team_type(&t, mode);
+            let task = t.working("review retries");
+            let reviewed = t.pass(&task, ReviewDecision::Changes, vec![high()]);
+            let original = reviewed.review_result.unwrap();
+            let request = |worker: String, decision, findings, scope| ResultRequest {
+                actor: t.coordinator(), test: None,
+                review: Some(ReviewResultInput { worker, decision, findings, scope }),
+            };
+            let retry = || request(original.worker.clone(), ReviewDecision::Changes, vec![high()], None);
+            assert_eq!(t.hub.record_results(&task.id, None, &retry()).unwrap().review_result, Some(original.clone()));
+            let scope = ReviewScope { kind: ReviewScopeKind::Limited, reviewed: "fixes".into(), limitations: "rest".into() };
+            let other = if mode == TeamType::Default {
+                session(&t.hub, "other-reviewer", "reviewer", &t.ws, Some(&t.coord.id)).id
+            } else {
+                t.reviewer.id.clone()
+            };
+            for conflicting in [
+                request(original.worker.clone(), ReviewDecision::Approved, vec![], None),
+                request(original.worker.clone(), ReviewDecision::Changes, vec![high()], Some(scope)),
+                request(other, ReviewDecision::Changes, vec![high()], None),
+            ] {
+                assert!(t.hub.record_results(&task.id, None, &conflicting).is_err());
+            }
+            let current = t.get(&task);
+            assert_eq!(current.review_result, Some(original.clone()));
+            assert_eq!(current.review_history, vec![original.clone()]);
+            assert_eq!(current.completed_review_rounds, 1);
+            let reopened = hub_with(Db::open(&path).unwrap(), Config::default());
+            let persisted = reopened.task(&task.id, None).unwrap();
+            assert_eq!(persisted.review_result, Some(original.clone()));
+            assert_eq!(persisted.review_history, vec![original]);
+            assert_eq!(persisted.completed_review_rounds, 1);
+            drop(reopened);
+            drop(t);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -2602,7 +4577,14 @@ mod board {
         let reopened = t.user_move(&done, OnQueue);
         assert_eq!(reopened.status, OnQueue);
         assert_eq!((reopened.review_rounds, reopened.round_limit), (0, 1));
-        assert_eq!((reopened.test_result, reopened.review_result, reopened.done_at), (None, None, None));
+        assert_eq!(
+            (
+                reopened.test_result,
+                reopened.review_result,
+                reopened.done_at
+            ),
+            (None, None, None)
+        );
     }
 
     #[test]
@@ -2618,32 +4600,57 @@ mod board {
         };
         let task = t.create(ActorRequest::User, "x", None).unwrap();
         let got = drain();
-        assert!(got.iter().any(|e| matches!(e, Event::Task { task: x } if x.id == task.id)));
-        assert!(got.iter().any(|e| matches!(e, Event::TaskEvent { event } if event.kind == TaskEventKind::Created)));
+        assert!(
+            got.iter()
+                .any(|e| matches!(e, Event::Task { task: x } if x.id == task.id))
+        );
+        assert!(got.iter().any(
+            |e| matches!(e, Event::TaskEvent { event } if event.kind == TaskEventKind::Created)
+        ));
 
         t.user_move(&task, OnQueue);
         let got = drain();
-        assert!(got.iter().any(|e| matches!(e, Event::Task { task: x } if x.status == OnQueue)));
-        assert!(got.iter().any(|e| matches!(e, Event::TaskEvent { event } if event.kind == TaskEventKind::Moved)));
+        assert!(
+            got.iter()
+                .any(|e| matches!(e, Event::Task { task: x } if x.status == OnQueue))
+        );
+        assert!(got.iter().any(
+            |e| matches!(e, Event::TaskEvent { event } if event.kind == TaskEventKind::Moved)
+        ));
 
         let mut req = PatchTaskRequest::new(t.coordinator());
-        req.waiting = Some(Some(WaitingInput { reason: "which database?".into(), question_id: None }));
+        req.waiting = Some(Some(WaitingInput {
+            reason: "which database?".into(),
+            question_id: None,
+        }));
         let task = t.hub.patch_task(&task.id, None, &req).unwrap();
         assert_eq!(task.waiting.map(|w| w.kind), Some(WaitingKind::Question));
         let got = drain();
-        assert!(got.iter().any(|e| matches!(e, Event::TaskEvent { event } if event.kind == TaskEventKind::Waiting)));
+        assert!(got.iter().any(
+            |e| matches!(e, Event::TaskEvent { event } if event.kind == TaskEventKind::Waiting)
+        ));
 
         t.hub
-            .add_task_event(&task.id, None, &TaskEventRequest {
+            .add_task_event(
+                &task.id,
+                None,
+                &TaskEventRequest {
                 actor: ActorRequest::User,
                 kind: TaskEventKind::Comment,
                 body: "use sqlite".into(),
                 meta: serde_json::Value::Null,
-            })
+                },
+            )
             .unwrap();
-        assert!(drain().iter().any(|e| matches!(e, Event::TaskEvent { event } if event.body == "use sqlite")));
+        assert!(
+            drain()
+                .iter()
+                .any(|e| matches!(e, Event::TaskEvent { event } if event.body == "use sqlite"))
+        );
 
-        t.hub.delete_task(&task.id, None, &ActorRequest::User).unwrap();
+        t.hub
+            .delete_task(&task.id, None, &ActorRequest::User)
+            .unwrap();
         assert!(drain().iter().any(|e| matches!(e, Event::TaskRemoved { id, workspace } if *id == task.id && workspace == WS)));
     }
 
@@ -2651,12 +4658,20 @@ mod board {
 
     /// The messages queued for `s` (to the agent).
     fn inbox(hub: &Hub, s: &Session) -> Vec<jgt_core::Message> {
-        hub.messages(&s.id, None, 100).unwrap().into_iter().filter(|m| m.direction == Direction::ToAgent).collect()
+        hub.messages(&s.id, None, 100)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.direction == Direction::ToAgent)
+            .collect()
     }
 
     /// The notify messages in `s`'s chat.
     fn notices(hub: &Hub, s: &Session) -> Vec<jgt_core::Message> {
-        hub.messages(&s.id, None, 100).unwrap().into_iter().filter(|m| m.kind == MessageKind::Notify).collect()
+        hub.messages(&s.id, None, 100)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.kind == MessageKind::Notify)
+            .collect()
     }
 
     #[test]
@@ -2668,13 +4683,28 @@ mod board {
         // The user queues it: the Coordinator gets the queue message, the caller learns whom to wake.
         let r = t
             .hub
-            .move_task(&task.id, None, &MoveTaskRequest { actor: ActorRequest::User, to: OnQueue, position: None, reason: None })
+            .move_task(
+                &task.id,
+                None,
+                &MoveTaskRequest {
+                    actor: ActorRequest::User,
+                    to: OnQueue,
+                    position: None,
+                    reason: None,
+                },
+            )
             .unwrap();
         assert!(r.queued);
-        assert_eq!(r.coordinator.as_ref().map(|c| c.id.as_str()), Some(t.coord.id.as_str()));
+        assert_eq!(
+            r.coordinator.as_ref().map(|c| c.id.as_str()),
+            Some(t.coord.id.as_str())
+        );
         let queued = inbox(&t.hub, &t.coord);
         assert_eq!(queued.len(), 1);
-        assert_eq!(queued[0].body, "[jg-team-dev] Task JGT-1 \"fix navbar\" is on the queue. Read it with task_get.");
+        assert_eq!(
+            queued[0].body,
+            "[jg-team-dev] Task JGT-1 \"fix navbar\" is on the queue. Read it with task_get."
+        );
         assert_eq!(queued[0].meta["task_id"], task.id.as_str());
         assert_eq!(queued[0].delivery, Delivery::Queued);
 
@@ -2687,12 +4717,16 @@ mod board {
         t.hub.patch_task(&task.id, None, &req).unwrap();
         let worker_event = |kind, actor: ActorRequest| {
             t.hub
-                .add_task_event(&task.id, None, &TaskEventRequest {
+                .add_task_event(
+                    &task.id,
+                    None,
+                    &TaskEventRequest {
                     actor,
                     kind,
                     body: String::new(),
                     meta: serde_json::json!({ "worker": "coder-uuid", "skill": "coder" }),
-                })
+                    },
+                )
                 .unwrap();
         };
         worker_event(TaskEventKind::WorkerStarted, t.coordinator());
@@ -2711,18 +4745,30 @@ mod board {
         assert_eq!(approved.review_result.as_ref().unwrap().round, 2);
         let done = t.mv(&task, Done).unwrap();
         assert!(done.done_at.is_some());
-        assert_eq!(done.description, "the user's words", "the description is never touched");
+        assert_eq!(
+            done.description, "the user's words",
+            "the description is never touched"
+        );
 
         // Every step is in the log, with the right actors; no follow-up task.
-        let coordinator = Actor::Coordinator { session: t.coord.id.clone() };
+        let coordinator = Actor::Coordinator {
+            session: t.coord.id.clone(),
+        };
         let moves: Vec<(String, Actor)> = t
             .events(&task)
             .into_iter()
             .filter(|e| e.kind == TaskEventKind::Moved)
-            .map(|e| (e.meta["to"].as_str().unwrap_or_default().to_string(), e.actor))
+            .map(|e| {
+                (
+                    e.meta["to"].as_str().unwrap_or_default().to_string(),
+                    e.actor,
+                )
+            })
             .collect();
         let expect = |to: &str, actor: &Actor| (to.to_string(), actor.clone());
-        assert_eq!(moves, [
+        assert_eq!(
+            moves,
+            [
             expect("on_queue", &Actor::User),
             expect("working", &coordinator),
             expect("testing", &coordinator),
@@ -2731,15 +4777,23 @@ mod board {
             expect("testing", &coordinator),
             expect("review", &coordinator),
             expect("done", &coordinator),
-        ]);
+            ]
+        );
         let kinds: Vec<TaskEventKind> = t.events(&task).into_iter().map(|e| e.kind).collect();
-        for kind in [TaskEventKind::Details, TaskEventKind::Link, TaskEventKind::TestResult, TaskEventKind::ReviewResult] {
+        for kind in [
+            TaskEventKind::Details,
+            TaskEventKind::Link,
+            TaskEventKind::TestResult,
+            TaskEventKind::ReviewResult,
+        ] {
             assert!(kinds.contains(&kind), "{kind} logged");
         }
         assert_eq!(t.hub.tasks(WS, true).unwrap().len(), 1, "no follow-up task");
         // Done by the team is announced in the Coordinator's chat.
-        let titles: Vec<String> =
-            notices(&t.hub, &t.coord).iter().filter_map(|m| m.meta_str("title").map(str::to_owned)).collect();
+        let titles: Vec<String> = notices(&t.hub, &t.coord)
+            .iter()
+            .filter_map(|m| m.meta_str("title").map(str::to_owned))
+            .collect();
         assert_eq!(titles, ["JGT-1 is Done"]);
     }
 
@@ -2758,15 +4812,39 @@ mod board {
             })
             .unwrap();
         let r = hub
-            .move_task(&task.id, None, &MoveTaskRequest { actor: ActorRequest::User, to: OnQueue, position: None, reason: None })
+            .move_task(
+                &task.id,
+                None,
+                &MoveTaskRequest {
+                    actor: ActorRequest::User,
+                    to: OnQueue,
+                    position: None,
+                    reason: None,
+                },
+            )
             .unwrap();
         assert!(r.queued && r.coordinator.is_none());
         let log = hub.task_events(&task.id, None).unwrap();
-        let note = log.iter().find(|e| e.kind == TaskEventKind::Note).expect("a note");
-        assert_eq!((note.body.as_str(), &note.actor), (crate::state::board::NO_COORDINATOR, &Actor::Hub));
+        let note = log
+            .iter()
+            .find(|e| e.kind == TaskEventKind::Note)
+            .expect("a note");
+        assert_eq!(
+            (note.body.as_str(), &note.actor),
+            (crate::state::board::NO_COORDINATOR, &Actor::Hub)
+        );
         // A reorder inside On Queue is not a new request.
         let r = hub
-            .move_task(&task.id, None, &MoveTaskRequest { actor: ActorRequest::User, to: OnQueue, position: Some(0), reason: None })
+            .move_task(
+                &task.id,
+                None,
+                &MoveTaskRequest {
+                    actor: ActorRequest::User,
+                    to: OnQueue,
+                    position: Some(0),
+                    reason: None,
+                },
+            )
             .unwrap();
         assert!(!r.queued);
     }
@@ -2774,12 +4852,37 @@ mod board {
     #[test]
     fn retired_coordinator_is_not_notified() {
         let t = team();
-        t.hub.end(&t.coord.id, &EndRequest { reason: format!("{}: reset", jgt_core::RETIRED), gone: true }).unwrap();
-        let fresh = session(&t.hub, "coord-2", jgt_core::COORDINATOR, &format!("{WS}/"), None);
-        let task = t.create(ActorRequest::User, "after the reset", None).unwrap();
+        t.hub
+            .end(
+                &t.coord.id,
+                &EndRequest {
+                    reason: format!("{}: reset", jgt_core::RETIRED),
+                    gone: true,
+                },
+            )
+            .unwrap();
+        let fresh = session(
+            &t.hub,
+            "coord-2",
+            jgt_core::COORDINATOR,
+            &format!("{WS}/"),
+            None,
+        );
+        let task = t
+            .create(ActorRequest::User, "after the reset", None)
+            .unwrap();
         let r = t
             .hub
-            .move_task(&task.id, None, &MoveTaskRequest { actor: ActorRequest::User, to: OnQueue, position: None, reason: None })
+            .move_task(
+                &task.id,
+                None,
+                &MoveTaskRequest {
+                    actor: ActorRequest::User,
+                    to: OnQueue,
+                    position: None,
+                    reason: None,
+                },
+            )
             .unwrap();
         assert_eq!(r.coordinator.map(|c| c.id), Some(fresh.id.clone()));
         assert_eq!(inbox(&t.hub, &fresh).len(), 1);
@@ -2790,7 +4893,10 @@ mod board {
         let other = t.create(ActorRequest::User, "urgent", None).unwrap();
         t.hub.patch_task(&other.id, None, &req).unwrap();
         t.user_move(&other, OnQueue);
-        assert!(inbox(&t.hub, &fresh).iter().any(|m| m.body.contains("\"urgent\" is on the queue (priority high)")));
+        assert!(inbox(&t.hub, &fresh).iter().any(|m| {
+            m.body
+                .contains("\"urgent\" is on the queue (priority high)")
+        }));
     }
 
     #[test]
@@ -2799,9 +4905,22 @@ mod board {
         let [a, b] = ["a", "b"].map(|x| t.create(ActorRequest::User, x, None).unwrap());
         let task = t.working("stopped");
         t.user_move(&task, Backlog);
-        let backlog: Vec<(String, i64)> =
-            t.hub.tasks(WS, false).unwrap().into_iter().filter(|x| x.status == Backlog).map(|x| (x.title, x.position)).collect();
-        assert_eq!(backlog, [("b".to_string(), 0), ("a".to_string(), 1), ("stopped".to_string(), 2)]);
+        let backlog: Vec<(String, i64)> = t
+            .hub
+            .tasks(WS, false)
+            .unwrap()
+            .into_iter()
+            .filter(|x| x.status == Backlog)
+            .map(|x| (x.title, x.position))
+            .collect();
+        assert_eq!(
+            backlog,
+            [
+                ("b".to_string(), 0),
+                ("a".to_string(), 1),
+                ("stopped".to_string(), 2)
+            ]
+        );
         let _ = (a, b);
     }
 
@@ -2810,10 +4929,18 @@ mod board {
     #[test]
     fn queued_task_and_idle_coordinator_with_zero_in_progress_triggers_reminder() {
         let t = team();
-        let task = t.create(ActorRequest::User, "fix navbar", Some(OnQueue)).unwrap();
+        let task = t
+            .create(ActorRequest::User, "fix navbar", Some(OnQueue))
+            .unwrap();
 
         t.hub
-            .set_state(&t.coord.id, &StateRequest { status: SessionStatus::Idle, last_reply: None })
+            .set_state(
+                &t.coord.id,
+                &StateRequest {
+                    status: SessionStatus::Idle,
+                    last_reply: None,
+                },
+            )
             .unwrap();
 
         let queued = inbox(&t.hub, &t.coord);
@@ -2829,10 +4956,18 @@ mod board {
     #[test]
     fn same_stop_again_within_window_gives_no_second_reminder() {
         let t = team();
-        let _task = t.create(ActorRequest::User, "fix navbar", Some(OnQueue)).unwrap();
+        let _task = t
+            .create(ActorRequest::User, "fix navbar", Some(OnQueue))
+            .unwrap();
 
         t.hub
-            .set_state(&t.coord.id, &StateRequest { status: SessionStatus::Idle, last_reply: None })
+            .set_state(
+                &t.coord.id,
+                &StateRequest {
+                    status: SessionStatus::Idle,
+                    last_reply: None,
+                },
+            )
             .unwrap();
         let msgs = inbox(&t.hub, &t.coord);
         assert_eq!(msgs.len(), 1);
@@ -2844,7 +4979,13 @@ mod board {
 
         // Stop again within the window
         t.hub
-            .set_state(&t.coord.id, &StateRequest { status: SessionStatus::Idle, last_reply: None })
+            .set_state(
+                &t.coord.id,
+                &StateRequest {
+                    status: SessionStatus::Idle,
+                    last_reply: None,
+                },
+            )
             .unwrap();
         // Still only the 1 previous delivered message; no second reminder was queued.
         assert_eq!(inbox(&t.hub, &t.coord).len(), 1);
@@ -2854,14 +4995,24 @@ mod board {
     #[test]
     fn task_in_working_with_wip_limit_1_gives_no_reminder() {
         let t = team();
-        let task1 = t.create(ActorRequest::User, "in progress task", Some(OnQueue)).unwrap();
+        let task1 = t
+            .create(ActorRequest::User, "in progress task", Some(OnQueue))
+            .unwrap();
         t.mv(&task1, Working).unwrap();
         t.hub.take(&t.coord.id).unwrap();
 
-        let _task2 = t.create(ActorRequest::User, "queued task", Some(OnQueue)).unwrap();
+        let _task2 = t
+            .create(ActorRequest::User, "queued task", Some(OnQueue))
+            .unwrap();
 
         t.hub
-            .set_state(&t.coord.id, &StateRequest { status: SessionStatus::Idle, last_reply: None })
+            .set_state(
+                &t.coord.id,
+                &StateRequest {
+                    status: SessionStatus::Idle,
+                    last_reply: None,
+                },
+            )
             .unwrap();
         assert!(inbox(&t.hub, &t.coord).is_empty());
     }
@@ -2870,7 +5021,13 @@ mod board {
     fn empty_queue_gives_no_reminder() {
         let t = team();
         t.hub
-            .set_state(&t.coord.id, &StateRequest { status: SessionStatus::Idle, last_reply: None })
+            .set_state(
+                &t.coord.id,
+                &StateRequest {
+                    status: SessionStatus::Idle,
+                    last_reply: None,
+                },
+            )
             .unwrap();
         assert!(inbox(&t.hub, &t.coord).is_empty());
     }
@@ -2881,7 +5038,13 @@ mod board {
         let _task = t.create(ActorRequest::User, "task", Some(OnQueue)).unwrap();
 
         t.hub
-            .set_state(&t.coder.id, &StateRequest { status: SessionStatus::Idle, last_reply: None })
+            .set_state(
+                &t.coder.id,
+                &StateRequest {
+                    status: SessionStatus::Idle,
+                    last_reply: None,
+                },
+            )
             .unwrap();
         assert!(inbox(&t.hub, &t.coder).is_empty());
         assert!(inbox(&t.hub, &t.coord).is_empty());
@@ -2891,11 +5054,18 @@ mod board {
     fn queue_reminder_caps_at_five_keys() {
         let t = team();
         for i in 1..=6 {
-            t.create(ActorRequest::User, &format!("task {i}"), Some(OnQueue)).unwrap();
+            t.create(ActorRequest::User, &format!("task {i}"), Some(OnQueue))
+                .unwrap();
         }
 
         t.hub
-            .set_state(&t.coord.id, &StateRequest { status: SessionStatus::Idle, last_reply: None })
+            .set_state(
+                &t.coord.id,
+                &StateRequest {
+                    status: SessionStatus::Idle,
+                    last_reply: None,
+                },
+            )
             .unwrap();
 
         let queued = inbox(&t.hub, &t.coord);
@@ -2924,10 +5094,23 @@ mod board {
         };
         // Resets in an hour: the task waits, the user is told, nothing resumes yet.
         let later = jgt_core::now_ms() + 60 * 60 * 1000;
-        t.hub.add_task_event(&task.id, None, &finished(later)).unwrap();
+        t.hub
+            .add_task_event(&task.id, None, &finished(later))
+            .unwrap();
         let waiting = t.get(&task).waiting.unwrap();
-        assert_eq!((waiting.kind, waiting.until, waiting.reason.as_str()), (WaitingKind::UsageLimit, Some(later), "usage limit, resets 17:00"));
-        assert!(notices(&t.hub, &t.coord).iter().any(|m| m.body.contains("usage limit, resets 17:00")));
+        assert_eq!(
+            (waiting.kind, waiting.until, waiting.reason.as_str()),
+            (
+                WaitingKind::UsageLimit,
+                Some(later),
+                "usage limit, resets 17:00"
+            )
+        );
+        assert!(
+            notices(&t.hub, &t.coord)
+                .iter()
+                .any(|m| m.body.contains("usage limit, resets 17:00"))
+        );
         assert!(t.hub.resume_usage_limits().unwrap().is_empty());
         // The team cannot go on, nor clear the flag itself.
         conflict(t.mv(&task, Testing));
@@ -2937,16 +5120,27 @@ mod board {
 
         // Reset 3 minutes ago (more than the 2-minute grace): cleared, and the Coordinator is told.
         let past = jgt_core::now_ms() - 3 * 60 * 1000;
-        t.hub.add_task_event(&task.id, None, &finished(past)).unwrap();
+        t.hub
+            .add_task_event(&task.id, None, &finished(past))
+            .unwrap();
         let before = inbox(&t.hub, &t.coord).len();
         let wake = t.hub.resume_usage_limits().unwrap();
-        assert_eq!(wake.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [t.coord.id.as_str()]);
+        assert_eq!(
+            wake.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            [t.coord.id.as_str()]
+        );
         assert_eq!(t.get(&task).waiting, None);
         let got = inbox(&t.hub, &t.coord);
         assert_eq!(got.len(), before + 1);
         let text = &got.last().unwrap().body;
-        assert!(text.starts_with("[jg-team-dev] Usage limit reset: resume JGT-1 \"feature\""), "{text}");
-        assert!(text.contains("Resume brief: /p/.team/runs/r/briefs/resume-coder-1.md"), "{text}");
+        assert!(
+            text.starts_with("[jg-team-dev] Usage limit reset: resume JGT-1 \"feature\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("Resume brief: /p/.team/runs/r/briefs/resume-coder-1.md"),
+            "{text}"
+        );
         // Once only.
         assert!(t.hub.resume_usage_limits().unwrap().is_empty());
         t.mv(&task, Testing).unwrap();
@@ -3361,11 +5555,7 @@ mod board {
         assert!(card_no_review.current_worker.is_none());
         assert!(card_no_review.review_result.is_none());
 
-        let t_max = [
-            &card_changes,
-            &card_approved,
-            &card_no_review,
-        ]
+        let t_max = [&card_changes, &card_approved, &card_no_review]
         .into_iter()
         .map(|c| {
             t.events(c)
@@ -3405,17 +5595,27 @@ mod board {
         let coder = session(&t.hub, "coder", "coder", WS, Some(&t.coord.id));
         let task = t.working("feature");
         let mut req = PatchTaskRequest::new(t.coordinator());
-        req.waiting = Some(Some(WaitingInput { reason: "which color?".into(), question_id: None }));
+        req.waiting = Some(Some(WaitingInput {
+            reason: "which color?".into(),
+            question_id: None,
+        }));
         t.hub.patch_task(&task.id, None, &req).unwrap();
         t.hub
-            .add_task_event(&task.id, None, &TaskEventRequest {
+            .add_task_event(
+                &task.id,
+                None,
+                &TaskEventRequest {
                 actor: as_session(&coder),
                 kind: TaskEventKind::WorkerFinished,
                 body: String::new(),
                 meta: serde_json::json!({ "usage_limit": { "resets": "17:00", "until": 1 } }),
-            })
+                },
+            )
             .unwrap();
-        assert_eq!(t.get(&task).waiting.map(|w| w.kind), Some(WaitingKind::Question));
+        assert_eq!(
+            t.get(&task).waiting.map(|w| w.kind),
+            Some(WaitingKind::Question)
+        );
     }
 
     // ── K-4: comments, notifications, archive ───────────────────────────────
@@ -3424,14 +5624,26 @@ mod board {
     fn a_comment_reaches_the_coordinator() {
         let t = team();
         let task = t.create(ActorRequest::User, "navbar", None).unwrap();
-        let comment = |actor| TaskEventRequest { actor, kind: TaskEventKind::Comment, body: " make it blue ".into(), meta: serde_json::Value::Null };
-        t.hub.add_task_event(&task.id, None, &comment(ActorRequest::User)).unwrap();
+        let comment = |actor| TaskEventRequest {
+            actor,
+            kind: TaskEventKind::Comment,
+            body: " make it blue ".into(),
+            meta: serde_json::Value::Null,
+        };
+        t.hub
+            .add_task_event(&task.id, None, &comment(ActorRequest::User))
+            .unwrap();
         let got = inbox(&t.hub, &t.coord);
         assert_eq!(got.len(), 1);
-        assert_eq!(got[0].body, "[jg-team-dev] Comment on JGT-1 \"navbar\": make it blue");
+        assert_eq!(
+            got[0].body,
+            "[jg-team-dev] Comment on JGT-1 \"navbar\": make it blue"
+        );
         assert_eq!(got[0].meta["task_id"], task.id.as_str());
         // The Coordinator's own comments are not echoed back to it.
-        t.hub.add_task_event(&task.id, None, &comment(t.coordinator())).unwrap();
+        t.hub
+            .add_task_event(&task.id, None, &comment(t.coordinator()))
+            .unwrap();
         assert_eq!(inbox(&t.hub, &t.coord).len(), 1);
     }
 
@@ -3441,7 +5653,10 @@ mod board {
         // Waiting set by the Coordinator (an open question).
         let task = t.working("question");
         let mut req = PatchTaskRequest::new(t.coordinator());
-        req.waiting = Some(Some(WaitingInput { reason: "which color?".into(), question_id: None }));
+        req.waiting = Some(Some(WaitingInput {
+            reason: "which color?".into(),
+            question_id: None,
+        }));
         t.hub.patch_task(&task.id, None, &req).unwrap();
         let n = notices(&t.hub, &t.coord);
         assert_eq!(n.len(), 1);
@@ -3460,17 +5675,30 @@ mod board {
         let done = t.working("done");
         t.pass(&done, ReviewDecision::Approved, vec![]);
         t.mv(&done, Done).unwrap();
-        assert!(notices(&t.hub, &t.coord).iter().any(|m| m.meta_str("title") == Some("JGT-2 is Done")));
+        assert!(
+            notices(&t.hub, &t.coord)
+                .iter()
+                .any(|m| m.meta_str("title") == Some("JGT-2 is Done"))
+        );
         let mine = t.create(ActorRequest::User, "mine", None).unwrap();
         t.user_move(&mine, Done);
-        assert!(!notices(&t.hub, &t.coord).iter().any(|m| m.meta_str("title") == Some("JGT-3 is Done")));
+        assert!(
+            !notices(&t.hub, &t.coord)
+                .iter()
+                .any(|m| m.meta_str("title") == Some("JGT-3 is Done"))
+        );
     }
 
     fn done_task(t: &Team, title: &str, days_ago: i64) -> Task {
         let task = t.create(ActorRequest::User, title, None).unwrap();
         t.user_move(&task, Done);
         let at = jgt_core::now_ms() - days_ago * 24 * 60 * 60 * 1000;
-        t.hub.db.board::<_, rusqlite::Error>(|b| b.set_columns(&task.id, &[("done_at", &at as &dyn rusqlite::ToSql)])).unwrap();
+        t.hub
+            .db
+            .board::<_, rusqlite::Error>(|b| {
+                b.set_columns(&task.id, &[("done_at", &at as &dyn rusqlite::ToSql)])
+            })
+            .unwrap();
         t.get(&task)
     }
 
@@ -3483,16 +5711,38 @@ mod board {
         assert_eq!(t.hub.archive_done_tasks().unwrap(), 1);
         assert!(t.get(&old).archived);
         assert!(!t.get(&recent).archived);
-        assert_eq!(t.get(&recent).position, 0, "Done is numbered again without the archived task");
-        assert!(t.events(&old).iter().any(|e| e.kind == TaskEventKind::Archived && e.actor == Actor::Hub));
+        assert_eq!(
+            t.get(&recent).position,
+            0,
+            "Done is numbered again without the archived task"
+        );
+        assert!(
+            t.events(&old)
+                .iter()
+                .any(|e| e.kind == TaskEventKind::Archived && e.actor == Actor::Hub)
+        );
         let mut events = vec![];
         while let Ok(e) = rx.try_recv() {
             events.push(e);
         }
-        assert!(events.iter().any(|e| matches!(e, Event::Task { task } if task.id == old.id && task.archived)));
-        let shown: Vec<String> = t.hub.tasks(WS, false).unwrap().into_iter().map(|x| x.title).collect();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Task { task } if task.id == old.id && task.archived))
+        );
+        let shown: Vec<String> = t
+            .hub
+            .tasks(WS, false)
+            .unwrap()
+            .into_iter()
+            .map(|x| x.title)
+            .collect();
         assert_eq!(shown, ["recent"]);
-        assert_eq!(t.hub.tasks(WS, true).unwrap().len(), 2, "archived tasks are kept");
+        assert_eq!(
+            t.hub.tasks(WS, true).unwrap().len(),
+            2,
+            "archived tasks are kept"
+        );
         assert_eq!(t.hub.archive_done_tasks().unwrap(), 0, "once");
     }
 
@@ -3516,12 +5766,21 @@ mod board {
         let coord_a = session(&hub, "coord_a", jgt_core::COORDINATOR, folder_a, None);
         let worker_a = session(&hub, "worker_a", "coder", folder_a, Some(&coord_a.id));
         let archived_a = session(&hub, "archived_a", "reviewer", folder_a, Some(&coord_a.id));
-        hub.patch(&archived_a.id, &PatchSessionRequest { archived: Some(true), ..Default::default() }, true).unwrap();
+        hub.patch(
+            &archived_a.id,
+            &PatchSessionRequest {
+                archived: Some(true),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
 
         let coord_b = session(&hub, "coord_b", jgt_core::COORDINATOR, folder_b, None);
         let worker_b = session(&hub, "worker_b", "coder", folder_b, Some(&coord_b.id));
 
-        let task_a1 = hub.create_task(&CreateTaskRequest {
+        let task_a1 = hub
+            .create_task(&CreateTaskRequest {
             actor: ActorRequest::User,
             workspace: folder_a.into(),
             title: "task a1".into(),
@@ -3529,8 +5788,10 @@ mod board {
             priority: None,
             status: None,
             parent_id: None,
-        }).unwrap();
-        let task_a2 = hub.create_task(&CreateTaskRequest {
+            })
+            .unwrap();
+        let task_a2 = hub
+            .create_task(&CreateTaskRequest {
             actor: ActorRequest::User,
             workspace: folder_a.into(),
             title: "task a2".into(),
@@ -3538,10 +5799,15 @@ mod board {
             priority: None,
             status: None,
             parent_id: None,
-        }).unwrap();
-        assert_eq!((task_a1.key.as_str(), task_a2.key.as_str()), ("JGT-1", "JGT-2"));
+            })
+            .unwrap();
+        assert_eq!(
+            (task_a1.key.as_str(), task_a2.key.as_str()),
+            ("JGT-1", "JGT-2")
+        );
 
-        let task_b1 = hub.create_task(&CreateTaskRequest {
+        let task_b1 = hub
+            .create_task(&CreateTaskRequest {
             actor: ActorRequest::User,
             workspace: folder_b.into(),
             title: "task b1".into(),
@@ -3549,7 +5815,8 @@ mod board {
             priority: None,
             status: None,
             parent_id: None,
-        }).unwrap();
+            })
+            .unwrap();
         assert_eq!(task_b1.key.as_str(), "JGT-1");
 
         let all_sessions = hub.db.sessions(true).unwrap();
@@ -3574,17 +5841,22 @@ mod board {
         assert!(remaining_sessions.iter().any(|s| s.id == coord_b.id));
         assert!(remaining_sessions.iter().any(|s| s.id == worker_b.id));
         assert_eq!(hub.tasks(folder_b, true).unwrap().len(), 1);
-        assert_eq!(hub.task(&task_b1.id, Some(folder_b)).unwrap().id, task_b1.id);
+        assert_eq!(
+            hub.task(&task_b1.id, Some(folder_b)).unwrap().id,
+            task_b1.id
+        );
 
-        let task_a3 = hub.create_task(&CreateTaskRequest {
-            actor: ActorRequest::User,
-            workspace: folder_a.into(),
-            title: "task a3".into(),
-            description: String::new(),
-            priority: None,
-            status: None,
-            parent_id: None,
-        }).unwrap();
+        let task_a3 = hub
+            .create_task(&CreateTaskRequest {
+                actor: ActorRequest::User,
+                workspace: folder_a.into(),
+                title: "task a3".into(),
+                description: String::new(),
+                priority: None,
+                status: None,
+                parent_id: None,
+            })
+            .unwrap();
         assert_eq!(task_a3.key, "JGT-3");
     }
 
@@ -3597,7 +5869,9 @@ mod board {
         set_team_type(&t, TeamType::Independent);
 
         for (index, to) in [ToCommit, ToPush, ToOpenPr].into_iter().enumerate() {
-            let task = t.create(ActorRequest::User, &format!("card-{index}"), None).unwrap();
+            let task = t
+                .create(ActorRequest::User, &format!("card-{index}"), None)
+                .unwrap();
             let why = conflict(t.mv(&task, to));
             assert!(why.contains("hidden for independent teams"), "{why}");
             assert_eq!(t.get(&task).status, Backlog);
@@ -3609,7 +5883,9 @@ mod board {
             &task.id,
             None,
             &MoveTaskRequest {
-                actor: ActorRequest::Session { session: t.coder.id.clone() },
+                actor: ActorRequest::Session {
+                    session: t.coder.id.clone(),
+                },
                 to: ToCommit,
                 position: None,
                 reason: None,
@@ -3620,7 +5896,9 @@ mod board {
             &task.id,
             None,
             &MoveTaskRequest {
-                actor: ActorRequest::Session { session: t.coder.id.clone() },
+                actor: ActorRequest::Session {
+                    session: t.coder.id.clone(),
+                },
                 to: OnQueue,
                 position: None,
                 reason: None,
@@ -3631,20 +5909,820 @@ mod board {
     }
 
     #[test]
-    fn independent_routing_skips_hidden_columns_and_keeps_git_steps() {
-        let folder = temp_project("independent-routing");
+    fn independent_done_requests_route_to_merge_with_only_premerge_steps_for_every_git_policy() {
+        let folder = repo_without_remote("independent-routing");
         let t = team_in(folder.to_str().unwrap());
         set_team_type(&t, TeamType::Independent);
-        t.set_git_switches(false, false, false, false);
-        let task = t.working("feature");
-        let reviewed = t.pass(&task, ReviewDecision::Approved, vec![]);
-        let resp = t.mv_full(&reviewed, Done).unwrap();
+        for bits in 0..16u8 {
+            let switches = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0];
+            t.set_git_switches(switches[0], switches[1], switches[2], switches[3]);
+            let task = t.working(&format!("feature-{bits}"));
+            let reviewed = t.pass(&task, ReviewDecision::Approved, vec![]);
+            let resp = t.mv_full(&reviewed, Done).unwrap();
+            assert_eq!(resp.task.status, ToMerge, "{switches:?}");
+            assert_eq!(
+                resp.git_steps,
+                ["commit", "push", "open_pr"],
+                "{switches:?}"
+            );
+            assert!(
+                !resp.git_steps.iter().any(|step| step == "merge_pr"),
+                "{switches:?}"
+            );
+
+            let events = t.events(&resp.task);
+            let move_event = events
+                .iter()
+                .rfind(|event| event.kind == TaskEventKind::Moved)
+                .unwrap();
+            assert_eq!(
+                move_event.body,
+                "routed to To merge for independent Git work"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn independent_done_requests_require_green_tests_and_a_review() {
+        let folder = temp_project("independent-done-gates");
+        let t = team_in(folder.to_str().unwrap());
+        set_team_type(&t, TeamType::Independent);
+
+        let no_test = t.working("no test");
+        t.user_move(&no_test, Review);
+        let why = conflict(t.user_mv_full(&no_test, Done));
+        assert!(why.contains("needs a green test of this pass"), "{why}");
+        assert_eq!(t.get(&no_test).status, Review);
+        t.user_move(&no_test, Backlog);
+
+        let no_review = t.working("no review");
+        t.mv(&no_review, Testing).unwrap();
+        t.test(&no_review, TestStatus::Pass).unwrap();
+        t.mv(&no_review, Review).unwrap();
+        let why = conflict(t.user_mv_full(&no_review, Done));
+        assert!(why.contains("needs a review of this pass"), "{why}");
+        assert_eq!(t.get(&no_review).status, Review);
+        t.user_move(&no_review, Backlog);
+
+        let red_test = t.working("red test");
+        t.mv(&red_test, Testing).unwrap();
+        t.test(&red_test, TestStatus::Fail).unwrap();
+        t.user_move(&red_test, Review);
+        t.review(&red_test, ReviewDecision::Approved, vec![])
+            .unwrap();
+        let why = conflict(t.user_mv_full(&red_test, Done));
+        assert!(why.contains("needs a green test of this pass"), "{why}");
+        assert_eq!(t.get(&red_test).status, Review);
+        t.user_move(&red_test, Backlog);
+
+        let untested_manual_move = t.working("untested manual move");
+        let resp = t.user_mv_full(&untested_manual_move, ToMerge).unwrap();
+        assert_eq!(resp.task.status, ToMerge);
+        assert!(resp.git_steps.is_empty());
+
+        let reviewed = t.working("manual ready move");
+        let reviewed = t.pass(&reviewed, ReviewDecision::Approved, vec![]);
+        let resp = t.user_mv_full(&reviewed, Done).unwrap();
         assert_eq!(resp.task.status, ToMerge);
         assert_eq!(resp.git_steps, ["commit", "push", "open_pr"]);
+        assert!(!resp.git_steps.iter().any(|step| step == "merge_pr"));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 
-        let events = t.events(&resp.task);
-        let move_event = events.iter().rfind(|event| event.kind == TaskEventKind::Moved).unwrap();
-        assert_eq!(move_event.body, "routed to To merge: auto-commit OFF");
+    #[test]
+    fn independent_done_gate_refuses_every_actor_and_ignores_display_metadata() {
+        let folder = temp_project("independent-done-gate");
+        let t = team_in(folder.to_str().unwrap());
+        let task = t.create(ActorRequest::User, "pending merge", None).unwrap();
+        let task = t.user_move(&task, ToMerge);
+        assert!(
+            t.hub
+                .db
+                .board(|b| b.task_merge_binding(&task.id))
+                .unwrap()
+                .is_none()
+        );
+        let mut display = PatchTaskRequest::new(t.coordinator());
+        display.pr_url = Some(Some("https://example.test/pull/123".into()));
+        display.pipeline_status = Some(jgt_core::PipelineStatus::Passed);
+        let task = t.hub.patch_task(&task.id, None, &display).unwrap();
+        set_team_type(&t, TeamType::Independent);
+
+        let user_why = conflict(t.hub.move_task(
+            &task.id,
+            None,
+            &MoveTaskRequest {
+                actor: ActorRequest::User,
+                to: Done,
+                position: None,
+                reason: Some("PR merged".into()),
+            },
+        ));
+        assert!(
+            user_why.contains("matching pull request is merged"),
+            "{user_why}"
+        );
+
+        let coordinator_why = conflict(t.mv_with_reason(&task, Done, "the PR is merged"));
+        assert!(
+            coordinator_why.contains("matching pull request is merged"),
+            "{coordinator_why}"
+        );
+
+        let worker_move = t.hub.move_task(
+            &task.id,
+            None,
+            &MoveTaskRequest {
+                actor: as_session(&t.coder),
+                to: Done,
+                position: None,
+                reason: Some("merged".into()),
+            },
+        );
+        forbidden(worker_move);
+        let unchanged = t.get(&task);
+        assert_eq!(unchanged.status, ToMerge);
+        assert_eq!(
+            unchanged.pr_url.as_deref(),
+            Some("https://example.test/pull/123")
+        );
+        assert_eq!(unchanged.pipeline_status, jgt_core::PipelineStatus::Passed);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn independent_multi_repository_rejects_single_pr_fallback() {
+        let folder = temp_project("merge-multi-fallback");
+        let t = team_in(folder.to_str().unwrap());
+        set_team_type(&t, TeamType::Independent);
+        // A legacy single-branch binding can predate the child repositories.
+        let task = task_in_to_merge(&t, "partial merge", true);
+        let expected = expected_merge_identity(&t, &task);
+        let verifier = std::sync::Arc::new(FakeMergeVerifier::new(
+            &t.ws,
+            Ok(Some(expected.repository.clone())),
+            Ok(Some(PullRequestVerification {
+                verified_for: expected.clone(),
+                pull_request: observed_merge(&expected),
+            })),
+        ));
+        t.hub.set_merge_verifier_for_test(verifier.clone());
+        for child in ["api", "web"] {
+            std::fs::create_dir_all(folder.join(child).join(".git")).unwrap();
+        }
+        let why = conflict(t.mv_full(&task, Done));
+        assert!(why.contains("trusted expected repository"), "{why}");
+        assert_eq!(t.get(&task).status, ToMerge);
+        assert!(verifier.requests.lock().unwrap().is_empty());
+
+        let working = t.working("multi repository review");
+        let reviewed = t.pass(&working, ReviewDecision::Approved, vec![]);
+        assert!(t.mv_full(&reviewed, Done).is_err());
+        assert_eq!(t.get(&reviewed).status, Review);
+        let _ = std::fs::remove_dir_all(folder);
+        let why = conflict(t.mv_full(&task, Done));
+        assert!(why.contains("trusted expected repository"), "{why}");
+        assert_eq!(t.get(&task).status, ToMerge);
+    }
+
+    #[test]
+    fn independent_done_rejects_a_matching_merged_pr_without_reviewed_content_evidence() {
+        let folder = temp_project("merge-verify-success");
+        let t = team_in(folder.to_str().unwrap());
+        set_team_type(&t, TeamType::Independent);
+        let task = task_in_to_merge(&t, "verified pull request", true);
+        let expected = expected_merge_identity(&t, &task);
+        let verifier = std::sync::Arc::new(FakeMergeVerifier::new(
+            &t.ws,
+            Ok(Some(expected.repository.clone())),
+            Ok(Some(PullRequestVerification {
+                verified_for: expected.clone(),
+                pull_request: observed_merge(&expected),
+            })),
+        ));
+        t.hub.set_merge_verifier_for_test(verifier.clone());
+
+        let why = conflict(t.mv_full(&task, Done));
+        assert!(
+            why.contains("reviewed-content-to-PR evidence is unavailable"),
+            "{why}"
+        );
+        assert_eq!(t.get(&task).status, ToMerge);
+        let requests = verifier.requests.lock().unwrap();
+        assert_eq!(requests.as_slice(), [expected]);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn reopened_task_cannot_complete_using_an_old_merged_pr_on_the_reused_branch() {
+        let folder = temp_project("merge-reused-branch");
+        let t = team_in(folder.to_str().unwrap());
+        let working = t.working("reused branch");
+        let reviewed = t.pass(&working, ReviewDecision::Approved, vec![]);
+        let mut patch = PatchTaskRequest::new(t.coordinator());
+        patch.pr_url = Some(Some("https://example.test/org/project/pull/42".into()));
+        let reviewed = t.hub.patch_task(&reviewed.id, None, &patch).unwrap();
+        let done = t.user_mv_full(&reviewed, Done).unwrap().task;
+        assert_eq!(done.status, Done);
+        let reopened = t.user_move(&done, OnQueue);
+        set_team_type(&t, TeamType::Independent);
+        let working = t.mv(&reopened, Working).unwrap();
+        let reviewed = t.pass(&working, ReviewDecision::Approved, vec![]);
+        let task = t.mv_full(&reviewed, Done).unwrap().task;
+        assert_eq!(task.pr_url, done.pr_url);
+        let expected = expected_merge_identity(&t, &task);
+        let verifier = std::sync::Arc::new(FakeMergeVerifier::new(
+            &t.ws,
+            Ok(Some(expected.repository.clone())),
+            Ok(Some(PullRequestVerification {
+                verified_for: expected.clone(),
+                pull_request: observed_merge(&expected),
+            })),
+        ));
+        let tree = "b".repeat(40);
+        t.hub.db.board(|b| b.c.execute("UPDATE task_merge_bindings SET reviewed_tree = ?1 WHERE task_id = ?2", rusqlite::params![tree, task.id]).map(|_| ())).unwrap();
+        *verifier.tree.lock().unwrap() = Some(ReviewedTree::new(&tree).unwrap());
+        t.hub.set_merge_verifier_for_test(verifier.clone());
+        let why = conflict(t.mv_full(&task, Done));
+        assert!(
+            why.contains("earlier task cycle"),
+            "{why}"
+        );
+        assert_eq!(t.get(&task).status, ToMerge);
+        assert_eq!(verifier.requests.lock().unwrap().as_slice(), [expected]);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn default_team_can_move_from_to_merge_to_done_without_reviewed_content_evidence() {
+        let t = team();
+        t.set_git_switches(true, true, true, false);
+        let working = t.working("default completion");
+        let reviewed = t.pass(&working, ReviewDecision::Approved, vec![]);
+        let task = t.mv_full(&reviewed, Done).unwrap().task;
+        assert_eq!(task.status, ToMerge);
+        assert_eq!(t.user_mv_full(&task, Done).unwrap().task.status, Done);
+    }
+
+    #[test]
+    fn hub_rejects_synthetic_merges_after_restart_without_reviewed_content_evidence() {
+        for (provider, repository, program) in [
+            (HostingProvider::GitHub, "org/project", "gh"),
+            (HostingProvider::GitLab, "org/group/project", "glab"),
+        ] {
+            let folder = temp_project(&format!("merge-restart-{program}"));
+            let workspace = folder.join("workspace");
+            std::fs::create_dir_all(&workspace).unwrap();
+            let data_dir = folder.join("data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            let db_path = folder.join("hub.db");
+            let workspace = workspace.to_str().unwrap().to_string();
+            let response = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let commands = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let verifier = recording_cli_verifier(
+                &workspace,
+                provider,
+                repository,
+                response.clone(),
+                commands.clone(),
+            );
+
+            let t = team_with_verifier_in(&workspace, &data_dir, &db_path, verifier.clone());
+            set_team_type_at(&t, &data_dir, TeamType::Independent);
+            let task = task_in_to_merge(&t, "verified after restart", true);
+            let binding = t
+                .hub
+                .db
+                .board(|b| b.task_merge_binding(&task.id))
+                .unwrap()
+                .unwrap();
+            assert_eq!(binding.task_title, task.title);
+            assert_eq!(binding.branch, "feature/jgt-1-verified-after-restart");
+            *response.lock().unwrap() = Some(synthetic_provider_response(
+                provider,
+                repository,
+                repository,
+                &binding.branch,
+                &binding.branch,
+                true,
+            ));
+            drop(t);
+
+            let restarted = team_with_verifier_in(&workspace, &data_dir, &db_path, verifier);
+            let reloaded = restarted.hub.task(&task.id, None).unwrap();
+            let reopened_binding = restarted
+                .hub
+                .db
+                .board(|b| b.task_merge_binding(&task.id))
+                .unwrap()
+                .unwrap();
+            assert_eq!(reopened_binding, binding);
+            let why = conflict(restarted.mv_full(&reloaded, Done));
+            assert!(
+                why.contains("reviewed-content-to-PR evidence is unavailable"),
+                "{program}: {why}"
+            );
+            assert_eq!(restarted.get(&reloaded).status, ToMerge);
+            let commands = commands.lock().unwrap();
+            assert_eq!(commands.len(), 1, "{program}");
+            assert_eq!(commands[0].program, program);
+            assert!(
+                commands[0]
+                    .argv
+                    .iter()
+                    .any(|argument| argument.contains("42")),
+                "{commands:?}"
+            );
+            drop(commands);
+            drop(restarted);
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+    }
+
+    #[test]
+    fn production_hub_resolves_repository_identity_without_running_a_cli_when_unregistered() {
+        let folder = temp_project("production-merge-verifier-no-identity");
+        let workspace = folder.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let data_dir = folder.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let db_path = folder.join("hub.db");
+        let workspace = workspace.to_str().unwrap().to_string();
+        let t = team_with_host_verifier_in(&workspace, &data_dir, &db_path);
+        set_team_type_at(&t, &data_dir, TeamType::Independent);
+        let task = task_in_to_merge(&t, "unregistered repository", true);
+
+        let why = conflict(t.mv_full(&task, Done));
+        assert!(
+            why.contains("trusted expected repository is missing"),
+            "{why}"
+        );
+        assert_eq!(t.get(&task).status, ToMerge);
+        drop(t);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn cli_provider_failures_wrong_repository_branch_and_open_pr_stay_in_to_merge() {
+        #[derive(Clone, Copy)]
+        enum Fault {
+            MissingCli,
+            BadResponse,
+            WrongRepository,
+            WrongBranch,
+            Open,
+        }
+
+        let cases = [
+            (HostingProvider::GitHub, "org/project", Fault::MissingCli),
+            (HostingProvider::GitHub, "org/project", Fault::BadResponse),
+            (
+                HostingProvider::GitHub,
+                "org/project",
+                Fault::WrongRepository,
+            ),
+            (HostingProvider::GitHub, "org/project", Fault::WrongBranch),
+            (HostingProvider::GitHub, "org/project", Fault::Open),
+            (
+                HostingProvider::GitLab,
+                "org/group/project",
+                Fault::MissingCli,
+            ),
+            (
+                HostingProvider::GitLab,
+                "org/group/project",
+                Fault::BadResponse,
+            ),
+            (
+                HostingProvider::GitLab,
+                "org/group/project",
+                Fault::WrongRepository,
+            ),
+            (
+                HostingProvider::GitLab,
+                "org/group/project",
+                Fault::WrongBranch,
+            ),
+            (HostingProvider::GitLab, "org/group/project", Fault::Open),
+        ];
+
+        for (index, (provider, repository, fault)) in cases.into_iter().enumerate() {
+            let folder = temp_project(&format!("cli-merge-failure-{index}"));
+            let t = team_in(folder.to_str().unwrap());
+            set_team_type(&t, TeamType::Independent);
+            let task = task_in_to_merge(&t, "failed provider check", true);
+            let binding = t
+                .hub
+                .db
+                .board(|b| b.task_merge_binding(&task.id))
+                .unwrap()
+                .unwrap();
+            let response_repository = if matches!(fault, Fault::WrongRepository) {
+                "other/repository"
+            } else {
+                repository
+            };
+            let response_branch = if matches!(fault, Fault::WrongBranch) {
+                "other-branch"
+            } else {
+                &binding.branch
+            };
+            let response = match fault {
+                Fault::MissingCli => None,
+                Fault::BadResponse => Some("not-json".into()),
+                Fault::WrongRepository | Fault::WrongBranch | Fault::Open => {
+                    Some(synthetic_provider_response(
+                        provider,
+                        repository,
+                        response_repository,
+                        &binding.branch,
+                        response_branch,
+                        !matches!(fault, Fault::Open),
+                    ))
+                }
+            };
+            let response = std::sync::Arc::new(std::sync::Mutex::new(response));
+            let commands = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let verifier = recording_cli_verifier(
+                &task.workspace,
+                provider,
+                repository,
+                response,
+                commands.clone(),
+            );
+            t.hub.set_merge_verifier_for_test(verifier);
+
+            let why = conflict(t.mv_full(&task, Done));
+            assert!(
+                why.contains("matching pull request is merged"),
+                "case {index}: {why}"
+            );
+            assert_eq!(t.get(&task).status, ToMerge, "case {index}");
+            assert_eq!(commands.lock().unwrap().len(), 1, "case {index}");
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+    }
+
+    #[test]
+    fn independent_done_rejects_a_changed_title_or_git_policy_without_reviewed_content_evidence() {
+        for change_title in [true, false] {
+            let folder = temp_project(if change_title {
+                "merge-title-changed"
+            } else {
+                "merge-policy-changed"
+            });
+            let t = team_in(folder.to_str().unwrap());
+            set_team_type(&t, TeamType::Independent);
+            let task = task_in_to_merge(&t, "bound task title", true);
+            let mut expected = expected_merge_identity(&t, &task);
+            if change_title {
+                let mut patch = PatchTaskRequest::new(ActorRequest::User);
+                patch.title = Some("edited after branch binding".into());
+                t.hub.patch_task(&task.id, None, &patch).unwrap();
+            } else {
+                let mut config = t.hub.config();
+                config.git.branch_pattern = "changed/{key}".into();
+                *t.hub.config.write().unwrap() = config;
+            }
+
+            expected.task_updated_at = t.get(&task).updated_at;
+            let verifier = std::sync::Arc::new(FakeMergeVerifier::new(
+                &t.ws,
+                Ok(Some(expected.repository.clone())),
+                Ok(Some(PullRequestVerification {
+                    verified_for: expected.clone(),
+                    pull_request: observed_merge(&expected),
+                })),
+            ));
+            t.hub.set_merge_verifier_for_test(verifier.clone());
+            let why = conflict(t.mv_full(&task, Done));
+            assert!(
+                why.contains("reviewed-content-to-PR evidence is unavailable"),
+                "{why}"
+            );
+            assert_eq!(t.get(&task).status, ToMerge);
+            assert_eq!(verifier.requests.lock().unwrap()[0].branch, expected.branch);
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+    }
+
+    #[test]
+    fn independent_git_dispatch_binds_the_existing_worktree_branch() {
+        let folder = temp_project("merge-worktree-branch");
+        let t = team_in(folder.to_str().unwrap());
+        set_team_type(&t, TeamType::Independent);
+        let task = t.working("worktree branch");
+        let reviewed = t.pass(&task, ReviewDecision::Approved, vec![]);
+        let worktree = folder.join(".team/worktrees").join(task.key.to_lowercase());
+        std::fs::create_dir_all(&worktree).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "unexpected"])
+            .arg(&worktree)
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        let moved = t.mv_full(&reviewed, Done).unwrap();
+        assert_eq!(moved.branch.as_deref(), Some("unexpected"));
+        assert_eq!(
+            t.hub
+                .db
+                .board(|b| b.task_merge_binding(&task.id))
+                .unwrap()
+                .unwrap()
+                .branch,
+            "unexpected"
+        );
+        let mut patch = PatchTaskRequest::new(t.coordinator());
+        patch.pr_url = Some(Some("https://example.test/org/project/pull/42".into()));
+        let task = t.hub.patch_task(&task.id, None, &patch).unwrap();
+        let mut expected = expected_merge_identity(&t, &task);
+        expected.branch = "unexpected".into();
+        let verifier = std::sync::Arc::new(FakeMergeVerifier::new(
+            &t.ws,
+            Ok(Some(expected.repository.clone())),
+            Ok(Some(PullRequestVerification {
+                verified_for: expected.clone(),
+                pull_request: observed_merge(&expected),
+            })),
+        ));
+        t.hub.set_merge_verifier_for_test(verifier);
+        let why = conflict(t.mv_full(&task, Done));
+        assert!(
+            why.contains("reviewed-content-to-PR evidence is unavailable"),
+            "{why}"
+        );
+        assert_eq!(t.get(&task).status, ToMerge);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn a_matching_merged_pr_does_not_bypass_the_test_gate() {
+        let folder = temp_project("merge-verify-test-gate");
+        let t = team_in(folder.to_str().unwrap());
+        set_team_type(&t, TeamType::Independent);
+        let working = t.working("unverified task");
+        let mut task = t.user_move(&working, ToMerge);
+        let mut patch = PatchTaskRequest::new(t.coordinator());
+        patch.pr_url = Some(Some("https://example.test/org/project/pull/42".into()));
+        task = t.hub.patch_task(&task.id, None, &patch).unwrap();
+        let expected = expected_merge_identity(&t, &task);
+        let result = PullRequestVerification {
+            verified_for: expected.clone(),
+            pull_request: observed_merge(&expected),
+        };
+        t.hub
+            .set_merge_verifier_for_test(std::sync::Arc::new(FakeMergeVerifier::new(
+                &t.ws,
+                Ok(Some(expected.repository.clone())),
+                Ok(Some(result)),
+            )));
+
+        let why = conflict(t.mv_full(&task, Done));
+        assert!(why.contains("needs a green test of this pass"), "{why}");
+        assert_eq!(t.get(&task).status, ToMerge);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn independent_done_rejects_missing_unavailable_stale_and_mismatched_provider_data() {
+        #[derive(Clone, Copy)]
+        enum Fault {
+            MissingUrl,
+            MissingRepository,
+            Unavailable,
+            ProviderError,
+            MissingResult,
+            StaleResult,
+            MissingPrNumber,
+            MismatchedPrNumber,
+            MissingObservedRepository,
+            MismatchedRepository,
+            MissingObservedBranch,
+            MismatchedBranch,
+            NotMerged,
+        }
+
+        let cases = [
+            (Fault::MissingUrl, "the task has no PR number"),
+            (
+                Fault::MissingRepository,
+                "trusted expected repository is missing",
+            ),
+            (
+                Fault::Unavailable,
+                "trusted merge verification is unavailable",
+            ),
+            (Fault::ProviderError, "provider could not verify the merge"),
+            (Fault::MissingResult, "provider returned no PR"),
+            (Fault::StaleResult, "provider result is stale"),
+            (Fault::MissingPrNumber, "provider result has no PR number"),
+            (Fault::MismatchedPrNumber, "different PR number"),
+            (Fault::MissingObservedRepository, "no repository identity"),
+            (Fault::MismatchedRepository, "different repository"),
+            (Fault::MissingObservedBranch, "no head branch"),
+            (Fault::MismatchedBranch, "different task branch"),
+            (Fault::NotMerged, "not confirmed merged"),
+        ];
+
+        for (index, (fault, expected_reason)) in cases.into_iter().enumerate() {
+            let folder = temp_project(&format!("merge-verify-failure-{index}"));
+            let t = team_in(folder.to_str().unwrap());
+            set_team_type(&t, TeamType::Independent);
+            let task = task_in_to_merge(
+                &t,
+                "verified pull request",
+                !matches!(fault, Fault::MissingUrl),
+            );
+            let expected = expected_merge_identity(&t, &task);
+            let mut response = PullRequestVerification {
+                verified_for: expected.clone(),
+                pull_request: observed_merge(&expected),
+            };
+            let repository = match fault {
+                Fault::MissingRepository => Ok(None),
+                Fault::Unavailable => Err(MergeVerificationError::Unavailable),
+                _ => Ok(Some(expected.repository.clone())),
+            };
+            let result = match fault {
+                Fault::ProviderError => Err(MergeVerificationError::ProviderError),
+                Fault::MissingResult => Ok(None),
+                _ => {
+                    match fault {
+                        Fault::StaleResult => response.verified_for.task_updated_at += 1,
+                        Fault::MissingPrNumber => response.pull_request.number = None,
+                        Fault::MismatchedPrNumber => response.pull_request.number = Some(43),
+                        Fault::MissingObservedRepository => response.pull_request.repository = None,
+                        Fault::MismatchedRepository => {
+                            response.pull_request.repository = Some("other/repo".into())
+                        }
+                        Fault::MissingObservedBranch => response.pull_request.head_branch = None,
+                        Fault::MismatchedBranch => {
+                            response.pull_request.head_branch = Some("other-branch".into())
+                        }
+                        Fault::NotMerged => response.pull_request.merged = Some(false),
+                        _ => {}
+                    }
+                    Ok(Some(response))
+    }
+            };
+            let verifier = std::sync::Arc::new(FakeMergeVerifier::new(&t.ws, repository, result));
+            t.hub.set_merge_verifier_for_test(verifier);
+
+            let why = conflict(t.mv_full(&task, Done));
+            assert!(why.contains(expected_reason), "case {index}: {why}");
+            assert_eq!(t.get(&task).status, ToMerge, "case {index}");
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+    }
+
+    #[test]
+    fn review_transition_binds_only_current_verified_snapshot() {
+        let folder = temp_project("merge-snapshot-binding");
+        let t = team_in(folder.to_str().unwrap());
+        set_team_type(&t, TeamType::Independent);
+        let task = t.working("snapshot");
+        let worktree = folder.join(".team/worktrees").join(task.key.to_lowercase());
+        std::fs::create_dir_all(&worktree).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git").arg("-C").arg(&worktree).args(args).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        std::fs::write(worktree.join("file"), "base").unwrap();
+        git(&["add", "file"]);
+        git(&["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "base"]);
+        git(&["checkout", "-qb", "feature/jgt-1-snapshot"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        let start = git(&["rev-parse", "HEAD^{tree}"]);
+        std::fs::write(worktree.join("file"), "reviewed").unwrap();
+        let end = jgt_core::commit_plan::tree(&worktree).unwrap();
+        let root = "refs/jgt/jgt-1/commit-plan/epochs/000001";
+        git(&["update-ref", &format!("{root}/base"), &base]);
+        git(&["update-ref", &format!("{root}/rounds/000001-000001/start"), &start]);
+        git(&["update-ref", &format!("{root}/rounds/000001-000001/end"), &end]);
+        let reviewed = t.pass(&task, ReviewDecision::Approved, vec![]);
+        let task = t.mv_full(&reviewed, Done).unwrap().task;
+        let binding = t.hub.db.board(|b| b.task_merge_binding(&task.id)).unwrap().unwrap();
+        assert_eq!(binding.reviewed_tree.as_deref(), Some(end.as_str()));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn independent_done_requires_current_tree_and_rejects_used_pr() {
+        let folder = temp_project("merge-reviewed-tree");
+        let t = team_in(folder.to_str().unwrap());
+        set_team_type(&t, TeamType::Independent);
+        let task = task_in_to_merge(&t, "reviewed tree", true);
+        let expected = expected_merge_identity(&t, &task);
+        let verifier = std::sync::Arc::new(FakeMergeVerifier::new(&t.ws, Ok(Some(expected.repository.clone())), Ok(Some(PullRequestVerification { verified_for: expected.clone(), pull_request: observed_merge(&expected) }))));
+        t.hub.set_merge_verifier_for_test(verifier.clone());
+        assert!(conflict(t.mv_full(&task, Done)).contains("reviewed-content"));
+        let tree = "b".repeat(40);
+        t.hub.db.board(|b| b.c.execute("UPDATE task_merge_bindings SET reviewed_tree = ?1 WHERE task_id = ?2", rusqlite::params![tree, task.id]).map(|_| ())).unwrap();
+        *verifier.tree.lock().unwrap() = Some(ReviewedTree::new(&"c".repeat(40)).unwrap());
+        assert!(conflict(t.mv_full(&task, Done)).contains("provider"));
+        *verifier.tree.lock().unwrap() = Some(ReviewedTree::new(&tree).unwrap());
+        t.hub.db.board(|b| b.remember_pr(&task.id, expected.number)).unwrap();
+        assert!(conflict(t.mv_full(&task, Done)).contains("earlier task cycle"));
+        t.hub.db.board(|b| b.c.execute("DELETE FROM task_used_prs WHERE task_id = ?1", [&task.id]).map(|_| ())).unwrap();
+        assert_eq!(t.mv_full(&task, Done).unwrap().task.status, Done);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn independent_done_stays_blocked_when_task_changes_during_provider_verification() {
+        let folder = temp_project("merge-verify-stale-task");
+        let t = team_in(folder.to_str().unwrap());
+        set_team_type(&t, TeamType::Independent);
+        let task = task_in_to_merge(&t, "original task title", true);
+        let expected = expected_merge_identity(&t, &task);
+        let response = PullRequestVerification {
+            verified_for: expected.clone(),
+            pull_request: observed_merge(&expected),
+        };
+        let verifier = std::sync::Arc::new(FakeMergeVerifier::new(
+            &t.ws,
+            Ok(Some(expected.repository.clone())),
+            Ok(Some(response)),
+        ));
+        let tree = "b".repeat(40);
+        t.hub.db.board(|b| b.c.execute("UPDATE task_merge_bindings SET reviewed_tree = ?1 WHERE task_id = ?2", rusqlite::params![tree, task.id]).map(|_| ())).unwrap();
+        *verifier.tree.lock().unwrap() = Some(ReviewedTree::new(&tree).unwrap());
+        let hub = t.hub.clone();
+        let task_id = task.id.clone();
+        *verifier.on_verify.lock().unwrap() = Some(Box::new(move || {
+            let mut patch = PatchTaskRequest::new(ActorRequest::User);
+            patch.title = Some("changed during verification".into());
+            hub.patch_task(&task_id, None, &patch).unwrap();
+        }));
+        t.hub.set_merge_verifier_for_test(verifier);
+
+        let why = conflict(t.mv_full(&task, Done));
+        assert!(
+            why.contains("task identity changed"),
+            "{why}"
+        );
+        let changed = t.get(&task);
+        assert_eq!(changed.status, ToMerge);
+        assert_eq!(changed.title, "changed during verification");
+        let _ = std::fs::remove_dir_all(&folder);
+        }
+
+    #[test]
+    fn independent_done_stays_blocked_when_policy_changes_during_provider_verification() {
+        let folder = temp_project("merge-verify-stale-policy");
+        let t = team_in(folder.to_str().unwrap());
+        set_team_type(&t, TeamType::Independent);
+        let task = task_in_to_merge(&t, "original policy", true);
+        let expected = expected_merge_identity(&t, &task);
+        let response = PullRequestVerification {
+            verified_for: expected.clone(),
+            pull_request: observed_merge(&expected),
+        };
+        let verifier = std::sync::Arc::new(FakeMergeVerifier::new(
+            &t.ws,
+            Ok(Some(expected.repository.clone())),
+            Ok(Some(response)),
+        ));
+        let hub = t.hub.clone();
+        *verifier.on_verify.lock().unwrap() = Some(Box::new(move || {
+            let mut config = hub.config();
+            config.git.branch_pattern = "changed/{key}".into();
+            *hub.config.write().unwrap() = config;
+        }));
+        t.hub.set_merge_verifier_for_test(verifier);
+
+        let why = conflict(t.mv_full(&task, Done));
+        assert!(
+            why.contains("reviewed-content-to-PR evidence is unavailable"),
+            "{why}"
+        );
+        assert_eq!(t.get(&task).status, ToMerge);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn independent_agents_leave_existing_hidden_column_tasks_unchanged() {
+        let folder = temp_project("independent-hidden-existing");
+        let t = team_in(folder.to_str().unwrap());
+        let mut hidden = Vec::new();
+        for (index, status) in [ToCommit, ToPush, ToOpenPr].into_iter().enumerate() {
+            let task = t
+                .create(ActorRequest::User, &format!("legacy-{index}"), None)
+                .unwrap();
+            hidden.push(t.user_move(&task, status));
+        }
+        let before_events: Vec<_> = hidden.iter().map(|task| t.events(task)).collect();
+        set_team_type(&t, TeamType::Independent);
+
+        for (task, events) in hidden.iter().zip(before_events) {
+            let why = conflict(t.mv(task, ToMerge));
+            assert!(why.contains("hidden for independent teams"), "{why}");
+            assert_eq!(t.get(task).status, task.status);
+            assert_eq!(t.events(task), events);
+        }
         let _ = std::fs::remove_dir_all(&folder);
     }
 
@@ -3681,7 +6759,10 @@ mod board {
         let reviewed = t.pass(&task, ReviewDecision::Approved, vec![]);
         let resp = t.mv_full(&reviewed, Done).unwrap();
         assert_eq!(resp.task.status, ToOpenPr);
-        assert_eq!(resp.git_steps, vec!["commit".to_string(), "push".to_string()]);
+        assert_eq!(
+            resp.git_steps,
+            vec!["commit".to_string(), "push".to_string()]
+        );
     }
 
     #[test]
@@ -3694,7 +6775,10 @@ mod board {
         assert_eq!(resp.task.status, ToMerge);
         assert_eq!(resp.git_steps, ["commit", "push", "open_pr"]);
         let events = t.events(&resp.task);
-        let move_event = events.iter().rfind(|e| e.kind == TaskEventKind::Moved).unwrap();
+        let move_event = events
+            .iter()
+            .rfind(|e| e.kind == TaskEventKind::Moved)
+            .unwrap();
         assert_eq!(move_event.body, "routed to To merge: auto-merge-PR OFF");
     }
 
@@ -3710,7 +6794,11 @@ mod board {
             let reviewed = t.pass(&task, ReviewDecision::Approved, vec![]);
             let resp = t.mv_full(&reviewed, Done).unwrap();
             let first_off = on.iter().position(|s| !s);
-            assert_eq!(resp.task.status, first_off.map_or(Done, |i| order[i]), "{on:?}");
+            assert_eq!(
+                resp.task.status,
+                first_off.map_or(Done, |i| order[i]),
+                "{on:?}"
+            );
             assert_eq!(resp.git_steps, tokens[..first_off.unwrap_or(4)], "{on:?}");
             // No branch only when nothing is run and the card is not in a git column: never here.
             assert_eq!(resp.branch.as_deref(), Some("jgt/jgt-1"), "{on:?}");
@@ -3740,8 +6828,17 @@ mod board {
         let dir = std::env::temp_dir().join(format!("jgt-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let init = std::process::Command::new("git").arg("init").arg("-q").arg(&dir).output().unwrap();
-        assert!(init.status.success(), "git init: {}", String::from_utf8_lossy(&init.stderr));
+        let init = std::process::Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            init.status.success(),
+            "git init: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
         dir
     }
 
@@ -3759,9 +6856,15 @@ mod board {
         assert_eq!(resp.git_steps, ["commit"]);
         assert_eq!(resp.branch.as_deref(), Some("jgt/jgt-1"));
         let events = t.events(&resp.task);
-        let move_event = events.iter().rfind(|e| e.kind == TaskEventKind::Moved).unwrap();
+        let move_event = events
+            .iter()
+            .rfind(|e| e.kind == TaskEventKind::Moved)
+            .unwrap();
         assert_eq!(move_event.body, "routed to To push: no git remote");
-        let note = notices(&t.hub, &t.coord).into_iter().nth(initial_count).expect("a notice");
+        let note = notices(&t.hub, &t.coord)
+            .into_iter()
+            .nth(initial_count)
+            .expect("a notice");
         assert_eq!(
             note.body,
             "\"feature\" is tested and reviewed. Move the card (or answer in chat) to OK the push. Branch: jgt/jgt-1. The team cannot do it: no git remote."
@@ -3770,13 +6873,24 @@ mod board {
         // The push is not the team's to do here: leaving the column needs the user's OK, and
         // the team cannot jump over it.
         let err = conflict(t.mv(&resp.task, Done));
-        assert!(err.contains("leaving To push needs the user's OK: quote it in reason"), "was: {err}");
-        let next = t.mv_with_reason(&resp.task, Done, "user: I added the remote").unwrap();
+        assert!(
+            err.contains("leaving To push needs the user's OK: quote it in reason"),
+            "was: {err}"
+        );
+        let next = t
+            .mv_with_reason(&resp.task, Done, "user: I added the remote")
+            .unwrap();
         assert_eq!(next.task.status, ToOpenPr);
         assert_eq!(next.git_steps, ["push"]);
         let events = t.events(&next.task);
-        let move_event = events.iter().rfind(|e| e.kind == TaskEventKind::Moved).unwrap();
-        assert_eq!(move_event.body, "routed to To open PR: no git remote; user: I added the remote");
+        let move_event = events
+            .iter()
+            .rfind(|e| e.kind == TaskEventKind::Moved)
+            .unwrap();
+        assert_eq!(
+            move_event.body,
+            "routed to To open PR: no git remote; user: I added the remote"
+        );
 
         // The user may still move it on.
         let done = t.user_mv_full(&next.task, Done).unwrap();
@@ -3789,12 +6903,22 @@ mod board {
     fn git_caps_checks_only_git_repositories() {
         use jgt_core::config::GitCaps;
         // Not a repository (or not a folder at all): not checked.
-        assert_eq!(crate::state::board::git_caps("/tmp/jgt-board-test/no-such-folder"), GitCaps::default());
+        assert_eq!(
+            crate::state::board::git_caps("/tmp/jgt-board-test/no-such-folder"),
+            GitCaps::default()
+        );
         let dir = repo_without_remote("caps");
         let ws = dir.to_str().unwrap();
         assert!(!crate::state::board::git_caps(ws).remote);
         let add = std::process::Command::new("git")
-            .args(["-C", ws, "remote", "add", "origin", "https://example.invalid/repo.git"])
+            .args([
+                "-C",
+                ws,
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/repo.git",
+            ])
             .output()
             .unwrap();
         assert!(add.status.success());
@@ -3824,9 +6948,14 @@ mod board {
         assert_eq!(resp1.task.status, ToCommit);
         assert_eq!(resp1.git_steps, Vec::<String>::new());
 
-        let resp2 = t.mv_with_reason(&resp1.task, Done, "user says OK to commit").unwrap();
+        let resp2 = t
+            .mv_with_reason(&resp1.task, Done, "user says OK to commit")
+            .unwrap();
         assert_eq!(resp2.task.status, ToOpenPr);
-        assert_eq!(resp2.git_steps, vec!["commit".to_string(), "push".to_string()]);
+        assert_eq!(
+            resp2.git_steps,
+            vec!["commit".to_string(), "push".to_string()]
+        );
     }
 
     #[test]
@@ -3840,7 +6969,13 @@ mod board {
 
         for dest in [Backlog, OnQueue, Working, Testing, Review] {
             let err = conflict(t.mv(&in_git, dest));
-            assert!(err.contains(&format!("is past review; it does not go back to {}", dest.label())), "was: {err}");
+            assert!(
+                err.contains(&format!(
+                    "is past review; it does not go back to {}",
+                    dest.label()
+                )),
+                "was: {err}"
+            );
         }
     }
 
@@ -3860,7 +6995,10 @@ mod board {
 
         // Try team move to ToOpenPr jumping over ToPush whose switch is OFF
         let err = conflict(t.mv_with_reason(&in_commit, ToOpenPr, "user ok"));
-        assert!(err.contains("waits in To push for the user's OK to push"), "was: {err}");
+        assert!(
+            err.contains("waits in To push for the user's OK to push"),
+            "was: {err}"
+        );
     }
 
     #[test]
@@ -3873,10 +7011,16 @@ mod board {
         assert_eq!(in_commit.status, ToCommit);
 
         let err = conflict(t.mv(&in_commit, ToPush));
-        assert!(err.contains("leaving To commit needs the user's OK: quote it in reason"), "was: {err}");
+        assert!(
+            err.contains("leaving To commit needs the user's OK: quote it in reason"),
+            "was: {err}"
+        );
 
         let err = conflict(t.mv_with_reason(&in_commit, ToPush, "   "));
-        assert!(err.contains("leaving To commit needs the user's OK: quote it in reason"), "was: {err}");
+        assert!(
+            err.contains("leaving To commit needs the user's OK: quote it in reason"),
+            "was: {err}"
+        );
     }
 
     #[test]
@@ -3887,14 +7031,20 @@ mod board {
         // User moves directly to Review without test
         let in_review = t.user_move(&task, Review);
         let err = conflict(t.mv(&in_review, ToCommit));
-        assert!(err.contains("To commit needs a green test of this pass (K6)"), "was: {err}");
+        assert!(
+            err.contains("To commit needs a green test of this pass (K6)"),
+            "was: {err}"
+        );
 
         // Now add a green test, but no review
         t.user_move(&in_review, Testing);
         t.test(&in_review, TestStatus::Pass).unwrap();
         t.mv(&in_review, Review).unwrap();
         let err = conflict(t.mv(&in_review, ToCommit));
-        assert!(err.contains("To commit needs a review of this pass (K6)"), "was: {err}");
+        assert!(
+            err.contains("To commit needs a review of this pass (K6)"),
+            "was: {err}"
+        );
     }
 
     #[test]
@@ -3905,7 +7055,10 @@ mod board {
         let task = t.working("feature1");
         let reviewed = t.pass(&task, ReviewDecision::Approved, vec![]);
         let err = conflict(t.mv(&reviewed, ToPush));
-        assert!(err.contains("waits in To commit for the user's OK to commit"), "was: {err}");
+        assert!(
+            err.contains("waits in To commit for the user's OK to commit"),
+            "was: {err}"
+        );
 
         // 2. commit ON: Review -> ToPush accepted with git_steps [commit]
         t.set_git_switches(true, false, false, false);
@@ -3919,12 +7072,18 @@ mod board {
         let task2 = t.working("feature2");
         let reviewed2 = t.pass(&task2, ReviewDecision::Approved, vec![]);
         let err2 = conflict(t.mv(&reviewed2, ToOpenPr));
-        assert!(err2.contains("waits in To push for the user's OK to push"), "was: {err2}");
+        assert!(
+            err2.contains("waits in To push for the user's OK to push"),
+            "was: {err2}"
+        );
 
         // 4. open PR OFF: Review -> Done names the pull request step
         t.set_git_switches(true, true, false, true);
         let err3 = conflict(t.mv(&reviewed2, ToMerge));
-        assert!(err3.contains("waits in To open PR for the user's OK to open the pull request"), "was: {err3}");
+        assert!(
+            err3.contains("waits in To open PR for the user's OK to open the pull request"),
+            "was: {err3}"
+        );
     }
 
     #[test]
@@ -3941,7 +7100,10 @@ mod board {
         assert!(resp.coordinator.is_some());
 
         let msgs = inbox(&t.hub, &t.coord);
-        let coord_msg = msgs.iter().find(|m| m.body.contains("their OK to commit")).expect("coordinator message");
+        let coord_msg = msgs
+            .iter()
+            .find(|m| m.body.contains("their OK to commit"))
+            .expect("coordinator message");
         let expected = format!(
             "[jg-team-dev] The user moved {} from Review to To push: their OK to commit. Branch: jgt/jgt-1. Run them with the git-coder now.",
             resp.task.key
@@ -3958,7 +7120,13 @@ mod board {
         assert!(resp2.coordinator.is_some());
 
         let msgs2 = inbox(&t.hub, &t.coord);
-        let coord_msg2 = msgs2.iter().find(|m| m.body.contains("their OK to commit, push, open_pr, merge_pr")).expect("coordinator message");
+        let coord_msg2 = msgs2
+            .iter()
+            .find(|m| {
+                m.body
+                    .contains("their OK to commit, push, open_pr, merge_pr")
+            })
+            .expect("coordinator message");
         let expected2 = format!(
             "[jg-team-dev] The user moved {} from Review to Done: their OK to commit, push, open_pr, merge_pr. Branch: jgt/jgt-2. Run them with the git-coder now.",
             resp2.task.key
@@ -3977,12 +7145,20 @@ mod board {
         assert_eq!(in_commit.status, ToCommit);
 
         // Card leaves ToCommit (auto_commit is OFF) with reason; routes to ToPush (auto_push is OFF)
-        let resp = t.mv_with_reason(&in_commit, Done, "user agreed in chat").unwrap();
+        let resp = t
+            .mv_with_reason(&in_commit, Done, "user agreed in chat")
+            .unwrap();
         assert_eq!(resp.task.status, ToPush);
 
         let events = t.events(&resp.task);
-        let move_event = events.iter().rfind(|e| e.kind == TaskEventKind::Moved).unwrap();
-        assert_eq!(move_event.body, "routed to To push: auto-push OFF; user agreed in chat");
+        let move_event = events
+            .iter()
+            .rfind(|e| e.kind == TaskEventKind::Moved)
+            .unwrap();
+        assert_eq!(
+            move_event.body,
+            "routed to To push: auto-push OFF; user agreed in chat"
+        );
     }
 
     #[test]
@@ -4000,11 +7176,23 @@ mod board {
         assert!(resp.coordinator.is_some());
 
         let events = t.events(&resp.task);
-        let move_event = events.iter().rfind(|e| e.kind == TaskEventKind::Moved).unwrap();
-        assert!(move_event.meta.get("gate_skipped").is_none() || move_event.meta["gate_skipped"].is_null());
+        let move_event = events
+            .iter()
+            .rfind(|e| e.kind == TaskEventKind::Moved)
+            .unwrap();
+        assert!(
+            move_event.meta.get("gate_skipped").is_none()
+                || move_event.meta["gate_skipped"].is_null()
+        );
 
         let msgs = inbox(&t.hub, &t.coord);
-        let coord_msg = msgs.iter().find(|m| m.body.contains("their OK to commit, push, open_pr, merge_pr")).expect("coordinator message");
+        let coord_msg = msgs
+            .iter()
+            .find(|m| {
+                m.body
+                    .contains("their OK to commit, push, open_pr, merge_pr")
+            })
+            .expect("coordinator message");
         let expected = format!(
             "[jg-team-dev] The user moved {} from To commit to Done: their OK to commit, push, open_pr, merge_pr. Branch: jgt/jgt-1. Run them with the git-coder now.",
             resp.task.key
@@ -4025,8 +7213,13 @@ mod board {
         assert_eq!(moved.status, Working);
 
         let events = t.events(&moved);
-        let move_event = events.iter().rfind(|e| e.kind == TaskEventKind::Moved).unwrap();
-        let skipped = move_event.meta["gate_skipped"].as_str().expect("gate_skipped logged");
+        let move_event = events
+            .iter()
+            .rfind(|e| e.kind == TaskEventKind::Moved)
+            .unwrap();
+        let skipped = move_event.meta["gate_skipped"]
+            .as_str()
+            .expect("gate_skipped logged");
         assert!(skipped.contains("is past review; it does not go back to Working"));
     }
 
@@ -4075,16 +7268,30 @@ mod board {
         assert_eq!(in_commit.status, ToCommit);
 
         let tasks_before = t.hub.tasks(WS, false).unwrap();
-        let follow_ups: Vec<_> = tasks_before.iter().filter(|x| x.parent_id.as_deref() == Some(&in_commit.id)).collect();
-        assert_eq!(follow_ups.len(), 1, "one follow-up created on entering To commit");
+        let follow_ups: Vec<_> = tasks_before
+            .iter()
+            .filter(|x| x.parent_id.as_deref() == Some(&in_commit.id))
+            .collect();
+        assert_eq!(
+            follow_ups.len(),
+            1,
+            "one follow-up created on entering To commit"
+        );
 
         t.set_git_switches(true, true, true, true);
         let in_done = t.mv(&in_commit, Done).unwrap();
         assert_eq!(in_done.status, Done);
 
         let tasks_after = t.hub.tasks(WS, false).unwrap();
-        let follow_ups_after: Vec<_> = tasks_after.iter().filter(|x| x.parent_id.as_deref() == Some(&in_commit.id)).collect();
-        assert_eq!(follow_ups_after.len(), 1, "no second follow-up created on reaching Done");
+        let follow_ups_after: Vec<_> = tasks_after
+            .iter()
+            .filter(|x| x.parent_id.as_deref() == Some(&in_commit.id))
+            .collect();
+        assert_eq!(
+            follow_ups_after.len(),
+            1,
+            "no second follow-up created on reaching Done"
+        );
     }
 
     #[test]
@@ -4127,9 +7334,16 @@ mod board {
         let n = notices(&t.hub, &t.coord);
         let new_notices: Vec<_> = n.into_iter().skip(initial_count).collect();
         let done_title = format!("{} is Done", done.key);
-        let done_notice = new_notices.iter().find(|m| m.meta_str("title") == Some(done_title.as_str())).expect("done notice");
+        let done_notice = new_notices
+            .iter()
+            .find(|m| m.meta_str("title") == Some(done_title.as_str()))
+            .expect("done notice");
         assert_eq!(done_notice.meta_str("level"), Some("success"));
-        assert!(done_notice.body.contains("Done: tested, reviewed; commit, push, open PR, merge PR per git policy."));
+        assert!(
+            done_notice.body.contains(
+                "Done: tested, reviewed; commit, push, open PR, merge PR per git policy."
+            )
+        );
     }
 
     #[test]
@@ -4140,20 +7354,36 @@ mod board {
         t.mv(&task, Testing).unwrap();
         t.test(&task, TestStatus::Pass).unwrap();
         let initial_count = notices(&t.hub, &t.coord).len();
-        let done = t.mv_with_reason(&task, Done, "Review Skipped: docs only, tests green").unwrap().task;
+        let done = t
+            .mv_with_reason(&task, Done, "Review Skipped: docs only, tests green")
+            .unwrap()
+            .task;
         assert_eq!(done.status, Done);
         assert!(done.review_result.is_none());
 
         let events = t.events(&done);
-        let moved = events.iter().rev().find(|e| e.kind == TaskEventKind::Moved).unwrap();
+        let moved = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == TaskEventKind::Moved)
+            .unwrap();
         assert_eq!(moved.body, "Review Skipped: docs only, tests green");
         assert_eq!(moved.meta["review_skipped"], "docs only, tests green");
-        assert!(!events.iter().any(|e| e.kind == TaskEventKind::FollowUp), "no follow-up without a review");
+        assert!(
+            !events.iter().any(|e| e.kind == TaskEventKind::FollowUp),
+            "no follow-up without a review"
+        );
 
         let n = notices(&t.hub, &t.coord);
         let done_title = format!("{} is Done", done.key);
-        let done_notice = n.iter().skip(initial_count).find(|m| m.meta_str("title") == Some(done_title.as_str())).expect("done notice");
-        assert!(done_notice.body.contains("Done: tested, review skipped; commit, push, open PR, merge PR per git policy."));
+        let done_notice = n
+            .iter()
+            .skip(initial_count)
+            .find(|m| m.meta_str("title") == Some(done_title.as_str()))
+            .expect("done notice");
+        assert!(done_notice.body.contains(
+            "Done: tested, review skipped; commit, push, open PR, merge PR per git policy."
+        ));
     }
 
     #[test]
@@ -4163,12 +7393,19 @@ mod board {
         let task = t.working("docs");
         t.mv(&task, Testing).unwrap();
         t.test(&task, TestStatus::Pass).unwrap();
-        let moved = t.mv_with_reason(&task, Done, "review skipped: skill text only").unwrap();
+        let moved = t
+            .mv_with_reason(&task, Done, "review skipped: skill text only")
+            .unwrap();
         assert_eq!(moved.task.status, ToPush);
         assert_eq!(moved.git_steps, vec!["commit".to_string()]);
         let n = notices(&t.hub, &t.coord);
         let last = n.last().unwrap();
-        assert!(last.body.starts_with("\"docs\" is tested, review skipped. Move the card"), "{}", last.body);
+        assert!(
+            last.body
+                .starts_with("\"docs\" is tested, review skipped. Move the card"),
+            "{}",
+            last.body
+        );
     }
 
     #[test]
@@ -4212,7 +7449,10 @@ mod board {
         t.test(&task, TestStatus::Pass).unwrap();
         let why = conflict(t.mv_with_reason(&task, ToPush, "review skipped: docs only"));
         assert!(why.contains("waits in To commit"), "{why}");
-        let in_commit = t.mv_with_reason(&task, ToCommit, "review skipped: docs only").unwrap().task;
+        let in_commit = t
+            .mv_with_reason(&task, ToCommit, "review skipped: docs only")
+            .unwrap()
+            .task;
         assert_eq!(in_commit.status, ToCommit);
     }
 
@@ -4236,9 +7476,15 @@ mod board {
         t.user_move(&task, Working);
         t.mv(&task, Testing).unwrap();
         t.test(&task, TestStatus::Pass).unwrap();
-        assert_eq!(t.get(&task).review_result.map(|r| r.decision), Some(ReviewDecision::Changes));
+        assert_eq!(
+            t.get(&task).review_result.map(|r| r.decision),
+            Some(ReviewDecision::Changes)
+        );
         let why = conflict(t.mv_with_reason(&task, Done, "review skipped: small fix"));
-        assert!(why.contains("the reviewer asked for changes: send it to Review for a new review"), "{why}");
+        assert!(
+            why.contains("the reviewer asked for changes: send it to Review for a new review"),
+            "{why}"
+        );
         assert_eq!(t.get(&task).status, Testing);
         // A new review is the way on.
         t.mv(&task, Review).unwrap();
@@ -4253,24 +7499,49 @@ mod board {
         let task = t.working("docs");
         t.mv(&task, Testing).unwrap();
         t.test(&task, TestStatus::Pass).unwrap();
-        let in_commit = t.mv_with_reason(&task, ToCommit, "review skipped: docs only").unwrap().task;
+        let in_commit = t
+            .mv_with_reason(&task, ToCommit, "review skipped: docs only")
+            .unwrap()
+            .task;
         assert_eq!(in_commit.status, ToCommit);
         let events = t.events(&in_commit);
-        let moved = events.iter().rev().find(|e| e.kind == TaskEventKind::Moved).unwrap();
+        let moved = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == TaskEventKind::Moved)
+            .unwrap();
         assert_eq!(moved.meta["review_skipped"], "docs only");
         let n = notices(&t.hub, &t.coord);
-        assert!(n.last().unwrap().body.contains("is tested, review skipped."), "{}", n.last().unwrap().body);
+        assert!(
+            n.last()
+                .unwrap()
+                .body
+                .contains("is tested, review skipped."),
+            "{}",
+            n.last().unwrap().body
+        );
         // A later git step still says the review was skipped.
         t.user_move(&task, ToPush);
         let n = notices(&t.hub, &t.coord);
-        assert!(n.last().unwrap().body.contains("is tested, review skipped."), "{}", n.last().unwrap().body);
+        assert!(
+            n.last()
+                .unwrap()
+                .body
+                .contains("is tested, review skipped."),
+            "{}",
+            n.last().unwrap().body
+        );
 
         // A reviewed card is labelled reviewed.
         let reviewed = t.working("feature");
         t.pass(&reviewed, ReviewDecision::Approved, vec![]);
         t.mv(&reviewed, ToCommit).unwrap();
         let n = notices(&t.hub, &t.coord);
-        assert!(n.last().unwrap().body.contains("is tested and reviewed."), "{}", n.last().unwrap().body);
+        assert!(
+            n.last().unwrap().body.contains("is tested and reviewed."),
+            "{}",
+            n.last().unwrap().body
+        );
     }
 
     #[test]
@@ -4280,22 +7551,50 @@ mod board {
         assert_eq!(coord.cwd.as_deref(), Some("/w"));
 
         // Re-register the same external_id with a worktree cwd:
-        let re_coord = session(&hub, "coord-ext-1", jgt_core::COORDINATOR, "/w/.team/worktrees/jgt-5", None);
+        let re_coord = session(
+            &hub,
+            "coord-ext-1",
+            jgt_core::COORDINATOR,
+            "/w/.team/worktrees/jgt-5",
+            None,
+        );
         assert_eq!(re_coord.id, coord.id);
-        assert_eq!(re_coord.cwd.as_deref(), Some("/w"), "coordinator cwd must not change when cd'd into worktree");
+        assert_eq!(
+            re_coord.cwd.as_deref(),
+            Some("/w"),
+            "coordinator cwd must not change when cd'd into worktree"
+        );
 
         let curr = hub.db.current_coordinator("/w").unwrap();
-        assert_eq!(curr.as_ref().map(|s| s.id.as_str()), Some(coord.id.as_str()));
+        assert_eq!(
+            curr.as_ref().map(|s| s.id.as_str()),
+            Some(coord.id.as_str())
+        );
 
         let actor = hub.actor(&as_session(&re_coord), "/w").unwrap();
-        assert_eq!(actor, Actor::Coordinator { session: coord.id.clone() });
+        assert_eq!(
+            actor,
+            Actor::Coordinator {
+                session: coord.id.clone()
+            }
+        );
 
         // A worker's cwd still updates on re-register:
         let worker = session(&hub, "worker-ext-1", "coder", "/w", Some(&coord.id));
         assert_eq!(worker.cwd.as_deref(), Some("/w"));
-        let re_worker = session(&hub, "worker-ext-1", "coder", "/w/.team/worktrees/jgt-5", Some(&coord.id));
+        let re_worker = session(
+            &hub,
+            "worker-ext-1",
+            "coder",
+            "/w/.team/worktrees/jgt-5",
+            Some(&coord.id),
+        );
         assert_eq!(re_worker.id, worker.id);
-        assert_eq!(re_worker.cwd.as_deref(), Some("/w/.team/worktrees/jgt-5"), "worker cwd updates on re-register");
+        assert_eq!(
+            re_worker.cwd.as_deref(),
+            Some("/w/.team/worktrees/jgt-5"),
+            "worker cwd updates on re-register"
+        );
     }
 
     #[test]
@@ -4333,10 +7632,17 @@ mod board {
             })
             .unwrap();
         assert_eq!(re_coord.id, coord.id);
-        assert_eq!(re_coord.cwd.as_deref(), Some("/w"), "NULL-cwd coordinator gets project folder set");
+        assert_eq!(
+            re_coord.cwd.as_deref(),
+            Some("/w"),
+            "NULL-cwd coordinator gets project folder set"
+        );
 
         let curr = hub.db.current_coordinator("/w").unwrap();
-        assert_eq!(curr.as_ref().map(|s| s.id.as_str()), Some(coord.id.as_str()));
+        assert_eq!(
+            curr.as_ref().map(|s| s.id.as_str()),
+            Some(coord.id.as_str())
+        );
     }
 
     #[test]
@@ -4353,12 +7659,25 @@ mod board {
         assert_eq!(coord.cwd.as_deref(), Some("/w/.team/worktrees/jgt-5"));
 
         // Re-register heals the stuck cwd to the project folder:
-        let re_coord = session(&hub, "coord-stuck-ext", jgt_core::COORDINATOR, "/w/.team/worktrees/jgt-5", None);
+        let re_coord = session(
+            &hub,
+            "coord-stuck-ext",
+            jgt_core::COORDINATOR,
+            "/w/.team/worktrees/jgt-5",
+            None,
+        );
         assert_eq!(re_coord.id, coord.id);
-        assert_eq!(re_coord.cwd.as_deref(), Some("/w"), "stuck worktree cwd must heal to project folder");
+        assert_eq!(
+            re_coord.cwd.as_deref(),
+            Some("/w"),
+            "stuck worktree cwd must heal to project folder"
+        );
 
         let curr = hub.db.current_coordinator("/w").unwrap();
-        assert_eq!(curr.as_ref().map(|s| s.id.as_str()), Some(coord.id.as_str()));
+        assert_eq!(
+            curr.as_ref().map(|s| s.id.as_str()),
+            Some(coord.id.as_str())
+        );
     }
 
     #[test]
@@ -4378,7 +7697,9 @@ mod board {
             .unwrap();
 
         // Looking up the task by key with a worktree subfolder resolves to the project task:
-        let found = hub.task(&task.key, Some("/w/.team/worktrees/jgt-5")).unwrap();
+        let found = hub
+            .task(&task.key, Some("/w/.team/worktrees/jgt-5"))
+            .unwrap();
         assert_eq!(found.id, task.id);
         assert_eq!(found.key, task.key);
 
@@ -4402,13 +7723,24 @@ mod board {
         );
 
         let curr = hub.db.current_coordinator("/w").unwrap();
-        assert_eq!(curr.as_ref().map(|s| s.id.as_str()), Some(coord.id.as_str()));
+        assert_eq!(
+            curr.as_ref().map(|s| s.id.as_str()),
+            Some(coord.id.as_str())
+        );
 
         let live = hub.db.live_coordinator("/w").unwrap();
-        assert_eq!(live.as_ref().map(|s| s.id.as_str()), Some(coord.id.as_str()));
+        assert_eq!(
+            live.as_ref().map(|s| s.id.as_str()),
+            Some(coord.id.as_str())
+        );
 
         let actor = hub.actor(&as_session(&coord), "/w").unwrap();
-        assert_eq!(actor, Actor::Coordinator { session: coord.id.clone() });
+        assert_eq!(
+            actor,
+            Actor::Coordinator {
+                session: coord.id.clone()
+            }
+        );
 
         // A different project /w2 does not match it:
         assert!(hub.db.current_coordinator("/w2").unwrap().is_none());

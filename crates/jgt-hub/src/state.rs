@@ -6,8 +6,9 @@ use crate::{
 };
 use anyhow::Result;
 use jgt_core::{
-    Delivery, Direction, Event, Message, MessageKind, Question, QuestionStatus, RETIRED, Session, SessionStatus,
-    api::*, config::Config, now_ms, procs,
+    Delivery, Direction, Event, Message, MessageKind, Question, QuestionStatus, RETIRED, Session,
+    SessionStatus, api::*, config::Config, now_ms, procs,
+    repository_identity::RepositoryIdentityStore,
 };
 use std::{
     collections::HashMap,
@@ -21,6 +22,9 @@ use std::{
 use tokio::sync::{broadcast, watch};
 
 pub(crate) mod board;
+pub(crate) mod merge_verification;
+
+use merge_verification::{CliMergeVerifier, HostRepositoryResolver, MergeVerifier};
 
 #[derive(Debug, Default, Clone)]
 pub struct Presence {
@@ -37,6 +41,8 @@ pub struct Hub {
     /// The `jg-team-dev` CLI that starts workers asked for from a sandbox. `None` finds it next to
     /// the hub (else on PATH); tests pass a fake so no real worker starts.
     worker_cli: Option<std::path::PathBuf>,
+    /// Host-side verification of a matching PR/MR using trusted repository identity and host CLI auth.
+    merge_verifier: RwLock<Arc<dyn MergeVerifier>>,
     events: broadcast::Sender<Event>,
     /// Bumped on every change a long-poll may be waiting for.
     changes: watch::Sender<u64>,
@@ -103,8 +109,12 @@ pub(crate) fn read_sandbox_brief(project: &Path, brief: &Path) -> HubResult<Stri
     let rel = brief
         .strip_prefix(project)
         .map_err(|_| HubError::BadRequest("the brief must be inside the project".into()))?;
-    jgt_core::confined::read(project, rel, MAX_BRIEF_BYTES)
-        .map_err(|e| HubError::BadRequest(format!("the brief {} cannot be read safely: {e}", brief.display())))
+    jgt_core::confined::read(project, rel, MAX_BRIEF_BYTES).map_err(|e| {
+        HubError::BadRequest(format!(
+            "the brief {} cannot be read safely: {e}",
+            brief.display()
+        ))
+    })
 }
 
 /// A path from a sandbox request, resolved against the token's project and refused unless it lies
@@ -116,11 +126,13 @@ fn project_path(project: &Path, given: &str, what: &str) -> HubResult<PathBuf> {
     } else {
         project.join(given)
     };
-    let canonical = absolute
-        .canonicalize()
-        .map_err(|_| HubError::BadRequest(format!("the {what} {} does not exist", absolute.display())))?;
+    let canonical = absolute.canonicalize().map_err(|_| {
+        HubError::BadRequest(format!("the {what} {} does not exist", absolute.display()))
+    })?;
     if !canonical.starts_with(project) {
-        return Err(HubError::BadRequest(format!("the {what} must be inside the project")));
+        return Err(HubError::BadRequest(format!(
+            "the {what} must be inside the project"
+        )));
     }
     Ok(canonical)
 }
@@ -129,7 +141,9 @@ fn project_path(project: &Path, given: &str, what: &str) -> HubResult<PathBuf> {
 fn safe_worker_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
-        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
 /// The summary file as a path relative to the project, checked here so a sandbox cannot point the
@@ -148,7 +162,10 @@ fn reset_summary(project: &Path, summary: Option<&str>) -> HubResult<Option<Path
         HubError::BadRequest(format!("summary {} does not exist", absolute.display()))
     })?;
     if !canonical.is_file() {
-        return Err(HubError::BadRequest(format!("summary {} is not a file", absolute.display())));
+        return Err(HubError::BadRequest(format!(
+            "summary {} is not a file",
+            absolute.display()
+        )));
     }
     let relative = canonical
         .strip_prefix(project)
@@ -210,6 +227,18 @@ impl Hub {
         data_dir: std::path::PathBuf,
         worker_cli: Option<std::path::PathBuf>,
     ) -> SharedHub {
+        let resolver = Arc::new(HostRepositoryResolver::new(data_dir.clone()));
+        let verifier = Arc::new(CliMergeVerifier::with_host_runner(resolver));
+        Self::with_data_dir_and_cli_and_verifier(db, config, data_dir, worker_cli, verifier)
+    }
+
+    fn with_data_dir_and_cli_and_verifier(
+        db: Db,
+        config: Config,
+        data_dir: std::path::PathBuf,
+        worker_cli: Option<std::path::PathBuf>,
+        merge_verifier: Arc<dyn MergeVerifier>,
+    ) -> SharedHub {
         let (events, _) = broadcast::channel(1024);
         let (changes, _) = watch::channel(0);
         Arc::new(Hub {
@@ -217,6 +246,7 @@ impl Hub {
             config: RwLock::new(config),
             data_dir,
             worker_cli,
+            merge_verifier: RwLock::new(merge_verifier),
             events,
             changes,
             presence: Mutex::new(Presence::default()),
@@ -228,8 +258,21 @@ impl Hub {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_data_dir_and_verifier_for_test(
+        db: Db,
+        config: Config,
+        data_dir: std::path::PathBuf,
+        verifier: Arc<dyn MergeVerifier>,
+    ) -> SharedHub {
+        Self::with_data_dir_and_cli_and_verifier(db, config, data_dir, None, verifier)
+    }
+
     pub fn config(&self) -> Config {
-        self.config.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// The host-side data folder: team registry and sandbox tokens.
@@ -260,11 +303,15 @@ impl Hub {
     }
 
     fn emit_message(&self, message: &Message) {
-        self.emit(Event::Message { message: message.clone() });
+        self.emit(Event::Message {
+            message: message.clone(),
+        });
     }
 
     fn emit_question(&self, question: &Question) {
-        self.emit(Event::Question { question: question.clone() });
+        self.emit(Event::Question {
+            question: question.clone(),
+        });
         if let Ok(Some(message)) = self.db.message(question.message_id) {
             self.emit_message(&message);
         }
@@ -275,16 +322,24 @@ impl Hub {
     }
 
     fn system_event(&self, session_id: &str, text: &str) {
-        if let Ok(m) =
-            self.db
-                .insert_message(session_id, Direction::System, MessageKind::Event, text, &serde_json::Value::Null, Delivery::Delivered)
-        {
+        if let Ok(m) = self.db.insert_message(
+            session_id,
+            Direction::System,
+            MessageKind::Event,
+            text,
+            &serde_json::Value::Null,
+            Delivery::Delivered,
+        ) {
             self.emit_message(&m);
         }
     }
 
     /// Waits until `check` yields something or the timeout passes.
-    async fn wait_for<T>(&self, timeout: Duration, mut check: impl FnMut() -> HubResult<Option<T>>) -> HubResult<Option<T>> {
+    async fn wait_for<T>(
+        &self,
+        timeout: Duration,
+        mut check: impl FnMut() -> HubResult<Option<T>>,
+    ) -> HubResult<Option<T>> {
         let deadline = Instant::now() + timeout;
         let mut rx = self.changes.subscribe();
         loop {
@@ -307,10 +362,9 @@ impl Hub {
     /// mandatory there and must belong to the socket's project, so no register from inside a
     /// sandbox can fall back to an untagged default-team session.
     pub fn register_sandbox(&self, req: &RegisterRequest, origin: &Path) -> HubResult<Session> {
-        let token = req
-            .token
-            .as_deref()
-            .ok_or_else(|| HubError::Forbidden("a sandbox token is required on the sandbox socket".into()))?;
+        let token = req.token.as_deref().ok_or_else(|| {
+            HubError::Forbidden("a sandbox token is required on the sandbox socket".into())
+        })?;
         let project = jgt_core::sandbox_token::project(&self.data_dir, token)
             .ok_or_else(|| HubError::Forbidden("invalid sandbox token".into()))?;
         if project != origin {
@@ -318,7 +372,9 @@ impl Hub {
                 "the sandbox token does not belong to this socket's project".into(),
             ));
         }
-        self.register(req)
+        let mut req = req.clone();
+        req.transcript_path = None;
+        self.register(&req)
     }
 
     pub fn register(&self, req: &RegisterRequest) -> HubResult<Session> {
@@ -328,37 +384,91 @@ impl Hub {
         // A launch token binds the session to the project the sandbox was started in. A bad token
         // is an error, never an untagged registration; only a request without one stays untagged
         // (a default team, which needs no token).
-        let sandbox_project = match req.token.as_deref() {
-            Some(token) => Some(
-                jgt_core::sandbox_token::project(&self.data_dir, token)
-                    .ok_or_else(|| HubError::Forbidden("invalid sandbox token".into()))?,
-            ),
-            None => None,
+        let launch = req
+            .token
+            .as_deref()
+            .map(|token| {
+                jgt_core::sandbox_token::launch(&self.data_dir, token)
+                    .ok_or_else(|| HubError::Forbidden("invalid sandbox launch".into()))
+            })
+            .transpose()?;
+        let sandbox_project = launch
+            .as_ref()
+            .filter(|l| !l.host)
+            .map(|l| l.project.as_path());
+        // Host-side registration for hookless harnesses and registration from inside bwrap
+        // both participate in the repository identity preflight.
+        let _registration_lock = sandbox_project
+            .map(|_| {
+                RepositoryIdentityStore::new(&self.data_dir)
+                    .registration_lock()
+                    .map_err(|e| {
+                        HubError::Internal(anyhow::anyhow!("locking sandbox registration: {e}"))
+                    })
+            })
+            .transpose()?;
+        if launch.is_none() && req.role.as_deref() == Some("reviewer") {
+            let independent = |cwd: &str| {
+                jgt_core::sandbox::is_independent_in(
+                    &self.data_dir,
+                    Path::new(jgt_core::team::project_folder(cwd)),
+                )
+            };
+            let parent = req
+                .parent
+                .as_deref()
+                .map(|id| self.db.session(id))
+                .transpose()?
+                .flatten();
+            if req.cwd.as_deref().is_some_and(independent)
+                || parent.is_some_and(|s| {
+                    s.sandbox_project.is_some() || s.cwd.as_deref().is_some_and(independent)
+                })
+            {
+                return Err(HubError::Forbidden(
+                    "independent reviewer requires an authorized launch".into(),
+                ));
+            }
+        }
+        let sandbox_project_text = sandbox_project.and_then(Path::to_str);
+        let cwd = match launch
+            .as_ref()
+            .filter(|l| l.role.as_deref() == Some(jgt_core::COORDINATOR))
+        {
+            Some(l) => Some(l.project.to_string_lossy().into_owned()),
+            None => sandbox_cwd(req.cwd.as_deref(), sandbox_project),
         };
-        let sandbox_project_text =
-            sandbox_project.as_ref().map(|project| project.to_string_lossy().into_owned());
-        let cwd = sandbox_cwd(req.cwd.as_deref(), sandbox_project.as_deref());
         let pid_start = req.pid.and_then(procs::start_time);
-        let (session, previous) = self.db.upsert_session(&Registration {
-            harness: req.harness,
-            external_id: &req.external_id,
-            cwd: cwd.as_deref(),
-            title: req.title.as_deref(),
-            pid: req.pid,
-            pid_start,
-            transcript_path: req.transcript_path.as_deref(),
-            status: SessionStatus::Idle,
-            role: req.role.as_deref(),
-            parent_id: req.parent.as_deref(),
-            sandbox_project: sandbox_project_text.as_deref(),
-        })?;
+        let (session, previous) = self.db.upsert_session(
+            &Registration {
+                harness: req.harness,
+                external_id: &req.external_id,
+                cwd: cwd.as_deref(),
+                title: req.title.as_deref(),
+                pid: req.pid,
+                pid_start,
+                transcript_path: req.transcript_path.as_deref(),
+                status: SessionStatus::Idle,
+                role: req.role.as_deref(),
+                parent_id: req.parent.as_deref(),
+                sandbox_project: sandbox_project_text,
+            },
+            launch.as_ref(),
+        )?;
         // The Coordinator runs in the background and only hears the user through the app.
         if session.is_coordinator() && !session.listen {
-            self.db.patch_session(&session.id, None, false, None, Some(true), None, None, None)?;
+            self.db
+                .patch_session(&session.id, None, false, None, Some(true), None, None, None)?;
         }
-        self.reconnecting.lock().unwrap_or_else(|e| e.into_inner()).remove(&session.id);
+        self.reconnecting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&session.id);
         match previous {
-            None => self.system_event(&session.id, &format!("{} session connected", req.harness.label())),
+            None => self.system_event(
+                &session.id,
+                &format!("{} session connected", req.harness.label()),
+            ),
             Some(prev) if !prev.is_connected() => self.system_event(&session.id, "Reconnected"),
             _ => {}
         }
@@ -376,7 +486,10 @@ impl Hub {
         if session.is_worker() {
             return Err(HubError::Forbidden(session.not_coordinator_error()));
         }
-        let cwd = session.cwd.as_deref().ok_or_else(|| HubError::BadRequest("session has no folder".into()))?;
+        let cwd = session
+            .cwd
+            .as_deref()
+            .ok_or_else(|| HubError::BadRequest("session has no folder".into()))?;
         let folder = jgt_core::team::project_folder(cwd);
 
         // Refuse if another live (connected) Coordinator already exists on the same folder.
@@ -391,7 +504,8 @@ impl Hub {
 
         self.db.set_role(id, jgt_core::model::COORDINATOR)?;
         if !session.listen {
-            self.db.patch_session(id, None, false, None, Some(true), None, None, None)?;
+            self.db
+                .patch_session(id, None, false, None, Some(true), None, None, None)?;
         }
         self.bump();
         self.emit_session(id);
@@ -401,7 +515,9 @@ impl Hub {
     pub fn set_state(&self, id: &str, req: &StateRequest) -> HubResult<Session> {
         let session = self.session(id)?;
         if !req.status.is_connected() {
-            return Err(HubError::BadRequest("use /end to disconnect a session".into()));
+            return Err(HubError::BadRequest(
+                "use /end to disconnect a session".into(),
+            ));
         }
         if session.status == SessionStatus::Ended {
             return Err(HubError::Gone("session has ended".into()));
@@ -410,7 +526,12 @@ impl Hub {
             self.system_event(id, "Reconnected");
         }
         self.db.set_status(id, req.status, None)?;
-        if let Some(reply) = req.last_reply.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+        if let Some(reply) = req
+            .last_reply
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        {
             self.mirror_reply(&session, reply)?;
         }
         if session.is_coordinator() && req.status == SessionStatus::Idle {
@@ -433,7 +554,11 @@ impl Hub {
         }
         self.agent_message(
             &session.id,
-            &AgentMessageRequest { kind: MessageKind::Reply, body: reply.to_string(), meta: serde_json::Value::Null },
+            &AgentMessageRequest {
+                kind: MessageKind::Reply,
+                body: reply.to_string(),
+                meta: serde_json::Value::Null,
+            },
         )?;
         Ok(())
     }
@@ -452,7 +577,8 @@ impl Hub {
         if !session.status.is_connected() {
             return Ok(());
         }
-        self.db.set_status(&session.id, SessionStatus::Disconnected, Some(reason))?;
+        self.db
+            .set_status(&session.id, SessionStatus::Disconnected, Some(reason))?;
         for q in self.db.expire_questions(Some(&session.id))? {
             self.emit_question(&q);
         }
@@ -466,21 +592,33 @@ impl Hub {
         if session.status == SessionStatus::Ended {
             return Ok(());
         }
-        self.db.set_status(&session.id, SessionStatus::Ended, Some(reason))?;
-        self.queue_reminders.lock().unwrap_or_else(|e| e.into_inner()).remove(&session.id);
+        self.db
+            .set_status(&session.id, SessionStatus::Ended, Some(reason))?;
+        self.queue_reminders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&session.id);
         for m in self.db.fail_queued(&session.id)? {
             self.emit_message(&m);
         }
         for q in self.db.expire_questions(Some(&session.id))? {
             self.emit_question(&q);
         }
-        self.system_event(&session.id, &format!("Session ended ({reason}). The conversation is read-only."));
+        self.system_event(
+            &session.id,
+            &format!("Session ended ({reason}). The conversation is read-only."),
+        );
         self.bump();
         self.emit_session(&session.id);
         Ok(())
     }
 
-    pub fn patch(&self, id: &str, req: &PatchSessionRequest, from_user: bool) -> HubResult<Session> {
+    pub fn patch(
+        &self,
+        id: &str,
+        req: &PatchSessionRequest,
+        from_user: bool,
+    ) -> HubResult<Session> {
         self.session(id)?;
         self.db.patch_session(
             id,
@@ -492,8 +630,17 @@ impl Hub {
             req.archived,
             req.run_secs.map(|secs| (req.cost_usd, secs)),
         )?;
-        if req.model.is_some() || req.effort.is_some() || req.tokens_in.is_some() || req.tokens_out.is_some() {
-            self.db.set_run_info(id, req.model.as_deref(), req.effort.as_deref(), (req.tokens_in, req.tokens_out))?;
+        if req.model.is_some()
+            || req.effort.is_some()
+            || req.tokens_in.is_some()
+            || req.tokens_out.is_some()
+        {
+            self.db.set_run_info(
+                id,
+                req.model.as_deref(),
+                req.effort.as_deref(),
+                (req.tokens_in, req.tokens_out),
+            )?;
         }
         self.bump();
         self.emit_session(id);
@@ -532,7 +679,9 @@ impl Hub {
                 let _ = self.mark_ended(session, "team deleted");
             }
             self.db.delete_session(&session.id)?;
-            self.emit(Event::SessionRemoved { id: session.id.clone() });
+            self.emit(Event::SessionRemoved {
+                id: session.id.clone(),
+            });
         }
 
         let tasks = self.db.board(|b| {
@@ -561,8 +710,14 @@ impl Hub {
         if req.body.trim().is_empty() {
             return Err(HubError::BadRequest("message body is empty".into()));
         }
-        let message =
-            self.db.insert_message(id, Direction::FromAgent, req.kind, &req.body, &req.meta, Delivery::Delivered)?;
+        let message = self.db.insert_message(
+            id,
+            Direction::FromAgent,
+            req.kind,
+            &req.body,
+            &req.meta,
+            Delivery::Delivered,
+        )?;
         self.db.touch(id)?;
         self.emit_message(&message);
         self.emit_session(id);
@@ -573,7 +728,9 @@ impl Hub {
     pub fn send_from_user(&self, id: &str, text: &str) -> HubResult<Message> {
         let session = self.session(id)?;
         if !session.status.accepts_messages() {
-            return Err(HubError::Gone("this session has ended; its context is gone".into()));
+            return Err(HubError::Gone(
+                "this session has ended; its context is gone".into(),
+            ));
         }
         if text.trim().is_empty() {
             return Err(HubError::BadRequest("message is empty".into()));
@@ -598,13 +755,22 @@ impl Hub {
     pub fn relay(&self, id: &str, req: &RelayRequest) -> HubResult<Message> {
         let session = self.session(id)?;
         if !session.status.accepts_messages() {
-            return Err(HubError::Gone("this session has ended; its context is gone".into()));
+            return Err(HubError::Gone(
+                "this session has ended; its context is gone".into(),
+            ));
         }
         if req.text.trim().is_empty() {
             return Err(HubError::BadRequest("message is empty".into()));
         }
         let meta = serde_json::json!({ "relay_from": req.from_session });
-        let message = self.db.insert_message(id, Direction::ToAgent, MessageKind::Text, &req.text, &meta, Delivery::Queued)?;
+        let message = self.db.insert_message(
+            id,
+            Direction::ToAgent,
+            MessageKind::Text,
+            &req.text,
+            &meta,
+            Delivery::Queued,
+        )?;
         self.bump();
         self.emit_message(&message);
         self.emit_session(id);
@@ -617,8 +783,16 @@ impl Hub {
         if session.status == SessionStatus::Ended {
             return Ok(vec![]);
         }
-        let unacked = self.unacked.lock().unwrap_or_else(|e| e.into_inner()).remove(id).unwrap_or_default();
-        let mut messages = unacked.into_iter().filter_map(|m| self.db.message(m).transpose()).collect::<Result<Vec<_>>>()?;
+        let unacked = self
+            .unacked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
+            .unwrap_or_default();
+        let mut messages = unacked
+            .into_iter()
+            .filter_map(|m| self.db.message(m).transpose())
+            .collect::<Result<Vec<_>>>()?;
         let queued = self.db.take_queued(id)?;
         if !queued.is_empty() {
             self.db.set_awaiting_reply(id, true)?;
@@ -634,22 +808,39 @@ impl Hub {
     /// The agent received what its last `chat_wait` returned: stop handing those messages out.
     pub fn ack(&self, id: &str) -> HubResult<()> {
         self.session(id)?;
-        self.unacked.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+        self.unacked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
         Ok(())
     }
 
     /// Parks the agent until the user writes (listen mode), then hands the messages over.
-    pub async fn wait_messages(self: &Arc<Self>, id: &str, timeout: Duration) -> HubResult<Vec<Message>> {
-        self.wait_messages_with(id, timeout, false).await
+    pub async fn wait_messages(
+        self: &Arc<Self>,
+        id: &str,
+        timeout: Duration,
+    ) -> HubResult<Vec<Message>> {
+        self.wait_messages_with(id, timeout, false, None).await
     }
 
     /// Like `wait_messages`, but the messages stay unconfirmed until `ack`: a later `take` (hook or
     /// `chat_inbox`) hands them out again, so none is lost when the caller can no longer show it.
-    pub async fn wait_messages_unacked(self: &Arc<Self>, id: &str, timeout: Duration) -> HubResult<Vec<Message>> {
-        self.wait_messages_with(id, timeout, true).await
+    pub async fn wait_messages_unacked(
+        self: &Arc<Self>,
+        id: &str,
+        timeout: Duration,
+    ) -> HubResult<Vec<Message>> {
+        self.wait_messages_with(id, timeout, true, None).await
     }
 
-    async fn wait_messages_with(self: &Arc<Self>, id: &str, timeout: Duration, unacked: bool) -> HubResult<Vec<Message>> {
+    pub(crate) async fn wait_messages_with(
+        self: &Arc<Self>,
+        id: &str,
+        timeout: Duration,
+        unacked: bool,
+        launch: Option<&jgt_core::sandbox_token::Launch>,
+    ) -> HubResult<Vec<Message>> {
         let session = self.session(id)?;
         if session.status == SessionStatus::Ended {
             return Err(HubError::Gone("session has ended".into()));
@@ -659,21 +850,38 @@ impl Hub {
             self.emit_session(id);
         }
         // If the agent stops waiting early (cancelled hook, closed connection), drop back to idle.
-        let guard = ListenGuard { hub: self.clone(), id: id.to_string(), armed: true };
+        let guard = ListenGuard {
+            hub: self.clone(),
+            id: id.to_string(),
+            armed: true,
+        };
         let found = self
             .wait_for(timeout, || {
+                if let Some(launch) = launch {
+                    let session = self.sandbox_session(launch)?;
+                    if session.id != id || !session.status.is_connected() {
+                        return Err(HubError::Forbidden("session launch is no longer active".into()));
+                    }
+                }
                 let messages = self.take(id)?;
                 if unacked && !messages.is_empty() {
                     let ids = messages.iter().map(|m| m.id).collect();
-                    self.unacked.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), ids);
+                    self.unacked
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(id.to_string(), ids);
                 }
                 Ok((!messages.is_empty()).then_some(messages))
             })
             .await;
+        let messages = found?.unwrap_or_default();
         let mut guard = guard;
         guard.armed = false;
-        let messages = found?.unwrap_or_default();
-        let next = if messages.is_empty() { SessionStatus::Idle } else { SessionStatus::Active };
+        let next = if messages.is_empty() {
+            SessionStatus::Idle
+        } else {
+            SessionStatus::Active
+        };
         if self.db.set_status_if(id, SessionStatus::Listening, next)? {
             self.emit_session(id);
         }
@@ -693,7 +901,11 @@ impl Hub {
     }
 
     /// Idle sessions of a harness process that have messages waiting (opencode plugin).
-    pub async fn pending_for_pid(&self, pid: i64, timeout: Duration) -> HubResult<Vec<PendingSession>> {
+    pub async fn pending_for_pid(
+        &self,
+        pid: i64,
+        timeout: Duration,
+    ) -> HubResult<Vec<PendingSession>> {
         let found = self
             .wait_for(timeout, || {
                 let sessions = self.db.pending_for_pid(pid)?;
@@ -703,7 +915,10 @@ impl Hub {
         Ok(found
             .unwrap_or_default()
             .into_iter()
-            .map(|s| PendingSession { id: s.id, external_id: s.external_id })
+            .map(|s| PendingSession {
+                id: s.id,
+                external_id: s.external_id,
+            })
             .collect())
     }
 
@@ -712,7 +927,9 @@ impl Hub {
     pub fn ask(&self, id: &str, req: &QuestionRequest) -> HubResult<Question> {
         let session = self.session(id)?;
         if !matches!(req.kind, MessageKind::Question | MessageKind::Permission) {
-            return Err(HubError::BadRequest("kind must be question or permission".into()));
+            return Err(HubError::BadRequest(
+                "kind must be question or permission".into(),
+            ));
         }
         let config = self.config();
         let timeout = req.timeout_secs.unwrap_or(match req.kind {
@@ -724,7 +941,14 @@ impl Hub {
             meta = serde_json::json!({});
         }
         meta["options"] = serde_json::json!(req.options);
-        let message = self.db.insert_message(id, Direction::FromAgent, req.kind, &req.prompt, &meta, Delivery::Delivered)?;
+        let message = self.db.insert_message(
+            id,
+            Direction::FromAgent,
+            req.kind,
+            &req.prompt,
+            &meta,
+            Delivery::Delivered,
+        )?;
         let now = now_ms();
         let question = Question {
             id: ulid::Ulid::generate().to_string(),
@@ -749,11 +973,17 @@ impl Hub {
     }
 
     pub async fn wait_answer(&self, question_id: &str, timeout: Duration) -> HubResult<Question> {
-        self.db.question(question_id)?.ok_or(HubError::NotFound("question"))?;
+        self.db
+            .question(question_id)?
+            .ok_or(HubError::NotFound("question"))?;
         let found = self
             .wait_for(timeout, || {
-                let q = self.db.question(question_id)?.ok_or(HubError::NotFound("question"))?;
-                if q.status == QuestionStatus::Pending && q.expires_at.is_some_and(|t| t < now_ms()) {
+                let q = self
+                    .db
+                    .question(question_id)?
+                    .ok_or(HubError::NotFound("question"))?;
+                if q.status == QuestionStatus::Pending && q.expires_at.is_some_and(|t| t < now_ms())
+                {
                     for q in self.db.expire_questions(None)? {
                         self.emit_question(&q);
                     }
@@ -764,16 +994,28 @@ impl Hub {
             .await?;
         match found {
             Some(q) => Ok(q),
-            None => self.db.question(question_id)?.ok_or(HubError::NotFound("question")),
+            None => self
+                .db
+                .question(question_id)?
+                .ok_or(HubError::NotFound("question")),
         }
     }
 
     pub fn answer(&self, question_id: &str, answer: &str) -> HubResult<Question> {
-        let question = self.db.question(question_id)?.ok_or(HubError::NotFound("question"))?;
+        let question = self
+            .db
+            .question(question_id)?
+            .ok_or(HubError::NotFound("question"))?;
         if !self.db.answer_question(question_id, answer)? {
-            return Err(HubError::Conflict(format!("question is already {}", question.status)));
+            return Err(HubError::Conflict(format!(
+                "question is already {}",
+                question.status
+            )));
         }
-        let question = self.db.question(question_id)?.ok_or(HubError::NotFound("question"))?;
+        let question = self
+            .db
+            .question(question_id)?
+            .ok_or(HubError::NotFound("question"))?;
         self.bump();
         self.emit_question(&question);
         self.emit_session(&question.session_id);
@@ -801,15 +1043,19 @@ impl Hub {
         let project = project.canonicalize().map_err(|_| {
             HubError::BadRequest("the project of this sandbox no longer exists".into())
         })?;
-        let old = self.session(id)?;
+        let old = self.token_session(&req.token, id)?;
         if old.status == SessionStatus::Ended {
-            return Err(HubError::Gone("this session has ended; its context is gone".into()));
+            return Err(HubError::Gone(
+                "this session has ended; its context is gone".into(),
+            ));
         }
         if !old.is_coordinator() {
             return Err(HubError::Forbidden("only a Coordinator can reset".into()));
         }
         if old.sandbox_project.as_deref().map(Path::new) != Some(project.as_path()) {
-            return Err(HubError::Forbidden("the sandbox token does not belong to this session".into()));
+            return Err(HubError::Forbidden(
+                "the sandbox token does not belong to this session".into(),
+            ));
         }
         let summary = reset_summary(&project, req.summary.as_deref())?;
         let config = self.config();
@@ -830,14 +1076,36 @@ impl Hub {
         let exe = cli_exe()?;
         let project_for_spawn = project.clone();
         tokio::task::spawn_blocking(move || {
-            jgt_core::launch::spawn_in_team_tagged_from(&plan, &config, &project_for_spawn, &data_dir, &exe)
+            jgt_core::launch::spawn_in_team_tagged_from(
+                &plan,
+                &config,
+                &project_for_spawn,
+                &data_dir,
+                &exe,
+            )
         })
         .await
         .map_err(|e| HubError::Internal(anyhow::anyhow!("starting the fresh Coordinator: {e}")))?
         .map_err(|e| HubError::Internal(anyhow::anyhow!("starting the fresh Coordinator: {e}")))?;
-        self.end(&old.id, &EndRequest { reason: format!("{RETIRED}: a fresh Coordinator took over"), gone: true })?;
-        self.patch(&old.id, &PatchSessionRequest { archived: Some(true), ..Default::default() }, false)?;
-        Ok(ResetResponse { project: project.to_string_lossy().into_owned(), started: String::new() })
+        self.end(
+            &old.id,
+            &EndRequest {
+                reason: format!("{RETIRED}: a fresh Coordinator took over"),
+                gone: true,
+            },
+        )?;
+        self.patch(
+            &old.id,
+            &PatchSessionRequest {
+                archived: Some(true),
+                ..Default::default()
+            },
+            false,
+        )?;
+        Ok(ResetResponse {
+            project: project.to_string_lossy().into_owned(),
+            started: String::new(),
+        })
     }
 
     // ── sandbox worker start ────────────────────────────────────────────────
@@ -853,23 +1121,63 @@ impl Hub {
     /// A worker start asked from inside a team sandbox: the origin token decides the project (never
     /// the request), the parent must be a Coordinator tagged with it, and every path must stay
     /// inside it. The host then starts the same `worker-run` a host Coordinator would.
-    pub fn worker_start_plan(&self, req: &WorkerStartRequest) -> HubResult<WorkerStartPlan> {
-        let project = jgt_core::sandbox_token::project(&self.data_dir, &req.token)
-            .ok_or_else(|| HubError::Forbidden("invalid sandbox token".into()))?;
-        let project = project.canonicalize().map_err(|_| {
-            HubError::BadRequest("the project of this sandbox no longer exists".into())
-        })?;
-        let parent = self.session(&req.parent)?;
-        if parent.status == SessionStatus::Ended {
-            return Err(HubError::Gone("this Coordinator has ended; its context is gone".into()));
-        }
-        if !parent.is_coordinator() {
-            return Err(HubError::Forbidden("only a Coordinator can start a worker".into()));
-        }
-        if parent.sandbox_project.as_deref().map(Path::new) != Some(project.as_path()) {
+    pub fn sandbox_session(&self, launch: &jgt_core::sandbox_token::Launch) -> HubResult<Session> {
+        let session = self
+            .db
+            .board::<_, rusqlite::Error>(|b| b.launch_session(&launch.id))?
+            .ok_or_else(|| HubError::Forbidden("an active registered launch is required".into()))?;
+        let project = if launch.host {
+            session.cwd.as_deref()
+        } else {
+            session.sandbox_project.as_deref()
+        };
+        if session.role != launch.role
+            || session.parent_id != launch.parent
+            || project.map(Path::new) != Some(launch.project.as_path())
+            || launch
+                .external_id
+                .as_ref()
+                .is_some_and(|ext| ext != &session.external_id)
+        {
             return Err(HubError::Forbidden(
-                "the sandbox token does not belong to this Coordinator".into(),
+                "the registered launch identity changed".into(),
             ));
+        }
+        Ok(session)
+    }
+
+    fn token_session(&self, token: &str, id: &str) -> HubResult<Session> {
+        let launch = jgt_core::sandbox_token::launch(&self.data_dir, token)
+            .ok_or_else(|| HubError::Forbidden("invalid sandbox launch".into()))?;
+        let session = self.sandbox_session(&launch)?;
+        if session.id != id {
+            return Err(HubError::Forbidden(
+                "session does not own this launch".into(),
+            ));
+        }
+        Ok(session)
+    }
+
+    pub fn worker_start_plan(&self, req: &WorkerStartRequest) -> HubResult<WorkerStartPlan> {
+        let parent = self.token_session(&req.token, &req.parent)?;
+        let project = if let Some(project) = &parent.sandbox_project {
+            PathBuf::from(project)
+        } else {
+            let launch = jgt_core::sandbox_token::launch(&self.data_dir, &req.token)
+                .ok_or_else(|| HubError::Forbidden("invalid launch".into()))?;
+            if !launch.host || req.skill != "reviewer" {
+                return Err(HubError::Forbidden(
+                    "host launch requires its Coordinator".into(),
+                ));
+            }
+            launch.project
+        };
+        self.prepare_worker(req, &parent, project)
+    }
+
+    fn prepare_worker(&self, req: &WorkerStartRequest, parent: &Session, project: PathBuf) -> HubResult<WorkerStartPlan> {
+        if !parent.is_coordinator() || !parent.status.is_connected() {
+            return Err(HubError::Forbidden("only an active Coordinator can start a worker".into()));
         }
         if !jgt_core::team::WORKER_SKILLS.contains(&req.skill.as_str()) {
             return Err(HubError::BadRequest(format!(
@@ -878,7 +1186,11 @@ impl Hub {
                 jgt_core::team::WORKER_SKILLS.join(", ")
             )));
         }
-        if let Some(effort) = req.effort.as_deref().filter(|e| !jgt_core::config::EFFORT_LEVELS.contains(e)) {
+        if let Some(effort) = req
+            .effort
+            .as_deref()
+            .filter(|e| !jgt_core::config::EFFORT_LEVELS.contains(e))
+        {
             return Err(HubError::BadRequest(format!(
                 "unknown effort `{effort}`; use one of: {}",
                 jgt_core::config::EFFORT_LEVELS.join(", ")
@@ -891,14 +1203,22 @@ impl Hub {
         let brief_text = read_sandbox_brief(&project, &brief)?;
         let cwd = project_path(&project, &req.cwd, "folder")?;
         if !cwd.is_dir() {
-            return Err(HubError::BadRequest(format!("the folder {} is not a folder", cwd.display())));
+            return Err(HubError::BadRequest(format!(
+                "the folder {} is not a folder",
+                cwd.display()
+            )));
         }
         let run_dir = project_path(&project, &req.run_dir, "run folder")?;
         if !run_dir.is_dir() {
-            return Err(HubError::BadRequest(format!("the run folder {} is not a folder", run_dir.display())));
+            return Err(HubError::BadRequest(format!(
+                "the run folder {} is not a folder",
+                run_dir.display()
+            )));
         }
         if !run_dir.starts_with(project.join(".team").join("runs")) {
-            return Err(HubError::BadRequest("the run folder must be under .team/runs".into()));
+            return Err(HubError::BadRequest(
+                "the run folder must be under .team/runs".into(),
+            ));
         }
         let run = run_dir
             .file_name()
@@ -914,7 +1234,8 @@ impl Hub {
         // could. A finished or dead session does not count.
         let sessions = self.db.sessions(false)?;
         let alive = |s: &Session| s.pid.is_none_or(|p| procs::is_alive(p, s.pid_start));
-        let running: Vec<&Session> = jgt_core::team::running_workers(&sessions, &parent.id, alive).collect();
+        let running: Vec<&Session> =
+            jgt_core::team::running_workers(&sessions, &parent.id, alive).collect();
         if req.skill == "coder"
             && let Some(coder) = running.iter().find(|s| s.role.as_deref() == Some("coder"))
         {
@@ -933,7 +1254,10 @@ impl Hub {
 
         // `worker-run` runs on the host: it reads the hub's private copy, never the project's file.
         // The sandboxed worker is pointed at the project's one, which it can read.
-        let brief_copy = self.data_dir.join("briefs").join(format!("{}.md", req.session_id));
+        let brief_copy = self
+            .data_dir
+            .join("briefs")
+            .join(format!("{}.md", req.session_id));
         let spec = jgt_core::launch::WorkerRunSpec {
             skill: &req.skill,
             task: &req.task,
@@ -947,32 +1271,112 @@ impl Hub {
             effort: req.effort.as_deref(),
         };
         let mut plan = jgt_core::launch::worker_run_plan(self.worker_cli()?, &spec, &self.data_dir);
-        plan.args.extend(["--project-brief".to_string(), brief.to_string_lossy().into_owned()]);
+        plan.args.extend([
+            "--project-brief".to_string(),
+            brief.to_string_lossy().into_owned(),
+        ]);
         plan.env.push((
             jgt_core::sandbox::FORCED_PROJECT_ENV.into(),
             project.to_string_lossy().into_owned(),
         ));
         // `worker-run` runs on the host, so it must read and write the host's data directory even
         // though the request came from a sandbox with its own fake one.
-        plan.env.push(("JGT_DATA_DIR".into(), self.data_dir.to_string_lossy().into_owned()));
+        plan.env.push((
+            "JGT_DATA_DIR".into(),
+            self.data_dir.to_string_lossy().into_owned(),
+        ));
         plan.env_remove.push(jgt_core::sandbox_token::ENV.into());
-        Ok(WorkerStartPlan { project, plan, run, brief: brief_text, brief_copy })
+        Ok(WorkerStartPlan {
+            project,
+            plan,
+            run,
+            brief: brief_text,
+            brief_copy,
+        })
     }
 
     /// Starts a sandbox-requested worker on the host. The `worker-run` process wraps the worker
     /// itself with a host-issued launch token, so it registers through the sandbox socket; nothing
     /// is nested inside the requesting sandbox and the hub does not wait for the worker.
     pub fn start_worker(&self, req: &WorkerStartRequest) -> HubResult<WorkerStartResponse> {
-        let WorkerStartPlan { project, plan, run, brief, brief_copy } = self.worker_start_plan(req)?;
-        jgt_core::confined::write_private(&brief_copy, brief.as_bytes())
-            .map_err(|e| HubError::Internal(anyhow::anyhow!("writing the brief copy {}: {e}", brief_copy.display())))?;
-        if let Err(e) = jgt_core::launch::spawn(&plan) {
+        let prepared = self.worker_start_plan(req)?;
+        self.spawn_worker(req, prepared)
+    }
+
+    fn spawn_worker(
+        &self,
+        req: &WorkerStartRequest,
+        prepared: WorkerStartPlan,
+    ) -> HubResult<WorkerStartResponse> {
+        let WorkerStartPlan {
+            project,
+            mut plan,
+            run,
+            brief,
+            brief_copy,
+        } = prepared;
+        plan.program = plan
+            .program
+            .canonicalize()
+            .map_err(|_| HubError::Forbidden("host worker runner is unavailable".into()))?;
+        if plan.program.starts_with(&project) {
+            return Err(HubError::Forbidden(
+                "host worker runner is inside the writable project".into(),
+            ));
+        }
+        let coordinator = jgt_core::sandbox_token::launch(&self.data_dir, &req.token)
+            .ok_or_else(|| HubError::Forbidden("Coordinator launch expired".into()))?;
+        let (token, launch) = jgt_core::sandbox_token::issue_launch(
+            &self.data_dir,
+            &project,
+            Some(&req.skill),
+            Some(&req.parent),
+            Some(&req.session_id),
+            false,
+        )
+        .map_err(|_| HubError::Internal(anyhow::anyhow!("could not issue worker launch")))?;
+        let review_task = (req.skill == "reviewer")
+            .then_some(req.task_id.as_deref())
+            .flatten();
+        let grant_file = jgt_core::sandbox_token::file(&self.data_dir, &token);
+        if let Err(error) = self.db.board(|b| {
+            if !b
+                .launch_session(&coordinator.id)?
+                .is_some_and(|s| s.id == req.parent && s.status.is_connected())
+            {
+                return Err(HubError::Forbidden(
+                    "Coordinator launch is no longer active".into(),
+                ));
+            }
+            b.reserve_worker(&launch, review_task, req.review_round)
+        }) {
+            let _ = std::fs::remove_file(grant_file);
+            return Err(error);
+        }
+        plan.env
+            .push((jgt_core::sandbox_token::WORKER_ENV.into(), token));
+        let started = jgt_core::confined::write_private(&brief_copy, brief.as_bytes())
+            .map_err(|e| anyhow::anyhow!("writing the host worker brief: {e}"))
+            .and_then(|()| jgt_core::launch::spawn(&plan).map_err(anyhow::Error::msg));
+        if let Err(error) = started {
             let _ = std::fs::remove_file(&brief_copy);
-            return Err(HubError::Internal(anyhow::anyhow!(e)));
+            let _ = std::fs::remove_file(grant_file);
+            self.db.board::<_, rusqlite::Error>(|b| {
+                b.c.execute(
+                    "DELETE FROM sandbox_launches WHERE id=?1 AND session_id IS NULL",
+                    [&launch.id],
+                )
+            })?;
+            return Err(HubError::Internal(error));
         }
         Ok(WorkerStartResponse {
             project: project.to_string_lossy().into_owned(),
-            started: jgt_core::team::worker_started_line(&req.skill, &req.session_id, &req.task, &run),
+            started: jgt_core::team::worker_started_line(
+                &req.skill,
+                &req.session_id,
+                &req.task,
+                &run,
+            ),
         })
     }
 
@@ -980,20 +1384,35 @@ impl Hub {
 
     /// Prepares a reconnect: the client starts the agent with the returned prompt, and the
     /// agent's hooks/plugin take the queued messages once it is really running.
-    pub fn prepare_reconnect(&self, id: &str, req: &ReconnectRequest) -> HubResult<ReconnectTicket> {
+    pub fn prepare_reconnect(
+        &self,
+        id: &str,
+        req: &ReconnectRequest,
+    ) -> HubResult<ReconnectTicket> {
         let session = self.session(id)?;
+        if session.role.as_deref() == Some("reviewer") && session.sandbox_project.is_some() {
+            return Err(HubError::Forbidden("start a fresh reviewer for the current task and round".into()));
+        }
         if session.status == SessionStatus::Ended {
-            return Err(HubError::Gone("this session has ended; its context is gone".into()));
+            return Err(HubError::Gone(
+                "this session has ended; its context is gone".into(),
+            ));
         }
         if session.status.is_connected() {
-            return Err(HubError::Conflict("the session is already connected".into()));
+            return Err(HubError::Conflict(
+                "the session is already connected".into(),
+            ));
         }
         if !session.harness.can_reconnect() {
-            return Err(HubError::BadRequest(format!("{} sessions cannot be restarted by jg-team-dev", session.harness)));
+            return Err(HubError::BadRequest(format!(
+                "{} sessions cannot be restarted by jg-team-dev",
+                session.harness
+            )));
         }
         if req.mode == jgt_core::ReconnectMode::Background && !session.is_worker() {
             // Without a terminal the user can only reach it through jg-team-dev, so keep it listening.
-            self.db.patch_session(id, None, false, None, Some(true), None, None, None)?;
+            self.db
+                .patch_session(id, None, false, None, Some(true), None, None, None)?;
         }
         let queued = self.db.queued(id)?.len();
         let prompt = (queued > 0).then(|| {
@@ -1003,14 +1422,20 @@ impl Hub {
                 if queued == 1 { "" } else { "s" }
             )
         });
-        self.reconnecting.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), Instant::now());
+        self.reconnecting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), Instant::now());
         let what = match req.mode {
             jgt_core::ReconnectMode::Background => "in the background",
             jgt_core::ReconnectMode::Terminal => "in a terminal",
         };
         self.system_event(id, &format!("Reconnecting {what}…"));
         self.emit_session(id);
-        Ok(ReconnectTicket { session: self.session(id)?, prompt })
+        Ok(ReconnectTicket {
+            session: self.session(id)?,
+            prompt,
+        })
     }
 
     /// Reports reconnects that never came back (the agent crashed or refused to start).
@@ -1029,12 +1454,18 @@ impl Hub {
         };
         for id in stale {
             if let Some(session) = self.db.session(&id)?
-                && !session.status.is_connected() {
+                && !session.status.is_connected()
+            {
                     let hint = match session.harness {
-                        jgt_core::Harness::ClaudeCode => " Check `claude agents` / `~/.claude/daemon.log`.",
+                    jgt_core::Harness::ClaudeCode => {
+                        " Check `claude agents` / `~/.claude/daemon.log`."
+                    }
                         _ => "",
                     };
-                    self.system_event(&id, &format!("The agent did not come back. Your messages are still queued.{hint}"));
+                self.system_event(
+                    &id,
+                    &format!("The agent did not come back. Your messages are still queued.{hint}"),
+                );
                     self.emit_session(&id);
                 }
         }
@@ -1066,7 +1497,14 @@ struct ListenGuard {
 
 impl Drop for ListenGuard {
     fn drop(&mut self) {
-        if self.armed && matches!(self.hub.db.set_status_if(&self.id, SessionStatus::Listening, SessionStatus::Idle), Ok(true)) {
+        if self.armed
+            && matches!(
+                self.hub
+                    .db
+                    .set_status_if(&self.id, SessionStatus::Listening, SessionStatus::Idle),
+                Ok(true)
+            )
+        {
             self.hub.emit_session(&self.id);
         }
     }

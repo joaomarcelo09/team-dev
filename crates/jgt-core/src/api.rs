@@ -20,8 +20,7 @@ pub struct RegisterRequest {
     /// Hub id of the Coordinator that started this worker (`JGT_PARENT`).
     #[serde(default)]
     pub parent: Option<String>,
-    /// Per-launch sandbox origin token (`JGT_SANDBOX_TOKEN`). Present only inside a sandbox; the
-    /// hub tags the session with the project it was issued for and ignores the reported `cwd`.
+    /// Host-issued launch proof, echoed from the authenticated client during registration.
     #[serde(default)]
     pub token: Option<String>,
 }
@@ -100,7 +99,7 @@ pub struct SendRequest {
     pub text: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PatchSessionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -162,9 +161,7 @@ pub struct ResetResponse {
     pub started: String,
 }
 
-/// A worker start asked for by a Coordinator running inside a team sandbox. The hub checks `token`
-/// against the host-side launch record, takes the project from it, and starts the same
-/// `worker-run` the host CLI would: the worker is wrapped with a host-issued token.
+/// An authenticated Coordinator asks the host to launch a worker in its project.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerStartRequest {
     pub token: String,
@@ -187,6 +184,8 @@ pub struct WorkerStartRequest {
     pub worktree: Option<String>,
     #[serde(default)]
     pub task_id: Option<String>,
+    #[serde(default)]
+    pub review_round: Option<i64>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -277,8 +276,25 @@ pub struct PatchTaskRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
     /// `null` clears the flag; absent leaves it.
-    #[serde(default, deserialize_with = "some_or_null", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_or_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub waiting: Option<Option<WaitingInput>>,
+    /// Coordinator-managed display link; `null` clears it and omission leaves it unchanged.
+    #[serde(
+        default,
+        deserialize_with = "some_or_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pr_url: Option<Option<String>>,
+    /// Coordinator-managed display state; use `unknown` when no status is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_status: Option<crate::PipelineStatus>,
+    /// Replace all repository display metadata; an empty map clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_prs: Option<std::collections::BTreeMap<String, crate::RepositoryPrMetadata>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -295,6 +311,9 @@ impl PatchTaskRequest {
             priority: None,
             details: None,
             waiting: None,
+            pr_url: None,
+            pipeline_status: None,
+            repository_prs: None,
             run_id: None,
             worktree: None,
         }
@@ -373,6 +392,24 @@ pub struct ReviewResultInput {
     pub worker: String,
     #[serde(default)]
     pub findings: Vec<FindingInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ReviewScope>,
+}
+
+/// A commit boundary reported by the Coordinator.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewBoundaryRequest {
+    pub actor: ActorRequest,
+    pub boundary: crate::ReviewBoundary,
+}
+
+/// The current cycle and its boundary for a requested round.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewBoundaryResponse {
+    pub task_id: String,
+    pub branch: String,
+    pub cycle: i64,
+    pub boundary: Option<crate::ReviewBoundary>,
 }
 
 /// Records the test or the review of the current pass.

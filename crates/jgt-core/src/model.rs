@@ -255,12 +255,18 @@ impl Session {
 
     /// A Coordinator that handed over to a fresh one with `jg-team-dev reset`.
     pub fn is_retired(&self) -> bool {
-        self.status == SessionStatus::Ended && self.ended_reason.as_deref().is_some_and(|r| r.starts_with(RETIRED))
+        self.status == SessionStatus::Ended
+            && self
+                .ended_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with(RETIRED))
     }
 
     /// A session started by a Coordinator with one skill.
     pub fn is_worker(&self) -> bool {
-        self.role.as_deref().is_some_and(|r| !r.is_empty() && r != COORDINATOR)
+        self.role
+            .as_deref()
+            .is_some_and(|r| !r.is_empty() && r != COORDINATOR)
     }
 
     /// A human-friendly name: the title, else the project folder, else the id.
@@ -332,18 +338,37 @@ pub struct Question {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     /// Sent once when the stream opens.
-    Hello { version: String },
-    Session { session: Session },
-    SessionRemoved { id: String },
-    Message { message: Message },
-    Question { question: Question },
+    Hello {
+        version: String,
+    },
+    Session {
+        session: Session,
+    },
+    SessionRemoved {
+        id: String,
+    },
+    Message {
+        message: Message,
+    },
+    Question {
+        question: Question,
+    },
     /// Ask a running UI to come to the front (e.g. notification clicked).
-    Focus { session_id: Option<String> },
+    Focus {
+        session_id: Option<String>,
+    },
     /// A task was created or changed.
-    Task { task: Task },
-    TaskRemoved { id: String, workspace: String },
+    Task {
+        task: Task,
+    },
+    TaskRemoved {
+        id: String,
+        workspace: String,
+    },
     /// A new row in a task's activity log.
-    TaskEvent { event: TaskEvent },
+    TaskEvent {
+        event: TaskEvent,
+    },
 }
 
 // ── board ───────────────────────────────────────────────────────────────────
@@ -398,12 +423,19 @@ impl TaskStatus {
 
     /// The team is working on a task in this column (counts toward the WIP limit).
     pub fn in_progress(self) -> bool {
-        matches!(self, TaskStatus::Working | TaskStatus::Testing | TaskStatus::Review)
+        matches!(
+            self,
+            TaskStatus::Working | TaskStatus::Testing | TaskStatus::Review
+        )
     }
 
     /// The git columns, in the order of their steps: To commit, To push, To open PR, To merge.
-    pub const GIT_STAGES: [TaskStatus; 4] =
-        [TaskStatus::ToCommit, TaskStatus::ToPush, TaskStatus::ToOpenPr, TaskStatus::ToMerge];
+    pub const GIT_STAGES: [TaskStatus; 4] = [
+        TaskStatus::ToCommit,
+        TaskStatus::ToPush,
+        TaskStatus::ToOpenPr,
+        TaskStatus::ToMerge,
+    ];
 
     /// True for the four git columns: To commit, To push, To open PR, To merge.
     pub fn is_git_stage(self) -> bool {
@@ -514,6 +546,22 @@ string_enum! {
 }
 
 string_enum! {
+    /// Display-only CI/check state; the hub does not use it to authorize task moves.
+    PipelineStatus {
+        Unknown => "unknown",
+        Pending => "pending",
+        Passed => "passed",
+        Failed => "failed",
+    }
+}
+
+impl Default for PipelineStatus {
+    fn default() -> Self {
+        Self::Unknown
+    }
+}
+
+string_enum! {
     ReviewDecision {
         Approved => "approved",
         /// Changes requested.
@@ -556,7 +604,25 @@ pub fn review_skip_reason(reason: Option<&str>) -> Option<&str> {
     Some(reason[REVIEW_SKIPPED.len()..].trim()).filter(|why| !why.is_empty())
 }
 
+/// A completed review's task-branch commit, scoped to one task cycle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewBoundary {
+    pub task_id: String,
+    pub cycle: i64,
+    pub round: i64,
+    pub branch: String,
+    pub commit_id: String,
+}
+
 /// A card on a workspace's Board.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepositoryPrMetadata {
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    #[serde(default)]
+    pub pipeline_status: PipelineStatus,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,
@@ -580,6 +646,9 @@ pub struct Task {
     pub waiting: Option<Waiting>,
     /// Fix rounds so far: Review → Working and Testing → Working returns.
     pub review_rounds: i64,
+    /// Distinct accepted reviews in the current task cycle, excluding test returns.
+    #[serde(default)]
+    pub completed_review_rounds: i64,
     /// Verifications allowed before moving to Done (2).
     pub round_limit: i64,
     /// The test of the current pass (cleared when the task enters Testing).
@@ -588,6 +657,18 @@ pub struct Task {
     /// The review of the current pass (cleared when the task enters Review).
     #[serde(default)]
     pub review_result: Option<ReviewResult>,
+    /// Up to the three most recent completed reviews in the current task cycle.
+    #[serde(default)]
+    pub review_history: Vec<ReviewResult>,
+    /// Untrusted PR link shown on the card; it does not verify merge state.
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    /// Display-only CI/check state. Missing older values mean `Unknown`.
+    #[serde(default)]
+    pub pipeline_status: PipelineStatus,
+    /// Display-only metadata keyed by child repository name, never a trusted identity.
+    #[serde(default)]
+    pub repository_prs: std::collections::BTreeMap<String, RepositoryPrMetadata>,
     /// `.team/runs/<run-id>/`.
     #[serde(default)]
     pub run_id: Option<String>,
@@ -642,9 +723,14 @@ impl Task {
             priority: TaskPriority::Normal,
             waiting: None,
             review_rounds: 0,
+            completed_review_rounds: 0,
             round_limit: ROUND_LIMIT,
             test_result: None,
             review_result: None,
+            review_history: Vec::new(),
+            pr_url: None,
+            pipeline_status: PipelineStatus::Unknown,
+            repository_prs: Default::default(),
             run_id: None,
             worktree: None,
             parent_id: None,
@@ -684,6 +770,23 @@ pub struct TestResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewScopeKind {
+    Full,
+    Limited,
+    FixOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewScope {
+    pub kind: ReviewScopeKind,
+    #[serde(default)]
+    pub reviewed: String,
+    #[serde(default)]
+    pub limitations: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReviewResult {
     pub decision: ReviewDecision,
     /// Which review this is (1 = the first), set by the hub.
@@ -692,6 +795,8 @@ pub struct ReviewResult {
     pub worker: String,
     #[serde(default)]
     pub findings: Vec<Finding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ReviewScope>,
     pub at: i64,
 }
 
@@ -725,7 +830,11 @@ pub struct Finding {
 
 impl Finding {
     pub fn level(&self) -> Severity {
-        if self.critical { Severity::Critical } else { Severity::from_label(self.severity.as_deref().unwrap_or("")) }
+        if self.critical {
+            Severity::Critical
+        } else {
+            Severity::from_label(self.severity.as_deref().unwrap_or(""))
+        }
     }
 }
 
@@ -737,12 +846,18 @@ pub fn follow_up_priority(findings: &[Finding]) -> TaskPriority {
     if findings.is_empty() {
         return TaskPriority::Normal;
     }
-    if findings.iter().any(|f| matches!(f.level(), Severity::Critical | Severity::High)) {
+    if findings
+        .iter()
+        .any(|f| matches!(f.level(), Severity::Critical | Severity::High))
+    {
         return TaskPriority::High;
     }
-    let all_low = findings
-        .iter()
-        .all(|f| f.severity.as_deref().map(|s| s.trim().eq_ignore_ascii_case("low")).unwrap_or(false));
+    let all_low = findings.iter().all(|f| {
+        f.severity
+            .as_deref()
+            .map(|s| s.trim().eq_ignore_ascii_case("low"))
+            .unwrap_or(false)
+    });
     if all_low {
         TaskPriority::Low
     } else {
@@ -755,8 +870,12 @@ pub fn follow_up_priority(findings: &[Finding]) -> TaskPriority {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Actor {
     User,
-    Coordinator { session: String },
-    Worker { session: String },
+    Coordinator {
+        session: String,
+    },
+    Worker {
+        session: String,
+    },
     /// The hub itself (follow-up tasks, the round-limit flag).
     Hub,
 }
@@ -790,6 +909,30 @@ pub struct TaskEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_display_metadata_deserializes_old_and_new_tasks() {
+        let task = Task::new("/work", 1, "task", TaskStatus::Backlog);
+        let mut old = serde_json::to_value(&task).unwrap();
+        let old_fields = old.as_object_mut().unwrap();
+        old_fields.remove("pr_url");
+        old_fields.remove("pipeline_status");
+        old_fields.remove("repository_prs");
+        let old: Task = serde_json::from_value(old).unwrap();
+        assert_eq!(old.pr_url, None);
+        assert_eq!(old.pipeline_status, PipelineStatus::Unknown);
+        assert!(old.repository_prs.is_empty());
+
+        let mut current = task;
+        current.pr_url = Some("https://example.test/pull/1".into());
+        current.pipeline_status = PipelineStatus::Passed;
+        let current: Task = serde_json::from_value(serde_json::to_value(current).unwrap()).unwrap();
+        assert_eq!(
+            current.pr_url.as_deref(),
+            Some("https://example.test/pull/1")
+        );
+        assert_eq!(current.pipeline_status, PipelineStatus::Passed);
+    }
 
     #[test]
     fn task_keys_round_trip() {
@@ -827,7 +970,10 @@ mod tests {
         assert_eq!(TaskStatus::ToOpenPr.git_step(), Some("open_pr"));
         assert_eq!(TaskStatus::ToMerge.git_step(), Some("merge_pr"));
         assert_eq!(TaskStatus::ToOpenPr.label(), "To open PR");
-        assert_eq!("to_open_pr".parse::<TaskStatus>().ok(), Some(TaskStatus::ToOpenPr));
+        assert_eq!(
+            "to_open_pr".parse::<TaskStatus>().ok(),
+            Some(TaskStatus::ToOpenPr)
+        );
         assert_eq!(TaskStatus::Review.git_step(), None);
         assert!(TaskStatus::ToCommit.is_past_review());
         assert!(TaskStatus::ToMerge.is_past_review());
@@ -853,19 +999,39 @@ mod tests {
         assert_eq!(follow_up_priority(&[]), TaskPriority::Normal);
 
         // Only low -> Low
-        assert_eq!(follow_up_priority(&[f(false, Some("low"))]), TaskPriority::Low);
         assert_eq!(
-            follow_up_priority(&[f(false, Some("low")), f(false, Some("LOW")), f(false, Some(" low "))]),
+            follow_up_priority(&[f(false, Some("low"))]),
+            TaskPriority::Low
+        );
+        assert_eq!(
+            follow_up_priority(&[
+                f(false, Some("low")),
+                f(false, Some("LOW")),
+                f(false, Some(" low "))
+            ]),
             TaskPriority::Low
         );
 
         // Any medium or unlabelled other -> Normal
-        assert_eq!(follow_up_priority(&[f(false, Some("medium"))]), TaskPriority::Normal);
-        assert_eq!(follow_up_priority(&[f(false, None)]), TaskPriority::Normal);
-        assert_eq!(follow_up_priority(&[f(false, Some(""))]), TaskPriority::Normal);
-        assert_eq!(follow_up_priority(&[f(false, Some("nit"))]), TaskPriority::Normal);
         assert_eq!(
-            follow_up_priority(&[f(false, Some("medium")), f(false, Some("low")), f(false, Some("low"))]),
+            follow_up_priority(&[f(false, Some("medium"))]),
+            TaskPriority::Normal
+        );
+        assert_eq!(follow_up_priority(&[f(false, None)]), TaskPriority::Normal);
+        assert_eq!(
+            follow_up_priority(&[f(false, Some(""))]),
+            TaskPriority::Normal
+        );
+        assert_eq!(
+            follow_up_priority(&[f(false, Some("nit"))]),
+            TaskPriority::Normal
+        );
+        assert_eq!(
+            follow_up_priority(&[
+                f(false, Some("medium")),
+                f(false, Some("low")),
+                f(false, Some("low"))
+            ]),
             TaskPriority::Normal
         );
         assert_eq!(
@@ -875,11 +1041,24 @@ mod tests {
 
         // Critical or High -> High
         assert_eq!(follow_up_priority(&[f(true, None)]), TaskPriority::High);
-        assert_eq!(follow_up_priority(&[f(true, Some("low"))]), TaskPriority::High);
-        assert_eq!(follow_up_priority(&[f(false, Some("high"))]), TaskPriority::High);
-        assert_eq!(follow_up_priority(&[f(false, Some("blocking"))]), TaskPriority::High);
         assert_eq!(
-            follow_up_priority(&[f(false, Some("high")), f(false, Some("medium")), f(false, Some("low"))]),
+            follow_up_priority(&[f(true, Some("low"))]),
+            TaskPriority::High
+        );
+        assert_eq!(
+            follow_up_priority(&[f(false, Some("high"))]),
+            TaskPriority::High
+        );
+        assert_eq!(
+            follow_up_priority(&[f(false, Some("blocking"))]),
+            TaskPriority::High
+        );
+        assert_eq!(
+            follow_up_priority(&[
+                f(false, Some("high")),
+                f(false, Some("medium")),
+                f(false, Some("low"))
+            ]),
             TaskPriority::High
         );
         assert_eq!(
@@ -902,16 +1081,56 @@ mod tests {
         };
         assert_eq!(f(true, "other").level(), Severity::Critical);
         assert_eq!(f(false, "high").level(), Severity::High);
-        let review = |findings| ReviewResult { decision: ReviewDecision::Approved, round: 1, worker: "w".into(), findings, at: 0 };
+        let review = |findings| ReviewResult {
+            scope: None,
+            decision: ReviewDecision::Approved,
+            round: 1,
+            worker: "w".into(),
+            findings,
+            at: 0,
+        };
         assert!(!review(vec![f(false, "low")]).has_blocking());
         assert!(review(vec![f(false, "low"), f(false, "high")]).has_blocking());
     }
 
     #[test]
+    fn review_scope_reads_legacy_and_full_results() {
+        let legacy = r#"{"decision":"approved","round":1,"worker":"w","findings":[],"at":1}"#;
+        let result: ReviewResult = serde_json::from_str(legacy).unwrap();
+        assert_eq!(result.scope, None);
+        assert!(serde_json::to_value(&result).unwrap().get("scope").is_none());
+        let full = ReviewScope {
+            kind: ReviewScopeKind::Full,
+            reviewed: "entire diff".into(),
+            limitations: "".into(),
+        };
+        let mut result = result;
+        result.scope = Some(full);
+        assert_eq!(
+            serde_json::from_str::<ReviewResult>(&serde_json::to_string(&result).unwrap()).unwrap(),
+            result
+        );
+    }
+
+    #[test]
+    fn review_boundary_round_trips() {
+        let boundary = ReviewBoundary { task_id: "t1".into(), cycle: 1, round: 2, branch: "task/jgt-1".into(), commit_id: "a".repeat(40) };
+        assert_eq!(serde_json::from_str::<ReviewBoundary>(&serde_json::to_string(&boundary).unwrap()).unwrap(), boundary);
+    }
+
+    #[test]
     fn actors_serialize_with_a_kind_tag() {
-        let a = Actor::Coordinator { session: "s1".into() };
-        assert_eq!(serde_json::to_string(&a).unwrap(), r#"{"kind":"coordinator","session":"s1"}"#);
-        assert_eq!(serde_json::to_string(&Actor::User).unwrap(), r#"{"kind":"user"}"#);
+        let a = Actor::Coordinator {
+            session: "s1".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&a).unwrap(),
+            r#"{"kind":"coordinator","session":"s1"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Actor::User).unwrap(),
+            r#"{"kind":"user"}"#
+        );
     }
 
     #[test]

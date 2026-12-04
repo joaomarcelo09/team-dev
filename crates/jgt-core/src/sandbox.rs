@@ -33,6 +33,8 @@ pub struct SandboxSpec {
     /// listener belongs here: the host/default socket is never mounted into a sandbox. A missing
     /// socket is skipped (`--bind-try`).
     pub hub_socket: Option<PathBuf>,
+    /// The private source for this launch's read-only session credential.
+    pub session_credential: Option<PathBuf>,
     /// Credential files `(source, target)`, bound read-only into the fake home. `team_spec` fills
     /// `source` with the team's private copy and `target` with the harness's path under the fake
     /// home; the real home is never a source. Missing sources are skipped (`--ro-bind-try`).
@@ -61,13 +63,19 @@ pub struct SandboxLaunch {
 }
 
 /// A launch already wrapped in `bwrap`, ready to execute.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SandboxCommand {
     pub program: PathBuf,
     pub args: Vec<OsString>,
     /// The origin token in the wrapped command's environment. Host-side code that registers the
     /// session on the harness's behalf sends it too; it is never displayed or stored on a session.
     pub token: String,
+}
+
+impl std::fmt::Debug for SandboxCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxCommand").field("program", &self.program).finish_non_exhaustive()
+    }
 }
 
 impl From<&LaunchPlan> for SandboxLaunch {
@@ -149,6 +157,17 @@ fn team_spec_with_paths(
             real_home.display()
         )
     })?;
+    let data = data_dir.canonicalize().unwrap_or_else(|_| data_dir.to_path_buf());
+    let socket = paths::socket_path();
+    let socket = socket.canonicalize().unwrap_or(socket);
+    let exposes_hub = |mount: &Path| {
+        let source = mount.canonicalize().unwrap_or_else(|_| mount.to_path_buf());
+        data.starts_with(&source) || socket.starts_with(&source)
+            || source.starts_with(data.join("sandbox-tokens")) || source.starts_with(data.join("sandbox-bearers"))
+    };
+    if exposes_hub(&project) {
+        return Err("the project mount would expose the hub data directory".into());
+    }
     let credential_files = copy_credentials(&real_home, data_dir, &project)?;
     let session_state = session_state_mounts(data_dir, &project, &real_home)?;
 
@@ -161,6 +180,9 @@ fn team_spec_with_paths(
         if let Some(dir) = program.canonicalize().ok().and_then(|path| path.parent().map(Path::to_path_buf)) {
             push_read_only_dir(&mut extra_read_only_mounts, &dir, &project);
         }
+    }
+    if extra_read_only_mounts.iter().any(|mount| exposes_hub(mount)) {
+        return Err("a tool mount would expose the hub data directory".into());
     }
     // The settings, MCP config and plugin that the session loads live outside the project.
     push_read_only_dir(&mut extra_read_only_mounts, &crate::team::files_dir_in(data_dir), &project);
@@ -444,15 +466,43 @@ fn wrap_plan_in_mode(
 
     // Every sandboxed launch gets its own origin token. The harness's register call sends it and
     // the hub tags the session with this project; the sandbox cannot read another team's token.
-    let token = crate::sandbox_token::issue(data_dir, &spec.project)?;
-    spec.allowed_env.push((
-        OsString::from(crate::sandbox_token::ENV),
-        OsString::from(&token),
-    ));
+    let setting = |key: &str| {
+        plan.env
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, v)| v.as_str())
+    };
+    let token = if let Some(token) = setting(crate::sandbox_token::ENV) {
+        let launch =
+            crate::sandbox_token::launch(data_dir, token).ok_or("invalid worker launch")?;
+        if launch.project != spec.project {
+            return Err("worker launch project changed".into());
+        }
+        token.to_owned()
+    } else {
+        let role = setting(crate::team::ROLE_ENV);
+        if role == Some("reviewer") {
+            return Err("reviewer requires a fresh authorized launch".into());
+        }
+        let resume = setting(crate::sandbox_token::RESUME_ENV);
+        crate::sandbox_token::issue_launch(
+            data_dir,
+            &spec.project,
+            role,
+            setting(crate::team::PARENT_ENV),
+            resume.or(setting(crate::team::SESSION_ENV)),
+            resume.is_some(),
+        )?
+        .0
+    };
+    spec.session_credential = Some(crate::sandbox_token::mount_source(data_dir, &token)?);
+    spec.allowed_env
+        .push((crate::sandbox_token::MOUNT_ENV.into(), "1".into()));
 
-    // The harness plan's own environment is allowed too (a session id, OpenCode's config); the
-    // host environment stays out because `wrap` only keeps names the spec lists.
-    let launch = SandboxLaunch::from(plan);
+    let mut launch = SandboxLaunch::from(plan);
+    launch
+        .env
+        .retain(|(name, _)| name != crate::sandbox_token::ENV);
     for (name, _) in &launch.env {
         let name = OsString::from(name);
         if name != OsStr::new("HOME")
@@ -786,6 +836,9 @@ pub fn build_args(spec: &SandboxSpec) -> Vec<OsString> {
             socket.as_os_str(),
         );
     }
+    if let Some(source) = &spec.session_credential {
+        push_mount(&mut args, "--ro-bind", source.as_os_str(), OsStr::new(crate::sandbox_token::MOUNT));
+    }
     for (source, target) in &spec.credential_files {
         push_mount(
             &mut args,
@@ -893,6 +946,7 @@ mod tests {
             command: vec!["sh".into(), "arg with spaces".into()],
             extra_read_only_mounts: vec![root.join("toolchain")],
             hub_socket: Some(root.join("hub.sock")),
+            session_credential: None,
             credential_files: vec![(
                 root.join("credential.json"),
                 root.join("home/.claude/.credentials.json"),

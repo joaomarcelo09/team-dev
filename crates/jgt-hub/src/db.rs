@@ -1,15 +1,51 @@
 //! SQLite storage. All access goes through one connection behind a mutex; every query is
 //! small, and a single-user desktop hub never needs more.
 
+mod launches;
+use launches::LAUNCH_SCHEMA;
+
 use anyhow::Result;
 use jgt_core::{
-    Actor, Delivery, Direction, Harness, Message, MessageKind, Question, Session, SessionStatus, Task, TaskEvent,
-    TaskEventKind, TaskPriority, TaskStatus, now_ms, task_key,
+    Actor, Delivery, Direction, Harness, Message, MessageKind, Question, Session, SessionStatus,
+    Task, TaskEvent, TaskEventKind, TaskPriority, TaskStatus, config::Git, now_ms, task_key,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{path::Path, sync::Mutex};
 
-pub(crate) const SCHEMA_VERSION: i64 = 11;
+pub(crate) const SCHEMA_VERSION: i64 = 19;
+
+const REVIEW_BOUNDARY_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS task_review_boundaries (
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    cycle INTEGER NOT NULL,
+    round INTEGER NOT NULL,
+    branch TEXT NOT NULL,
+    commit_id TEXT NOT NULL,
+    PRIMARY KEY (task_id, cycle, round)
+);
+"#;
+
+const REVIEW_HISTORY_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS task_review_cycles (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    cycle INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS task_review_history (
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    cycle INTEGER NOT NULL,
+    round INTEGER NOT NULL,
+    result TEXT NOT NULL,
+    PRIMARY KEY (task_id, cycle, round)
+);
+"#;
+
+const REVIEW_ROUNDS_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS task_completed_reviews (
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    round INTEGER NOT NULL,
+    PRIMARY KEY (task_id, round)
+);
+"#;
 
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE sessions (
@@ -106,6 +142,22 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS tasks_board ON tasks (workspace, status, position);
 
+CREATE TABLE IF NOT EXISTS task_merge_bindings (
+    task_id         TEXT PRIMARY KEY REFERENCES tasks (id) ON DELETE CASCADE,
+    binding_id      TEXT NOT NULL UNIQUE,
+    workspace       TEXT NOT NULL,
+    task_key        TEXT NOT NULL,
+    task_title      TEXT NOT NULL,
+    branch          TEXT NOT NULL,
+    branch_pattern  TEXT NOT NULL,
+    auto_commit     INTEGER NOT NULL,
+    auto_push       INTEGER NOT NULL,
+    auto_open_pr    INTEGER NOT NULL,
+    auto_merge_pr   INTEGER NOT NULL,
+    reviewed_tree   TEXT
+);
+CREATE TABLE IF NOT EXISTS task_used_prs (task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, number TEXT NOT NULL, PRIMARY KEY (task_id, number));
+
 CREATE TABLE IF NOT EXISTS task_events (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id    TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,
@@ -123,6 +175,28 @@ CREATE TABLE IF NOT EXISTS task_counters (
     next      INTEGER NOT NULL
 );
 "#;
+
+/// Adds display-only task metadata one column at a time so a restart can resume a partial upgrade.
+fn ensure_task_display_metadata(conn: &Connection) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !columns.iter().any(|column| column == "pr_url") {
+        conn.execute_batch("ALTER TABLE tasks ADD COLUMN pr_url TEXT")?;
+    }
+    if !columns.iter().any(|column| column == "pipeline_status") {
+        conn.execute_batch(
+            "ALTER TABLE tasks ADD COLUMN pipeline_status TEXT NOT NULL DEFAULT 'unknown'",
+        )?;
+    }
+    if !columns.iter().any(|column| column == "repository_prs") {
+        conn.execute_batch(
+            "ALTER TABLE tasks ADD COLUMN repository_prs TEXT NOT NULL DEFAULT '{}'",
+        )?;
+    }
+    Ok(())
+}
 
 /// Upgrades from each older schema version, applied in order.
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -144,6 +218,28 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (10, "UPDATE tasks SET status = 'to_push' WHERE status = 'to_merge';"),
     // The canonical project a session's sandbox launch token bound it to (JGT-118).
     (11, "ALTER TABLE sessions ADD COLUMN sandbox_project TEXT;"),
+    // Untrusted card display metadata; it does not authorize Board transitions.
+    (12, "SELECT 1;"),
+    // The authorized Review -> To merge branch, retained across restarts and kept out of task JSON.
+    (13, "CREATE TABLE IF NOT EXISTS task_merge_bindings (
+            task_id TEXT PRIMARY KEY REFERENCES tasks (id) ON DELETE CASCADE,
+            binding_id TEXT NOT NULL UNIQUE,
+            workspace TEXT NOT NULL,
+            task_key TEXT NOT NULL,
+            task_title TEXT NOT NULL,
+            branch TEXT NOT NULL,
+            branch_pattern TEXT NOT NULL,
+            auto_commit INTEGER NOT NULL,
+            auto_push INTEGER NOT NULL,
+            auto_open_pr INTEGER NOT NULL,
+            auto_merge_pr INTEGER NOT NULL
+        );"),
+    (14, "SELECT 1;"),
+    (15, LAUNCH_SCHEMA),
+    (16, "SELECT 1;"),
+    (17, REVIEW_ROUNDS_SCHEMA),
+    (18, REVIEW_HISTORY_SCHEMA),
+    (19, REVIEW_BOUNDARY_SCHEMA),
 ];
 
 /// Columns selected for a `Session`, including the computed counters.
@@ -165,8 +261,7 @@ const SESSION_COLUMNS: &str = r#"
 const MESSAGE_COLUMNS: &str =
     "id, session_id, direction, kind, body, meta, delivery, created_at, delivered_at, read_at";
 
-const QUESTION_COLUMNS: &str =
-    "id, session_id, message_id, kind, prompt, options, answer, status, created_at, answered_at, expires_at";
+const QUESTION_COLUMNS: &str = "id, session_id, message_id, kind, prompt, options, answer, status, created_at, answered_at, expires_at";
 
 /// Columns selected for a `Task`; `current_worker` is computed in the same query (K14).
 const TASK_COLUMNS: &str = r#"
@@ -177,7 +272,9 @@ const TASK_COLUMNS: &str = r#"
         AND e.kind = 'worker_started' AND NOT EXISTS (SELECT 1 FROM task_events f
             WHERE f.task_id = t.id AND f.kind = 'worker_finished' AND f.id > e.id
             AND json_extract(f.meta, '$.worker') = json_extract(e.meta, '$.worker'))
-        ORDER BY e.id DESC LIMIT 1) AS current_worker
+        ORDER BY e.id DESC LIMIT 1) AS current_worker,
+    t.pr_url, t.pipeline_status, t.repository_prs,
+    (SELECT count(*) FROM task_completed_reviews r WHERE r.task_id = t.id)
 "#;
 
 const TASK_EVENT_COLUMNS: &str = "id, task_id, kind, actor, body, meta, created_at";
@@ -246,18 +343,27 @@ fn session_from_row(row: &Row) -> rusqlite::Result<Session> {
 }
 
 /// Reads a JSON column; a value that does not parse is a conversion error, not silently dropped.
-fn json<T: serde::de::DeserializeOwned>(idx: usize, value: Option<String>) -> rusqlite::Result<Option<T>> {
+fn json<T: serde::de::DeserializeOwned>(
+    idx: usize,
+    value: Option<String>,
+) -> rusqlite::Result<Option<T>> {
     value
         .map(|v| {
             serde_json::from_str(&v).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, e.into())
+                rusqlite::Error::FromSqlConversionFailure(
+                    idx,
+                    rusqlite::types::Type::Text,
+                    e.into(),
+                )
             })
         })
         .transpose()
 }
 
 pub(crate) fn to_json<T: serde::Serialize>(value: &Option<T>) -> Option<String> {
-    value.as_ref().map(|v| serde_json::to_string(v).unwrap_or_default())
+    value
+        .as_ref()
+        .map(|v| serde_json::to_string(v).unwrap_or_default())
 }
 
 fn task_from_row(row: &Row) -> rusqlite::Result<Task> {
@@ -278,6 +384,7 @@ fn task_from_row(row: &Row) -> rusqlite::Result<Task> {
         round_limit: row.get(11)?,
         test_result: json(12, row.get(12)?)?,
         review_result: json(13, row.get(13)?)?,
+        review_history: Vec::new(),
         run_id: row.get(14)?,
         worktree: row.get(15)?,
         parent_id: row.get(16)?,
@@ -286,6 +393,10 @@ fn task_from_row(row: &Row) -> rusqlite::Result<Task> {
         done_at: row.get(19)?,
         archived: row.get(20)?,
         current_worker: row.get(21)?,
+        pr_url: row.get(22)?,
+        pipeline_status: parse(23, row.get(23)?)?,
+        repository_prs: json(24, row.get(24)?)?.unwrap_or_default(),
+        completed_review_rounds: row.get(25)?,
     })
 }
 
@@ -304,8 +415,11 @@ fn task_event_from_row(row: &Row) -> rusqlite::Result<TaskEvent> {
 
 /// `ORDER BY` expression putting tasks in Board column order.
 fn column_order() -> String {
-    let cases: String =
-        TaskStatus::ALL.iter().enumerate().map(|(i, s)| format!(" WHEN '{}' THEN {i}", s.as_str())).collect();
+    let cases: String = TaskStatus::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, s)| format!(" WHEN '{}' THEN {i}", s.as_str()))
+        .collect();
     format!("CASE t.status{cases} END")
 }
 
@@ -346,7 +460,11 @@ fn question_from_row(row: &Row) -> rusqlite::Result<Question> {
 /// A one-line preview of a message body.
 fn preview(body: &str) -> String {
     let line = body.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.chars().count() > 140 { format!("{}…", line.chars().take(140).collect::<String>()) } else { line }
+    if line.chars().count() > 140 {
+        format!("{}…", line.chars().take(140).collect::<String>())
+    } else {
+        line
+    }
 }
 
 impl Db {
@@ -363,16 +481,61 @@ impl Db {
         if version == 0 {
             conn.execute_batch(SCHEMA)?;
             conn.execute_batch(TASKS_SCHEMA)?;
+            conn.execute_batch(LAUNCH_SCHEMA)?;
+            conn.execute_batch(REVIEW_ROUNDS_SCHEMA)?;
+            conn.execute_batch(REVIEW_HISTORY_SCHEMA)?;
+            conn.execute_batch(REVIEW_BOUNDARY_SCHEMA)?;
+            ensure_task_display_metadata(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         } else if version < SCHEMA_VERSION {
             for (to, sql) in MIGRATIONS.iter().filter(|(to, _)| *to > version) {
+                if *to == 18 {
+                    let tx = conn.unchecked_transaction()?;
+                    tx.execute_batch(REVIEW_HISTORY_SCHEMA)?;
+                    tx.execute_batch("INSERT OR IGNORE INTO task_review_history (task_id, cycle, round, result)
+                        SELECT id, 1, json_extract(review_result, '$.round'), review_result FROM tasks
+                        WHERE CASE WHEN json_valid(review_result) THEN
+                            json_type(review_result, '$.round') = 'integer'
+                            AND json_extract(review_result, '$.round') BETWEEN 1 AND review_rounds + 1
+                        ELSE 0 END;")?;
+                    tx.pragma_update(None, "user_version", to)?;
+                    tx.commit()?;
+                    continue;
+                } else if *to == 17 {
+                    let tx = conn.unchecked_transaction()?;
+                    tx.execute_batch(REVIEW_ROUNDS_SCHEMA)?;
+                    // A retained result proves one review occurred; fix-round counts do not.
+                    tx.execute_batch("INSERT OR IGNORE INTO task_completed_reviews (task_id, round)
+                        SELECT id, json_extract(review_result, '$.round') FROM tasks
+                        WHERE CASE WHEN json_valid(review_result) THEN
+                            json_type(review_result, '$.round') = 'integer'
+                            AND json_extract(review_result, '$.round') BETWEEN 1 AND review_rounds + 1
+                        ELSE 0 END;")?;
+                    tx.pragma_update(None, "user_version", to)?;
+                    tx.commit()?;
+                    continue;
+                } else if *to == 12 || *to == 14 {
+                    ensure_task_display_metadata(&conn)?;
+                } else if *to == 16 {
+                    let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_merge_bindings') WHERE name = 'reviewed_tree')", [], |row| row.get(0))?;
+                    if !exists {
+                        conn.execute_batch("ALTER TABLE task_merge_bindings ADD COLUMN reviewed_tree TEXT;")?;
+                    }
+                    conn.execute_batch("CREATE TABLE IF NOT EXISTS task_used_prs (task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, number TEXT NOT NULL, PRIMARY KEY (task_id, number));")?;
+                } else {
                 conn.execute_batch(sql)?;
+                }
                 conn.pragma_update(None, "user_version", to)?;
             }
         } else if version > SCHEMA_VERSION {
-            anyhow::bail!("database {} was created by a newer jg-team-dev (schema {version})", path.display());
+            anyhow::bail!(
+                "database {} was created by a newer jg-team-dev (schema {version})",
+                path.display()
+            );
         }
-        Ok(Db { conn: Mutex::new(conn) })
+        Ok(Db {
+            conn: Mutex::new(conn),
+        })
     }
 
     fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
@@ -382,7 +545,10 @@ impl Db {
 
     /// Runs Board queries in one transaction, committed only when `f` succeeds. `f` must not
     /// call other `Db` methods: the connection is locked while it runs.
-    pub fn board<T, E: From<rusqlite::Error>>(&self, f: impl FnOnce(&Board) -> Result<T, E>) -> Result<T, E> {
+    pub fn board<T, E: From<rusqlite::Error>>(
+        &self,
+        f: impl FnOnce(&Board) -> Result<T, E>,
+    ) -> Result<T, E> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.unchecked_transaction()?;
         let out = f(&Board { c: &tx })?;
@@ -449,7 +615,11 @@ impl Db {
 
     pub fn session(&self, id: &str) -> Result<Option<Session>> {
         self.with(|c| {
-            c.query_row(&format!("SELECT {SESSION_COLUMNS} FROM sessions s WHERE s.id = ?1"), [id], session_from_row)
+            c.query_row(
+                &format!("SELECT {SESSION_COLUMNS} FROM sessions s WHERE s.id = ?1"),
+                [id],
+                session_from_row,
+            )
                 .optional()
         })
     }
@@ -466,7 +636,11 @@ impl Db {
         })
     }
 
-    pub fn session_by_external(&self, harness: Harness, external_id: &str) -> Result<Option<Session>> {
+    pub fn session_by_external(
+        &self,
+        harness: Harness,
+        external_id: &str,
+    ) -> Result<Option<Session>> {
         self.with(|c| {
             c.query_row(
                 &format!("SELECT {SESSION_COLUMNS} FROM sessions s WHERE s.harness = ?1 AND s.external_id = ?2"),
@@ -499,7 +673,8 @@ impl Db {
                 "SELECT {SESSION_COLUMNS} FROM sessions s WHERE (?1 OR s.archived = 0)
                  ORDER BY COALESCE(last_message_at, s.updated_at) DESC"
             ))?;
-            stmt.query_map([include_archived], session_from_row)?.collect()
+            stmt.query_map([include_archived], session_from_row)?
+                .collect()
         })
     }
 
@@ -515,105 +690,119 @@ impl Db {
 
     pub fn sessions_with_status(&self, status: SessionStatus) -> Result<Vec<Session>> {
         self.with(|c| {
-            let mut stmt = c.prepare(&format!("SELECT {SESSION_COLUMNS} FROM sessions s WHERE s.status = ?1"))?;
-            stmt.query_map([status.as_str()], session_from_row)?.collect()
+            let mut stmt = c.prepare(&format!(
+                "SELECT {SESSION_COLUMNS} FROM sessions s WHERE s.status = ?1"
+            ))?;
+            stmt.query_map([status.as_str()], session_from_row)?
+                .collect()
         })
     }
 
     /// Creates the session, or updates it when the harness already registered it before.
     /// Returns the session and its status before the call (None when new).
-    pub fn upsert_session(&self, r: &Registration) -> Result<(Session, Option<SessionStatus>)> {
-        let now = now_ms();
-        let previous = self.session_by_external(r.harness, r.external_id)?;
-        let id = match &previous {
-            Some(s) => {
-                let is_coord = r.role == Some(jgt_core::COORDINATOR)
-                    || (r.role.is_none() && s.is_coordinator());
-                let coord_cwd = if is_coord {
-                    r.cwd
-                        .map(jgt_core::team::project_folder)
-                        .or_else(|| s.cwd.as_deref().map(jgt_core::team::project_folder))
-                } else {
-                    None
-                };
-                self.with(|c| {
+    pub fn upsert_session(
+        &self,
+        r: &Registration,
+        launch: Option<&jgt_core::sandbox_token::Launch>,
+    ) -> crate::state::HubResult<(Session, Option<SessionStatus>)> {
+        self.board(|b| {
+            let c = b.c;
+            let now = now_ms();
+            let previous = c.query_row(
+                &format!("SELECT {SESSION_COLUMNS} FROM sessions s WHERE s.harness=?1 AND s.external_id=?2"),
+                params![r.harness.as_str(), r.external_id], session_from_row,
+            ).optional()?;
+            b.authorize_registration(r, launch, previous.as_ref())?;
+            let id = match &previous {
+                Some(s) => {
+                    let is_coord = r.role == Some(jgt_core::COORDINATOR)
+                        || (r.role.is_none() && s.is_coordinator());
+                    let coord_cwd = if is_coord {
+                        r.cwd
+                            .map(jgt_core::team::project_folder)
+                            .or_else(|| s.cwd.as_deref().map(jgt_core::team::project_folder))
+                    } else {
+                        None
+                    };
                     c.execute(
-                        "UPDATE sessions SET
-                            cwd = CASE
-                                WHEN ?12 IS NOT NULL THEN ?2
-                                WHEN COALESCE(?9, role) = 'coordinator' THEN
-                                    CASE
-                                        WHEN cwd IS NULL
-                                             OR cwd LIKE '%/.team/worktrees/%'
-                                             OR cwd LIKE '%/.team/worktrees'
-                                             OR rtrim(cwd, '/') LIKE '%/.team/worktrees'
-                                            THEN COALESCE(?11, ?2, cwd)
-                                        ELSE cwd
-                                    END
-                                ELSE COALESCE(?2, cwd)
-                            END,
-                            title = CASE WHEN title_locked = 0 AND ?3 IS NOT NULL THEN ?3 ELSE title END,
-                            pid = COALESCE(?4, pid),
-                            pid_start = CASE WHEN ?4 IS NOT NULL THEN ?5 ELSE pid_start END,
-                            transcript_path = COALESCE(?6, transcript_path),
-                            status = ?7, ended_reason = NULL, updated_at = ?8, last_seen_at = ?8,
-                            role = COALESCE(?9, role), parent_id = COALESCE(?10, parent_id),
-                            sandbox_project = COALESCE(?12, sandbox_project)
-                         WHERE id = ?1",
-                        params![
-                            s.id,
-                            r.cwd,
-                            r.title,
-                            r.pid,
-                            r.pid_start,
-                            r.transcript_path,
-                            r.status.as_str(),
-                            now,
-                            r.role,
-                            r.parent_id,
-                            coord_cwd,
-                            r.sandbox_project,
-                        ],
-                    )
-                })?;
-                s.id.clone()
-            }
-            None => {
-                let id = ulid::Ulid::generate().to_string();
-                let is_coord = r.role == Some(jgt_core::COORDINATOR);
-                let cwd = if is_coord {
-                    r.cwd.map(jgt_core::team::project_folder)
-                } else {
-                    r.cwd
-                };
-                self.with(|c| {
+                            "UPDATE sessions SET
+                                cwd = CASE
+                                    WHEN ?12 IS NOT NULL THEN ?2
+                                    WHEN COALESCE(?9, role) = 'coordinator' THEN
+                                        CASE
+                                            WHEN cwd IS NULL
+                                                 OR cwd LIKE '%/.team/worktrees/%'
+                                                 OR cwd LIKE '%/.team/worktrees'
+                                                 OR rtrim(cwd, '/') LIKE '%/.team/worktrees'
+                                                THEN COALESCE(?11, ?2, cwd)
+                                            ELSE cwd
+                                        END
+                                    ELSE COALESCE(?2, cwd)
+                                END,
+                                title = CASE WHEN title_locked = 0 AND ?3 IS NOT NULL THEN ?3 ELSE title END,
+                                pid = COALESCE(?4, pid),
+                                pid_start = CASE WHEN ?4 IS NOT NULL THEN ?5 ELSE pid_start END,
+                                transcript_path = COALESCE(?6, transcript_path),
+                                status = ?7, ended_reason = NULL, updated_at = ?8, last_seen_at = ?8,
+                                role = COALESCE(?9, role), parent_id = COALESCE(?10, parent_id),
+                                sandbox_project = COALESCE(?12, sandbox_project)
+                             WHERE id = ?1",
+                            params![
+                                s.id,
+                                r.cwd,
+                                r.title,
+                                r.pid,
+                                r.pid_start,
+                                r.transcript_path,
+                                r.status.as_str(),
+                                now,
+                                r.role,
+                                r.parent_id,
+                                coord_cwd,
+                                r.sandbox_project,
+                            ],
+                        )?;
+                    s.id.clone()
+                }
+                None => {
+                    let id = ulid::Ulid::generate().to_string();
+                    let is_coord = r.role == Some(jgt_core::COORDINATOR);
+                    let cwd = if is_coord {
+                        r.cwd.map(jgt_core::team::project_folder)
+                    } else {
+                        r.cwd
+                    };
                     c.execute(
-                        "INSERT INTO sessions (id, harness, external_id, title, cwd, transcript_path, pid,
-                            pid_start, status, created_at, updated_at, last_seen_at, role, parent_id,
-                            sandbox_project)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?10, ?11, ?12, ?13)",
-                        params![
-                            id,
-                            r.harness.as_str(),
-                            r.external_id,
-                            r.title,
-                            cwd,
-                            r.transcript_path,
-                            r.pid,
-                            r.pid_start,
-                            r.status.as_str(),
-                            now,
-                            r.role,
-                            r.parent_id,
-                            r.sandbox_project
-                        ],
-                    )
-                })?;
-                id
+                            "INSERT INTO sessions (id, harness, external_id, title, cwd, transcript_path, pid,
+                                pid_start, status, created_at, updated_at, last_seen_at, role, parent_id,
+                                sandbox_project)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?10, ?11, ?12, ?13)",
+                            params![
+                                id,
+                                r.harness.as_str(),
+                                r.external_id,
+                                r.title,
+                                cwd,
+                                r.transcript_path,
+                                r.pid,
+                                r.pid_start,
+                                r.status.as_str(),
+                                now,
+                                r.role,
+                                r.parent_id,
+                                r.sandbox_project
+                            ],
+                        )?;
+                    id
+                }
+            };
+            if let Some(launch) = launch {
+                c.execute("UPDATE sandbox_launches SET session_id=?2 WHERE id=?1", params![launch.id, id])?;
             }
-        };
-        let session = self.session(&id)?.ok_or_else(|| anyhow::anyhow!("session vanished"))?;
-        Ok((session, previous.map(|s| s.status)))
+            let session = c.query_row(&format!("SELECT {SESSION_COLUMNS} FROM sessions s WHERE s.id=?1"),
+                [&id], session_from_row)?;
+            Ok((session, previous.map(|s| s.status)))
+        })
     }
 
     #[cfg(test)]
@@ -635,10 +824,16 @@ impl Db {
                 params![id, harness.as_str(), external_id, cwd, now, role, parent_id],
             )
         })?;
-        self.session(id)?.ok_or_else(|| anyhow::anyhow!("session vanished"))
+        self.session(id)?
+            .ok_or_else(|| anyhow::anyhow!("session vanished"))
     }
 
-    pub fn set_status(&self, id: &str, status: SessionStatus, ended_reason: Option<&str>) -> Result<()> {
+    pub fn set_status(
+        &self,
+        id: &str,
+        status: SessionStatus,
+        ended_reason: Option<&str>,
+    ) -> Result<()> {
         let now = now_ms();
         self.with(|c| {
             c.execute(
@@ -654,7 +849,10 @@ impl Db {
     pub fn reset_listening(&self) -> Result<usize> {
         let now = now_ms();
         self.with(|c| {
-            c.execute("UPDATE sessions SET status = 'idle', updated_at = ?1 WHERE status = 'listening'", params![now])
+            c.execute(
+                "UPDATE sessions SET status = 'idle', updated_at = ?1 WHERE status = 'listening'",
+                params![now],
+            )
         })
     }
 
@@ -670,12 +868,22 @@ impl Db {
     }
 
     pub fn touch(&self, id: &str) -> Result<()> {
-        self.with(|c| c.execute("UPDATE sessions SET last_seen_at = ?2 WHERE id = ?1", params![id, now_ms()]))?;
+        self.with(|c| {
+            c.execute(
+                "UPDATE sessions SET last_seen_at = ?2 WHERE id = ?1",
+                params![id, now_ms()],
+            )
+        })?;
         Ok(())
     }
 
     pub fn set_awaiting_reply(&self, id: &str, value: bool) -> Result<()> {
-        self.with(|c| c.execute("UPDATE sessions SET awaiting_reply = ?2 WHERE id = ?1", params![id, value]))?;
+        self.with(|c| {
+            c.execute(
+                "UPDATE sessions SET awaiting_reply = ?2 WHERE id = ?1",
+                params![id, value],
+            )
+        })?;
         Ok(())
     }
 
@@ -701,26 +909,47 @@ impl Db {
                         params![id, title, title.is_some()],
                     )?;
                 } else {
-                    c.execute("UPDATE sessions SET title = ?2 WHERE id = ?1 AND title_locked = 0", params![id, title])?;
+                    c.execute(
+                        "UPDATE sessions SET title = ?2 WHERE id = ?1 AND title_locked = 0",
+                        params![id, title],
+                    )?;
                 }
             }
             if let Some(text) = status_text {
                 let text = Some(text.trim()).filter(|t| !t.is_empty());
-                c.execute("UPDATE sessions SET status_text = ?2 WHERE id = ?1", params![id, text])?;
+                c.execute(
+                    "UPDATE sessions SET status_text = ?2 WHERE id = ?1",
+                    params![id, text],
+                )?;
             }
             if let Some(v) = listen {
-                c.execute("UPDATE sessions SET listen = ?2 WHERE id = ?1", params![id, v])?;
+                c.execute(
+                    "UPDATE sessions SET listen = ?2 WHERE id = ?1",
+                    params![id, v],
+                )?;
             }
             if let Some(v) = mirror {
-                c.execute("UPDATE sessions SET mirror = ?2 WHERE id = ?1", params![id, v])?;
+                c.execute(
+                    "UPDATE sessions SET mirror = ?2 WHERE id = ?1",
+                    params![id, v],
+                )?;
             }
             if let Some(v) = archived {
-                c.execute("UPDATE sessions SET archived = ?2 WHERE id = ?1", params![id, v])?;
+                c.execute(
+                    "UPDATE sessions SET archived = ?2 WHERE id = ?1",
+                    params![id, v],
+                )?;
             }
             if let Some((cost, secs)) = run {
-                c.execute("UPDATE sessions SET cost_usd = ?2, run_secs = ?3 WHERE id = ?1", params![id, cost, secs])?;
+                c.execute(
+                    "UPDATE sessions SET cost_usd = ?2, run_secs = ?3 WHERE id = ?1",
+                    params![id, cost, secs],
+                )?;
             }
-            c.execute("UPDATE sessions SET updated_at = ?2 WHERE id = ?1", params![id, now])
+            c.execute(
+                "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
+                params![id, now],
+            )
         })?;
         Ok(())
     }
@@ -781,7 +1010,11 @@ impl Db {
         delivery: Delivery,
     ) -> Result<Message> {
         let now = now_ms();
-        let meta = if meta.is_null() { "{}".to_string() } else { meta.to_string() };
+        let meta = if meta.is_null() {
+            "{}".to_string()
+        } else {
+            meta.to_string()
+        };
         let delivered_at = (delivery != Delivery::Queued).then_some(now);
         let id = self.with(|c| {
             c.execute(
@@ -792,12 +1025,17 @@ impl Db {
             c.execute("UPDATE sessions SET updated_at = ?2 WHERE id = ?1", params![session_id, now])?;
             Ok(c.last_insert_rowid())
         })?;
-        self.message(id)?.ok_or_else(|| anyhow::anyhow!("message vanished"))
+        self.message(id)?
+            .ok_or_else(|| anyhow::anyhow!("message vanished"))
     }
 
     pub fn message(&self, id: i64) -> Result<Option<Message>> {
         let msg = self.with(|c| {
-            c.query_row(&format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?1"), [id], message_from_row)
+            c.query_row(
+                &format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?1"),
+                [id],
+                message_from_row,
+            )
                 .optional()
         })?;
         match msg {
@@ -810,7 +1048,12 @@ impl Db {
     }
 
     /// A page of messages, oldest first. `before` pages backwards from a message id.
-    pub fn messages(&self, session_id: &str, before: Option<i64>, limit: i64) -> Result<Vec<Message>> {
+    pub fn messages(
+        &self,
+        session_id: &str,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<Message>> {
         let mut messages = self.with(|c| {
             let mut stmt = c.prepare(&format!(
                 "SELECT {MESSAGE_COLUMNS} FROM messages WHERE session_id = ?1 AND (?2 IS NULL OR id < ?2)
@@ -820,8 +1063,11 @@ impl Db {
         })?;
         messages.reverse();
         let questions = self.with(|c| {
-            let mut stmt = c.prepare(&format!("SELECT {QUESTION_COLUMNS} FROM questions WHERE session_id = ?1"))?;
-            stmt.query_map([session_id], question_from_row)?.collect::<rusqlite::Result<Vec<_>>>()
+            let mut stmt = c.prepare(&format!(
+                "SELECT {QUESTION_COLUMNS} FROM questions WHERE session_id = ?1"
+            ))?;
+            stmt.query_map([session_id], question_from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()
         })?;
         for q in questions {
             if let Some(m) = messages.iter_mut().find(|m| m.id == q.message_id) {
@@ -841,15 +1087,21 @@ impl Db {
                     "SELECT id FROM messages WHERE session_id = ?1 AND direction = 'to_agent'
                      AND delivery = 'queued' ORDER BY id",
                 )?;
-                stmt.query_map([session_id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?
+                stmt.query_map([session_id], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<i64>>>()?
             };
             for id in &ids {
-                tx.execute("UPDATE messages SET delivery = 'delivered', delivered_at = ?2 WHERE id = ?1", params![id, now])?;
+                tx.execute(
+                    "UPDATE messages SET delivery = 'delivered', delivered_at = ?2 WHERE id = ?1",
+                    params![id, now],
+                )?;
             }
             tx.commit()?;
             Ok(ids)
         })?;
-        ids.into_iter().filter_map(|id| self.message(id).transpose()).collect()
+        ids.into_iter()
+            .filter_map(|id| self.message(id).transpose())
+            .collect()
     }
 
     pub fn queued(&self, session_id: &str) -> Result<Vec<Message>> {
@@ -883,7 +1135,10 @@ impl Db {
                 [session_id],
             )
         })?;
-        queued.iter().filter_map(|m| self.message(m.id).transpose()).collect()
+        queued
+            .iter()
+            .filter_map(|m| self.message(m.id).transpose())
+            .collect()
     }
 
     /// Marks the agent's messages read; returns how many changed.
@@ -938,7 +1193,11 @@ impl Db {
 
     pub fn question(&self, id: &str) -> Result<Option<Question>> {
         self.with(|c| {
-            c.query_row(&format!("SELECT {QUESTION_COLUMNS} FROM questions WHERE id = ?1"), [id], question_from_row)
+            c.query_row(
+                &format!("SELECT {QUESTION_COLUMNS} FROM questions WHERE id = ?1"),
+                [id],
+                question_from_row,
+            )
                 .optional()
         })
     }
@@ -987,9 +1246,16 @@ impl Db {
             stmt.query_map(params![session_id, now], |r| r.get(0))?.collect()
         })?;
         for id in &ids {
-            self.with(|c| c.execute("UPDATE questions SET status = 'expired' WHERE id = ?1", [id]))?;
+            self.with(|c| {
+                c.execute(
+                    "UPDATE questions SET status = 'expired' WHERE id = ?1",
+                    [id],
+                )
+            })?;
         }
-        ids.iter().filter_map(|id| self.question(id).transpose()).collect()
+        ids.iter()
+            .filter_map(|id| self.question(id).transpose())
+            .collect()
     }
 }
 
@@ -1008,19 +1274,164 @@ pub struct Board<'a> {
     pub(crate) c: &'a Connection,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TaskMergeBinding {
+    pub binding_id: String,
+    pub task_id: String,
+    pub workspace: String,
+    pub task_key: String,
+    pub task_title: String,
+    pub branch: String,
+    pub reviewed_tree: Option<String>,
+    pub policy: Git,
+}
+
 impl Board<'_> {
+    pub(crate) fn review_cycle(&self, task_id: &str) -> rusqlite::Result<i64> {
+        self.c.query_row("SELECT COALESCE((SELECT cycle FROM task_review_cycles WHERE task_id = ?1), 1)", [task_id], |row| row.get(0))
+    }
+
+    pub(crate) fn review_boundary(&self, task_id: &str, cycle: i64, round: i64) -> rusqlite::Result<Option<jgt_core::ReviewBoundary>> {
+        self.c.query_row("SELECT branch, commit_id FROM task_review_boundaries WHERE task_id = ?1 AND cycle = ?2 AND round = ?3",
+            params![task_id, cycle, round], |row| Ok(jgt_core::ReviewBoundary {
+                task_id: task_id.into(), cycle, round, branch: row.get(0)?, commit_id: row.get(1)?,
+            })).optional()
+    }
+
+    pub(crate) fn review_at_round(&self, task_id: &str, round: i64) -> rusqlite::Result<Option<jgt_core::ReviewResult>> {
+        self.c.query_row("SELECT result FROM task_review_history WHERE task_id = ?1 AND round = ?2
+            AND cycle = COALESCE((SELECT cycle FROM task_review_cycles WHERE task_id = ?1), 1)", params![task_id, round], |row| {
+            let result: String = row.get(0)?;
+            serde_json::from_str(&result).map_err(|err| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err)))
+        }).optional()
+    }
+
+    pub(crate) fn review_history(&self, task_id: &str) -> rusqlite::Result<Vec<jgt_core::ReviewResult>> {
+        let mut stmt = self.c.prepare("SELECT result FROM task_review_history WHERE task_id = ?1
+            AND cycle = COALESCE((SELECT cycle FROM task_review_cycles WHERE task_id = ?1), 1)
+            ORDER BY round DESC LIMIT 3")?;
+        let rows = stmt.query_map([task_id], |row| row.get::<_, String>(0))?;
+        let mut history = Vec::new();
+        for row in rows {
+            if let Ok(result) = serde_json::from_str(&row?) { history.push(result); }
+        }
+        history.reverse();
+        Ok(history)
+    }
+    pub(crate) fn used_pr(&self, task_id: &str, number: u64) -> rusqlite::Result<bool> {
+        self.c.query_row("SELECT EXISTS(SELECT 1 FROM task_used_prs WHERE task_id = ?1 AND number = ?2)", params![task_id, number.to_string()], |row| row.get(0))
+    }
+
+    pub(crate) fn remember_pr(&self, task_id: &str, number: u64) -> rusqlite::Result<()> {
+        self.c.execute("INSERT OR IGNORE INTO task_used_prs (task_id, number) VALUES (?1, ?2)", params![task_id, number.to_string()])?;
+        Ok(())
+    }
     pub fn task(&self, id: &str) -> rusqlite::Result<Option<Task>> {
-        self.c.query_row(&format!("SELECT {TASK_COLUMNS} FROM tasks t WHERE t.id = ?1"), [id], task_from_row).optional()
+        let mut task = self.c
+            .query_row(
+                &format!("SELECT {TASK_COLUMNS} FROM tasks t WHERE t.id = ?1"),
+                [id],
+                task_from_row,
+            )
+            .optional()?;
+        if let Some(task) = &mut task { task.review_history = self.review_history(&task.id)?; }
+        Ok(task)
     }
 
     pub fn task_by_key(&self, workspace: &str, number: i64) -> rusqlite::Result<Option<Task>> {
-        self.c
+        let mut task = self.c
             .query_row(
-                &format!("SELECT {TASK_COLUMNS} FROM tasks t WHERE t.workspace = ?1 AND t.number = ?2"),
+                &format!(
+                    "SELECT {TASK_COLUMNS} FROM tasks t WHERE t.workspace = ?1 AND t.number = ?2"
+                ),
                 params![workspace, number],
                 task_from_row,
             )
+            .optional()?;
+        if let Some(task) = &mut task { task.review_history = self.review_history(&task.id)?; }
+        Ok(task)
+    }
+
+    pub(crate) fn task_merge_binding(
+        &self,
+        task_id: &str,
+    ) -> rusqlite::Result<Option<TaskMergeBinding>> {
+        self.c
+            .query_row(
+                "SELECT binding_id, task_id, workspace, task_key, task_title, branch, branch_pattern,
+                        auto_commit, auto_push, auto_open_pr, auto_merge_pr, reviewed_tree
+                 FROM task_merge_bindings WHERE task_id = ?1",
+                [task_id],
+                |row| {
+                    Ok(TaskMergeBinding {
+                        binding_id: row.get(0)?,
+                        task_id: row.get(1)?,
+                        workspace: row.get(2)?,
+                        task_key: row.get(3)?,
+                        task_title: row.get(4)?,
+                        branch: row.get(5)?,
+                        reviewed_tree: row.get(11)?,
+                        policy: Git {
+                            branch_pattern: row.get(6)?,
+                            auto_commit: row.get(7)?,
+                            auto_push: row.get(8)?,
+                            auto_open_pr: row.get(9)?,
+                            auto_merge_pr: row.get(10)?,
+                        },
+                    })
+                },
+            )
             .optional()
+    }
+
+    pub(crate) fn bind_task_merge_branch(
+        &self,
+        task: &Task,
+        branch: &str,
+        policy: &Git,
+        reviewed_tree: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        self.c.execute(
+            "INSERT INTO task_merge_bindings (
+                task_id, binding_id, workspace, task_key, task_title, branch, branch_pattern,
+                auto_commit, auto_push, auto_open_pr, auto_merge_pr, reviewed_tree
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT (task_id) DO UPDATE SET
+                binding_id = excluded.binding_id,
+                workspace = excluded.workspace,
+                task_key = excluded.task_key,
+                task_title = excluded.task_title,
+                branch = excluded.branch,
+                branch_pattern = excluded.branch_pattern,
+                auto_commit = excluded.auto_commit,
+                auto_push = excluded.auto_push,
+                auto_open_pr = excluded.auto_open_pr,
+                auto_merge_pr = excluded.auto_merge_pr,
+                reviewed_tree = excluded.reviewed_tree",
+            params![
+                task.id,
+                ulid::Ulid::generate().to_string(),
+                task.workspace,
+                task.key,
+                task.title,
+                branch,
+                policy.branch_pattern,
+                policy.auto_commit,
+                policy.auto_push,
+                policy.auto_open_pr,
+                policy.auto_merge_pr,
+                reviewed_tree,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn clear_task_merge_binding(&self, task_id: &str) -> rusqlite::Result<()> {
+        self.c.execute(
+            "DELETE FROM task_merge_bindings WHERE task_id = ?1",
+            [task_id],
+        )?;
+        Ok(())
     }
 
     /// A workspace's tasks in Board order: column, then position.
@@ -1030,7 +1441,8 @@ impl Board<'_> {
              ORDER BY {}, t.position, t.number",
             column_order()
         ))?;
-        stmt.query_map(params![workspace, include_archived], task_from_row)?.collect()
+        stmt.query_map(params![workspace, include_archived], task_from_row)?
+            .collect()
     }
 
     /// Creates a task with the workspace's next key, at the top of its column.
@@ -1040,9 +1452,15 @@ impl Board<'_> {
             "INSERT INTO task_counters (workspace, next) VALUES (?1, 1) ON CONFLICT (workspace) DO NOTHING",
             [new.workspace],
         )?;
-        let number: i64 =
-            self.c.query_row("SELECT next FROM task_counters WHERE workspace = ?1", [new.workspace], |r| r.get(0))?;
-        self.c.execute("UPDATE task_counters SET next = next + 1 WHERE workspace = ?1", [new.workspace])?;
+        let number: i64 = self.c.query_row(
+            "SELECT next FROM task_counters WHERE workspace = ?1",
+            [new.workspace],
+            |r| r.get(0),
+        )?;
+        self.c.execute(
+            "UPDATE task_counters SET next = next + 1 WHERE workspace = ?1",
+            [new.workspace],
+        )?;
         let id = ulid::Ulid::generate().to_string();
         let mut ids = self.column_ids(new.workspace, new.status.as_str(), "")?;
         ids.insert(0, id.clone());
@@ -1072,7 +1490,8 @@ impl Board<'_> {
         self.c.execute(
             "UPDATE tasks SET title = ?2, description = ?3, details = ?4, priority = ?5, waiting = ?6,
                 review_rounds = ?7, round_limit = ?8, test_result = ?9, review_result = ?10, run_id = ?11,
-                worktree = ?12, parent_id = ?13, done_at = ?14, archived = ?15, updated_at = ?16
+                worktree = ?12, parent_id = ?13, done_at = ?14, archived = ?15, pr_url = ?16,
+                pipeline_status = ?17, updated_at = ?18, repository_prs = ?19
              WHERE id = ?1",
             params![
                 task.id,
@@ -1090,7 +1509,10 @@ impl Board<'_> {
                 task.parent_id,
                 task.done_at,
                 task.archived,
-                now_ms()
+                task.pr_url,
+                task.pipeline_status.as_str(),
+                now_ms(),
+                serde_json::to_string(&task.repository_prs).unwrap_or_default()
             ],
         )?;
         Ok(())
@@ -1098,8 +1520,16 @@ impl Board<'_> {
 
     /// Writes only the named columns of a task (plus `updated_at`), so an edit cannot overwrite
     /// what other writes changed. Column names come from the hub, never from a request.
-    pub fn set_columns(&self, id: &str, columns: &[(&str, &dyn rusqlite::ToSql)]) -> rusqlite::Result<()> {
-        let sets: String = columns.iter().enumerate().map(|(i, (name, _))| format!("{name} = ?{}, ", i + 3)).collect();
+    pub fn set_columns(
+        &self,
+        id: &str,
+        columns: &[(&str, &dyn rusqlite::ToSql)],
+    ) -> rusqlite::Result<()> {
+        let sets: String = columns
+            .iter()
+            .enumerate()
+            .map(|(i, (name, _))| format!("{name} = ?{}, ", i + 3))
+            .collect();
         let sql = format!("UPDATE tasks SET {sets}updated_at = ?2 WHERE id = ?1");
         let now = now_ms();
         let mut values: Vec<&dyn rusqlite::ToSql> = vec![&id, &now];
@@ -1110,8 +1540,16 @@ impl Board<'_> {
 
     /// Puts a task in column `to` at index `position` (the end when absent) and renumbers that
     /// column from 0. A task leaving its column closes the gap it leaves there (see `compact`).
-    pub fn place(&self, id: &str, workspace: &str, to: TaskStatus, position: Option<i64>) -> rusqlite::Result<()> {
-        let from: String = self.c.query_row("SELECT status FROM tasks WHERE id = ?1", [id], |r| r.get(0))?;
+    pub fn place(
+        &self,
+        id: &str,
+        workspace: &str,
+        to: TaskStatus,
+        position: Option<i64>,
+    ) -> rusqlite::Result<()> {
+        let from: String =
+            self.c
+                .query_row("SELECT status FROM tasks WHERE id = ?1", [id], |r| r.get(0))?;
         let mut ids = self.column_ids(workspace, to.as_str(), id)?;
         let at = position.map_or(ids.len(), |p| p.clamp(0, ids.len() as i64) as usize);
         ids.insert(at, id.to_string());
@@ -1127,16 +1565,24 @@ impl Board<'_> {
     }
 
     /// The ids of a column's tasks in order, without archived tasks and `except`.
-    fn column_ids(&self, workspace: &str, status: &str, except: &str) -> rusqlite::Result<Vec<String>> {
+    fn column_ids(
+        &self,
+        workspace: &str,
+        status: &str,
+        except: &str,
+    ) -> rusqlite::Result<Vec<String>> {
         let mut stmt = self.c.prepare(
             "SELECT id FROM tasks WHERE workspace = ?1 AND status = ?2 AND id != ?3 AND archived = 0
              ORDER BY position, number",
         )?;
-        stmt.query_map(params![workspace, status, except], |r| r.get(0))?.collect()
+        stmt.query_map(params![workspace, status, except], |r| r.get(0))?
+            .collect()
     }
 
     fn renumber(&self, ids: &[String]) -> rusqlite::Result<()> {
-        let mut stmt = self.c.prepare("UPDATE tasks SET position = ?2 WHERE id = ?1")?;
+        let mut stmt = self
+            .c
+            .prepare("UPDATE tasks SET position = ?2 WHERE id = ?1")?;
         for (i, id) in ids.iter().enumerate() {
             stmt.execute(params![id, i as i64])?;
         }
@@ -1152,9 +1598,15 @@ impl Board<'_> {
     pub fn delete_task(&self, id: &str) -> rusqlite::Result<bool> {
         let column: Option<(String, String)> = self
             .c
-            .query_row("SELECT workspace, status FROM tasks WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row(
+                "SELECT workspace, status FROM tasks WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()?;
-        let Some((workspace, status)) = column else { return Ok(false) };
+        let Some((workspace, status)) = column else {
+            return Ok(false);
+        };
         self.c.execute("DELETE FROM tasks WHERE id = ?1", [id])?;
         self.compact(&workspace, &status)?;
         Ok(true)
@@ -1170,8 +1622,11 @@ impl Board<'_> {
 
     /// Hides a task from the Board (K15) and closes the gap it leaves in its column.
     pub fn archive(&self, id: &str) -> rusqlite::Result<()> {
-        let (workspace, status): (String, String) =
-            self.c.query_row("SELECT workspace, status FROM tasks WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (workspace, status): (String, String) = self.c.query_row(
+            "SELECT workspace, status FROM tasks WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         self.set_columns(id, &[("archived", &true as &dyn rusqlite::ToSql)])?;
         self.compact(&workspace, &status)
     }
@@ -1194,7 +1649,11 @@ impl Board<'_> {
         body: &str,
         meta: &serde_json::Value,
     ) -> rusqlite::Result<TaskEvent> {
-        let meta = if meta.is_null() { "{}".to_string() } else { meta.to_string() };
+        let meta = if meta.is_null() {
+            "{}".to_string()
+        } else {
+            meta.to_string()
+        };
         self.c.execute(
             "INSERT INTO task_events (task_id, kind, actor, body, meta, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![task_id, kind.as_str(), serde_json::to_string(actor).unwrap_or_default(), body, meta, now_ms()],
@@ -1209,8 +1668,9 @@ impl Board<'_> {
 
     /// A task's activity log, oldest first.
     pub fn events(&self, task_id: &str) -> rusqlite::Result<Vec<TaskEvent>> {
-        let mut stmt =
-            self.c.prepare(&format!("SELECT {TASK_EVENT_COLUMNS} FROM task_events WHERE task_id = ?1 ORDER BY id"))?;
+        let mut stmt = self.c.prepare(&format!(
+            "SELECT {TASK_EVENT_COLUMNS} FROM task_events WHERE task_id = ?1 ORDER BY id"
+        ))?;
         stmt.query_map([task_id], task_event_from_row)?.collect()
     }
 
@@ -1233,7 +1693,9 @@ impl Board<'_> {
             .prepare("SELECT id FROM tasks WHERE waiting IS NOT NULL")?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        ids.iter().filter_map(|id| self.task(id).transpose()).collect()
+        ids.iter()
+            .filter_map(|id| self.task(id).transpose())
+            .collect()
     }
 
     /// Tasks in Working, Testing or Review across all workspaces with each task's last activity timestamp.
@@ -1242,7 +1704,7 @@ impl Board<'_> {
             "SELECT {TASK_COLUMNS}, MAX(t.updated_at, COALESCE((SELECT MAX(e.created_at) FROM task_events e WHERE e.task_id = t.id), 0))
              FROM tasks t WHERE t.status IN ('working', 'testing', 'review') AND t.archived = 0"
         ))?;
-        stmt.query_map([], |row| Ok((task_from_row(row)?, row.get(22)?)))?
+        stmt.query_map([], |row| Ok((task_from_row(row)?, row.get(26)?)))?
             .collect()
     }
 

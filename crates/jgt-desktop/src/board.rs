@@ -9,13 +9,13 @@ use crate::{
 use iced::{
     Alignment, Color, Element, Fill, Padding, Theme, mouse,
     widget::{
-        Space, button, column, container, markdown, mouse_area, pick_list, row, rule, scrollable, space, text,
-        text_editor, text_input,
+        Space, button, column, container, markdown, mouse_area, pick_list, row, rule, scrollable,
+        space, text, text_editor, text_input,
     },
 };
 use jgt_core::{
-    Actor, Finding, ReviewDecision, Session, Severity, Task, TaskEvent, TaskEventKind, TaskPriority, TaskStatus,
-    TestStatus, WaitingKind, config::TeamType,
+    Actor, Finding, PipelineStatus, ReviewDecision, Session, Severity, Task, TaskEvent,
+    TaskEventKind, TaskPriority, TaskStatus, TestStatus, WaitingKind, config::TeamType,
 };
 
 /// Id of the "+" form's title input.
@@ -57,7 +57,10 @@ impl Board {
     pub fn new(mut tasks: Vec<Task>) -> Self {
         tasks.retain(|t| !t.archived);
         tasks.sort_by_key(order_key);
-        let mut board = Board { tasks, done: Vec::new() };
+        let mut board = Board {
+            tasks,
+            done: Vec::new(),
+        };
         for status in TaskStatus::ALL.iter().copied() {
             board.renumber(status);
         }
@@ -87,7 +90,8 @@ impl Board {
 
     fn range(&self, status: TaskStatus) -> std::ops::Range<usize> {
         let i = status.index();
-        self.tasks.partition_point(|t| t.status.index() < i)..self.tasks.partition_point(|t| t.status.index() <= i)
+        self.tasks.partition_point(|t| t.status.index() < i)
+            ..self.tasks.partition_point(|t| t.status.index() <= i)
     }
 
     /// The cards of one column, top to bottom (Done by position; it shows `done`).
@@ -112,13 +116,18 @@ impl Board {
         let tasks = &self.tasks;
         self.done.sort_by_key(|&i| {
             let t = &tasks[i];
-            (std::cmp::Reverse(t.done_at.unwrap_or(t.updated_at)), std::cmp::Reverse(t.number))
+            (
+                std::cmp::Reverse(t.done_at.unwrap_or(t.updated_at)),
+                std::cmp::Reverse(t.number),
+            )
         });
     }
 
     /// Takes a task out and closes the gap in its column, as the hub does.
     fn take(&mut self, id: &str) -> bool {
-        let Some(i) = self.tasks.iter().position(|t| t.id == id) else { return false };
+        let Some(i) = self.tasks.iter().position(|t| t.id == id) else {
+            return false;
+        };
         let old = self.tasks.remove(i);
         self.renumber(old.status);
         true
@@ -130,7 +139,10 @@ impl Board {
     /// keeps their order right. An archived task leaves the Board. A version older than the one
     /// held is ignored (a late reply to the app's own write); returns whether it was taken.
     pub fn upsert(&mut self, task: Task) -> bool {
-        if self.get(&task.id).is_some_and(|held| held.updated_at > task.updated_at) {
+        if self
+            .get(&task.id)
+            .is_some_and(|held| held.updated_at > task.updated_at)
+        {
             return false;
         }
         self.take(&task.id);
@@ -242,7 +254,11 @@ pub fn reorder_target(index: usize, len: usize) -> Option<ReorderTarget> {
     if len <= 1 || index >= len {
         return None;
     }
-    Some(if index == 0 { ReorderTarget::Bottom } else { ReorderTarget::Top })
+    Some(if index == 0 {
+        ReorderTarget::Bottom
+    } else {
+        ReorderTarget::Top
+    })
 }
 
 /// The move message produced by the reorder button.
@@ -261,7 +277,11 @@ pub fn reorder_msg(id: &str, status: TaskStatus, index: usize, len: usize) -> Op
 
 /// What Done shows of its `count` cards: the 20 newest unless `show_all`, and how many are hidden.
 pub fn done_shown(count: usize, show_all: bool) -> (usize, usize) {
-    if show_all || count <= DONE_SHOWN { (count, 0) } else { (DONE_SHOWN, count - DONE_SHOWN) }
+    if show_all || count <= DONE_SHOWN {
+        (count, 0)
+    } else {
+        (DONE_SHOWN, count - DONE_SHOWN)
+    }
 }
 
 /// `round 2/3`, the review cycle the task is in (as `task list` shows it), while it matters.
@@ -282,10 +302,12 @@ pub fn actor_label(actor: &Actor, sessions: &[Session]) -> String {
     match actor {
         Actor::User => "you".into(),
         Actor::Coordinator { .. } => "Coordinator".into(),
-        Actor::Worker { session } => match session_by(sessions, session).and_then(|s| s.role.clone()) {
-            Some(role) => role,
-            None => actor.label(),
-        },
+        Actor::Worker { session } => {
+            match session_by(sessions, session).and_then(|s| s.role.clone()) {
+                Some(role) => role,
+                None => actor.label(),
+            }
+        }
         Actor::Hub => "hub".into(),
     }
 }
@@ -293,7 +315,9 @@ pub fn actor_label(actor: &Actor, sessions: &[Session]) -> String {
 /// `↳ tester`: the worker on the card right now (K14).
 pub fn worker_label(task: &Task, sessions: &[Session]) -> Option<String> {
     let worker = task.current_worker.as_deref()?;
-    let name = session_by(sessions, worker).and_then(|s| s.role.clone()).unwrap_or_else(|| jgt_core::short_id(worker).to_string());
+    let name = session_by(sessions, worker)
+        .and_then(|s| s.role.clone())
+        .unwrap_or_else(|| jgt_core::short_id(worker).to_string());
     Some(format!("↳ {name}"))
 }
 
@@ -304,8 +328,19 @@ pub fn editor_text(content: &text_editor::Content) -> String {
 
 /// One line for an activity log row.
 pub fn describe(e: &TaskEvent) -> String {
-    let field = |k: &str| e.meta.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let column = |k: &str| field(k).parse::<TaskStatus>().map(|s| s.label().to_string()).unwrap_or_else(|_| field(k));
+    let field = |k: &str| {
+        e.meta
+            .get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let column = |k: &str| {
+        field(k)
+            .parse::<TaskStatus>()
+            .map(|s| s.label().to_string())
+            .unwrap_or_else(|_| field(k))
+    };
     let text = match e.kind {
         TaskEventKind::Moved => {
             let mut line = format!("moved {} → {}", column("from"), column("to"));
@@ -321,7 +356,11 @@ pub fn describe(e: &TaskEvent) -> String {
         _ => e.body.trim().to_string(),
     };
     let kind = e.kind.as_str().replace('_', " ");
-    if text.is_empty() { kind } else { format!("{kind}: {text}") }
+    if text.is_empty() {
+        kind
+    } else {
+        format!("{kind}: {text}")
+    }
 }
 
 /// A column choice for the "Move to…" list.
@@ -357,11 +396,19 @@ const fn others(skip: usize) -> [Column; 9] {
 }
 
 fn is_hidden_column(team_type: TeamType, status: TaskStatus) -> bool {
-    team_type == TeamType::Independent && matches!(status, TaskStatus::ToCommit | TaskStatus::ToPush | TaskStatus::ToOpenPr)
+    team_type == TeamType::Independent
+        && matches!(
+            status,
+            TaskStatus::ToCommit | TaskStatus::ToPush | TaskStatus::ToOpenPr
+        )
 }
 
 fn visible_columns(team_type: TeamType) -> Vec<TaskStatus> {
-    TaskStatus::ALL.iter().copied().filter(|status| !is_hidden_column(team_type, *status)).collect()
+    TaskStatus::ALL
+        .iter()
+        .copied()
+        .filter(|status| !is_hidden_column(team_type, *status))
+        .collect()
 }
 
 fn move_to_options(status: TaskStatus, team_type: TeamType) -> Vec<Column> {
@@ -372,13 +419,21 @@ fn move_to_options(status: TaskStatus, team_type: TeamType) -> Vec<Column> {
         .collect()
 }
 
-fn adjacent_visible_status(status: TaskStatus, right: bool, team_type: TeamType) -> Option<TaskStatus> {
+fn adjacent_visible_status(
+    status: TaskStatus,
+    right: bool,
+    team_type: TeamType,
+) -> Option<TaskStatus> {
     let mut next = if right { status.next() } else { status.prev() };
     while let Some(candidate) = next {
         if !is_hidden_column(team_type, candidate) {
             return Some(candidate);
         }
-        next = if right { candidate.next() } else { candidate.prev() };
+        next = if right {
+            candidate.next()
+        } else {
+            candidate.prev()
+        };
     }
     None
 }
@@ -399,15 +454,28 @@ pub fn board<'a>(app: &'a App, workspace: &str, theme: &Theme) -> Element<'a, Ms
     let Some(tasks) = app.boards.get(workspace) else {
         return container(muted("Loading the Board…")).center(Fill).into();
     };
-    let mut lanes = row![].spacing(12).padding(Padding { top: 6.0, right: 16.0, bottom: 14.0, left: 16.0 }).height(Fill);
+    let mut lanes = row![]
+        .spacing(12)
+        .padding(Padding {
+            top: 6.0,
+            right: 16.0,
+            bottom: 14.0,
+            left: 16.0,
+        })
+        .height(Fill);
     for status in visible_columns(app.team_type) {
         lanes = lanes.push(lane(app, tasks, status, theme));
     }
     let columns = scrollable(lanes)
-        .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::default()))
+        .direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::default(),
+        ))
         .width(Fill)
         .height(Fill);
-    let mut bar = row![].spacing(8).padding([8, 16]).align_y(Alignment::Center);
+    let mut bar = row![]
+        .spacing(8)
+        .padding([8, 16])
+        .align_y(Alignment::Center);
     if let Some(folder) = app.offer_team.as_ref().filter(|w| *w == workspace) {
         bar = bar.push(
             container(
@@ -428,13 +496,20 @@ pub fn board<'a>(app: &'a App, workspace: &str, theme: &Theme) -> Element<'a, Ms
         );
     }
     bar = bar.push(space::horizontal()).push(tip(
-        button(text("Export").size(style::fs(12))).on_press(Msg::ExportBoard).style(style::pill_button).padding([3, 10]),
+        button(text("Export").size(style::fs(12)))
+            .on_press(Msg::ExportBoard)
+            .style(style::pill_button)
+            .padding([3, 10]),
         jgt_core::board::EXPORT_PATH,
     ));
     let board = column![bar, columns].height(Fill);
     // A release outside every card and column, or leaving the Board, drops nothing.
     if app.drag.is_some() {
-        mouse_area(board).on_release(Msg::DragEnd).on_exit(Msg::DragEnd).interaction(mouse::Interaction::Grabbing).into()
+        mouse_area(board)
+            .on_release(Msg::DragEnd)
+            .on_exit(Msg::DragEnd)
+            .interaction(mouse::Interaction::Grabbing)
+            .into()
     } else {
         board.into()
     }
@@ -442,12 +517,23 @@ pub fn board<'a>(app: &'a App, workspace: &str, theme: &Theme) -> Element<'a, Ms
 
 /// While dragging, a drop target: hovering it aims the card there, releasing on it drops.
 fn target<'a>(app: &App, content: impl Into<Element<'a, Msg>>, at: Target) -> Element<'a, Msg> {
-    if app.drag.is_some() { mouse_area(content).on_enter(Msg::DragOver(at)).on_release(Msg::Drop).into() } else { content.into() }
+    if app.drag.is_some() {
+        mouse_area(content)
+            .on_enter(Msg::DragOver(at))
+            .on_release(Msg::Drop)
+            .into()
+    } else {
+        content.into()
+    }
 }
 
 /// Where a dragged card lands, shown between the cards.
 fn drop_line<'a>() -> Element<'a, Msg> {
-    container(Space::new()).height(3).width(Fill).style(style::drop_line).into()
+    container(Space::new())
+        .height(3)
+        .width(Fill)
+        .style(style::drop_line)
+        .into()
 }
 
 fn lane<'a>(app: &'a App, board: &'a Board, status: TaskStatus, theme: &Theme) -> Element<'a, Msg> {
@@ -463,14 +549,23 @@ fn lane<'a>(app: &'a App, board: &'a Board, status: TaskStatus, theme: &Theme) -
     let can_add = matches!(status, TaskStatus::Backlog | TaskStatus::OnQueue);
     if can_add {
         header = header.push(tip(
-            button(text("+").size(style::fs(15)).font(bold())).on_press(Msg::NewTaskOpen(status)).style(style::ghost).padding([0, 8]),
+            button(text("+").size(style::fs(15)).font(bold()))
+                .on_press(Msg::NewTaskOpen(status))
+                .style(style::ghost)
+                .padding([0, 8]),
             "New task",
         ));
     }
 
     let aimed = app.drag.as_ref().and_then(|d| d.over);
     // Done is ordered by date: every drop there goes to its end.
-    let at = |i: usize| if status == TaskStatus::Done { Target::End(status) } else { Target::Before(status, i) };
+    let at = |i: usize| {
+        if status == TaskStatus::Done {
+            Target::End(status)
+        } else {
+            Target::Before(status, i)
+        }
+    };
     let mut list = column![].spacing(8);
     if let Some((_, title)) = app.new_task.as_ref().filter(|(c, _)| *c == status) {
         let can_save = !title.trim().is_empty();
@@ -486,7 +581,10 @@ fn lane<'a>(app: &'a App, board: &'a Board, status: TaskStatus, theme: &Theme) -
                         .style(style::input),
                     row![
                         space::horizontal(),
-                        button(text("Cancel").size(style::fs(12))).on_press(Msg::NewTaskCancel).style(style::ghost).padding([4, 8]),
+                        button(text("Cancel").size(style::fs(12)))
+                            .on_press(Msg::NewTaskCancel)
+                            .style(style::ghost)
+                            .padding([4, 8]),
                         button(text("Add").size(style::fs(12)))
                             .on_press_maybe(can_save.then_some(Msg::NewTaskSave))
                             .style(style::primary_button)
@@ -520,21 +618,41 @@ fn lane<'a>(app: &'a App, board: &'a Board, status: TaskStatus, theme: &Theme) -
     };
     if app.drag.is_some() {
         // Room under the cards to drop at the end of the column.
-        let end = column![].push((aimed == Some(Target::End(status))).then(drop_line)).height(style::fs(14) * 4.0).width(Fill);
+        let end = column![]
+            .push((aimed == Some(Target::End(status))).then(drop_line))
+            .height(style::fs(14) * 4.0)
+            .width(Fill);
         list = list.push(target(app, end, Target::End(status)));
     }
     if status == TaskStatus::Done && (hidden > 0 || app.show_all_done) && count > DONE_SHOWN {
-        let (label, on) = if app.show_all_done { ("Show fewer".to_string(), false) } else { (format!("Show all ({hidden} more)"), true) };
+        let (label, on) = if app.show_all_done {
+            ("Show fewer".to_string(), false)
+        } else {
+            (format!("Show all ({hidden} more)"), true)
+        };
         list = list.push(
-            container(button(text(label).size(style::fs(12))).on_press(Msg::ShowAllDone(on)).style(style::pill_button).padding([4, 10]))
-                .center_x(Fill),
+            container(
+                button(text(label).size(style::fs(12)))
+                    .on_press(Msg::ShowAllDone(on))
+                    .style(style::pill_button)
+                    .padding([4, 10]),
+            )
+            .center_x(Fill),
         );
     }
     container(
         column![
             // A fixed height, so headers with and without "+" line up.
-            target(app, container(header).padding([0, 10]).center_y(style::fs(14) * 2.6), at(0)),
-            scrollable(container(list).padding([0, 8]).width(Fill)).height(Fill).width(Fill),
+            target(
+                app,
+                container(header)
+                    .padding([0, 10])
+                    .center_y(style::fs(14) * 2.6),
+                at(0)
+            ),
+            scrollable(container(list).padding([0, 8]).width(Fill))
+                .height(Fill)
+                .width(Fill),
         ]
         .spacing(2),
     )
@@ -544,15 +662,28 @@ fn lane<'a>(app: &'a App, board: &'a Board, status: TaskStatus, theme: &Theme) -
     .into()
 }
 
-fn card<'a>(app: &'a App, task: &'a Task, index: usize, len: usize, at: Target, theme: &Theme) -> Element<'a, Msg> {
+fn card<'a>(
+    app: &'a App,
+    task: &'a Task,
+    index: usize,
+    len: usize,
+    at: Target,
+    theme: &Theme,
+) -> Element<'a, Msg> {
     let p = theme.extended_palette();
     let open = app.open_task.as_deref() == Some(task.id.as_str());
     let mut handle_area = mouse_area(container(muted("⋮⋮").size(style::fs(11))).padding([0, 2]))
-        .interaction(if app.drag.is_some() { mouse::Interaction::Grabbing } else { mouse::Interaction::Grab });
+        .interaction(if app.drag.is_some() {
+            mouse::Interaction::Grabbing
+        } else {
+            mouse::Interaction::Grab
+        });
     if app.drag.is_none() {
         handle_area = handle_area.on_press(Msg::DragStart(task.id.clone()));
     } else {
-        handle_area = handle_area.on_enter(Msg::DragOver(at)).on_release(Msg::Drop);
+        handle_area = handle_area
+            .on_enter(Msg::DragOver(at))
+            .on_release(Msg::Drop);
     }
     let handle = tip(handle_area, "Drag to move");
     let mut info = column![
@@ -560,7 +691,10 @@ fn card<'a>(app: &'a App, task: &'a Task, index: usize, len: usize, at: Target, 
             handle,
             muted(task.key.as_str()).size(style::fs(11)).font(bold()),
             space::horizontal(),
-            tip(dot(style::priority_color(theme, task.priority), 8.0), priority_tip(task.priority)),
+            tip(
+                dot(style::priority_color(theme, task.priority), 8.0),
+                priority_tip(task.priority)
+            ),
         ]
         .spacing(4)
         .align_y(Alignment::Center),
@@ -576,35 +710,82 @@ fn card<'a>(app: &'a App, task: &'a Task, index: usize, len: usize, at: Target, 
         meta = meta.push(muted(round).size(style::fs(11)));
     }
     info = info.push(meta);
+    if show_merge_card_details(task, app.team_type) {
+        for (repository, url, status) in merge_card_prs(task) {
+            if let Some(repository) = repository {
+                info = info.push(muted(repository).size(style::fs(11)));
+            }
+            let pr = match url {
+                Some(url) => pr_button(url),
+                None => muted("PR unavailable").size(style::fs(11)).into(),
+            };
+            info = info.push(
+                row![
+                    muted(format!("Pipeline: {}", pipeline_status_label(status)))
+                        .size(style::fs(11)),
+                    space::horizontal(),
+                    pr,
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+        }
+    }
     if let Some(w) = &task.waiting {
         let label = match w.kind {
             WaitingKind::UsageLimit => format!("Waiting: {}", w.reason),
             _ => "Waiting for you".to_string(),
         };
         info = info.push(
-            container(text(label).size(style::fs(11)).font(bold())).padding([1, 7]).style(style::badge(p.warning.base.color)),
+            container(text(label).size(style::fs(11)).font(bold()))
+                .padding([1, 7])
+                .style(style::badge(p.warning.base.color)),
         );
     }
     let arrow = |label: &'static str, to: Option<TaskStatus>| {
         button(text(label).size(style::fs(12)))
-            .on_press_maybe(to.map(|to| Msg::MoveTask { id: task.id.clone(), to, position: None }))
+            .on_press_maybe(to.map(|to| Msg::MoveTask {
+                id: task.id.clone(),
+                to,
+                position: None,
+            }))
             .style(style::ghost)
             .padding([1, 8])
     };
-    let target_choice = if index == 0 { ReorderTarget::Bottom } else { ReorderTarget::Top };
+    let target_choice = if index == 0 {
+        ReorderTarget::Bottom
+    } else {
+        ReorderTarget::Top
+    };
     let reorder_btn = button(icons::icon(target_choice.icon(), style::fs(12)))
         .on_press_maybe(reorder_msg(&task.id, task.status, index, len))
         .style(style::ghost)
         .padding([1, 6]);
     let id = task.id.clone();
     let choices = move_to_options(task.status, app.team_type);
-    let move_to = pick_list(choices, None::<Column>, move |c: Column| Msg::MoveTask { id: id.clone(), to: c.0, position: None })
-        .placeholder("Move to…")
-        .text_size(style::fs(11))
-        .padding([2, 6]);
+    let move_to = pick_list(choices, None::<Column>, move |c: Column| Msg::MoveTask {
+        id: id.clone(),
+        to: c.0,
+        position: None,
+    })
+    .placeholder("Move to…")
+    .text_size(style::fs(11))
+    .padding([2, 6]);
     let controls = row![
-        tip(arrow("←", adjacent_visible_status(task.status, false, app.team_type)), "Move left"),
-        tip(arrow("→", adjacent_visible_status(task.status, true, app.team_type)), "Move right"),
+        tip(
+            arrow(
+                "←",
+                adjacent_visible_status(task.status, false, app.team_type)
+            ),
+            "Move left"
+        ),
+        tip(
+            arrow(
+                "→",
+                adjacent_visible_status(task.status, true, app.team_type)
+            ),
+            "Move right"
+        ),
         tip(reorder_btn, target_choice.tooltip()),
         space::horizontal(),
         move_to,
@@ -638,6 +819,70 @@ fn priority_tip(priority: TaskPriority) -> &'static str {
         TaskPriority::Normal => "Normal priority",
         TaskPriority::Low => "Low priority",
     }
+}
+
+fn show_merge_card_details(task: &Task, team_type: TeamType) -> bool {
+    team_type == TeamType::Independent && task.status == TaskStatus::ToMerge
+}
+
+fn merge_card_prs(task: &Task) -> Vec<(Option<&str>, Option<&str>, PipelineStatus)> {
+    if task.repository_prs.is_empty() {
+        return vec![(
+            None,
+            valid_pr_url(task.pr_url.as_deref()),
+            task.pipeline_status,
+        )];
+    }
+    task.repository_prs
+        .iter()
+        .map(|(name, pr)| {
+            (
+                Some(name.as_str()),
+                valid_pr_url(pr.pr_url.as_deref()),
+                pr.pipeline_status,
+            )
+        })
+        .collect()
+}
+
+fn pipeline_status_label(status: PipelineStatus) -> &'static str {
+    match status {
+        PipelineStatus::Unknown => "Unknown",
+        PipelineStatus::Pending => "Pending",
+        PipelineStatus::Passed => "Passed",
+        PipelineStatus::Failed => "Failed",
+    }
+}
+
+fn valid_pr_url(url: Option<&str>) -> Option<&str> {
+    let url = url?.trim();
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") || rest.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let authority = rest.split(|c| matches!(c, '/' | '?' | '#')).next()?;
+    if authority.is_empty() || authority.contains(['@', '\\']) {
+        return None;
+    }
+    Some(url)
+}
+
+fn pr_link_label(url: Option<&str>) -> &'static str {
+    if valid_pr_url(url).is_some() {
+        "Open PR ↗"
+    } else {
+        "PR unavailable"
+    }
+}
+
+fn pr_button<'a>(url: &'a str) -> Element<'a, Msg> {
+    tip(
+        button(text(pr_link_label(Some(url))).size(style::fs(11)))
+            .on_press(Msg::Link(url.to_string()))
+            .style(style::pill_button)
+            .padding([2, 8]),
+        url,
+    )
 }
 
 fn section<'a>(label: &'a str) -> Element<'a, Msg> {
@@ -675,30 +920,55 @@ fn task_body<'a>(app: &'a App, task: &'a Task, theme: &Theme) -> iced::widget::C
         );
     }
     header = header.push(tip(
-        button(text("Close").size(style::fs(12))).on_press(Msg::CloseTaskModal).style(style::ghost).padding([2, 8]),
+        button(text("Close").size(style::fs(12)))
+            .on_press(Msg::CloseTaskModal)
+            .style(style::ghost)
+            .padding([2, 8]),
         "Back to the Board (Esc)",
     ));
 
     let mut col = column![header]
-    .spacing(12)
-    // Room on the right for the scrollbar.
-    .padding(Padding { top: 14.0, right: 24.0, bottom: 14.0, left: 16.0 });
+        .spacing(12)
+        // Room on the right for the scrollbar.
+        .padding(Padding {
+            top: 14.0,
+            right: 24.0,
+            bottom: 14.0,
+            left: 16.0,
+        });
     col = col.push(text(task.title.as_str()).size(style::fs(20)).font(bold()));
 
     // Waiting for you: an open question, or the usage limit until its reset.
     if let Some(waiting) = &task.waiting {
-        let title = if waiting.kind == WaitingKind::UsageLimit { "Waiting: usage limit" } else { "Waiting for you" };
-        let banner = column![text(title).size(style::fs(12)).font(bold()), text(waiting.reason.as_str()).size(style::fs(12))]
-            .spacing(6);
-        col = col.push(container(banner).padding([8, 10]).width(Fill).style(style::banner(p.warning.base.color)));
+        let title = if waiting.kind == WaitingKind::UsageLimit {
+            "Waiting: usage limit"
+        } else {
+            "Waiting for you"
+        };
+        let banner = column![
+            text(title).size(style::fs(12)).font(bold()),
+            text(waiting.reason.as_str()).size(style::fs(12))
+        ]
+        .spacing(6);
+        col = col.push(
+            container(banner)
+                .padding([8, 10])
+                .width(Fill)
+                .style(style::banner(p.warning.base.color)),
+        );
     }
 
     // The user's fields.
-    let dirty = app.edit_title.trim() != task.title || app.edit_description_text != task.description;
+    let dirty =
+        app.edit_title.trim() != task.title || app.edit_description_text != task.description;
     let priority = |label: &'static str, which: TaskPriority| {
         button(text(label).size(style::fs(12)))
             .on_press(Msg::SetPriority(which))
-            .style(if task.priority == which { style::primary_button } else { style::pill_button })
+            .style(if task.priority == which {
+                style::primary_button
+            } else {
+                style::pill_button
+            })
             .padding([3, 10])
     };
     col = col.push(
@@ -746,10 +1016,14 @@ fn task_body<'a>(app: &'a App, task: &'a Task, theme: &Theme) -> iced::widget::C
     let settings = markdown::Settings::with_text_size(style::fs(13), md_style);
     col = col.push(rule::horizontal(1).style(rule::weak));
     col = col.push(section("DETAILS"));
-    col = col.push(match task.details.as_deref().filter(|d| !d.trim().is_empty()) {
-        Some(_) => Element::from(markdown::view(&app.task_details, settings).map(Msg::Link)),
-        None => muted("The Coordinator writes the plan here when it picks the task up.").size(style::fs(12)).into(),
-    });
+    col = col.push(
+        match task.details.as_deref().filter(|d| !d.trim().is_empty()) {
+            Some(_) => Element::from(markdown::view(&app.task_details, settings).map(Msg::Link)),
+            None => muted("The Coordinator writes the plan here when it picks the task up.")
+                .size(style::fs(12))
+                .into(),
+        },
+    );
     let mut facts = column![].spacing(2);
     if let Some(round) = round_label(task) {
         facts = facts.push(muted(round).size(style::fs(12)));
@@ -760,30 +1034,41 @@ fn task_body<'a>(app: &'a App, task: &'a Task, theme: &Theme) -> iced::widget::C
     if let Some(worktree) = &task.worktree {
         facts = facts.push(muted(format!("worktree {worktree}")).size(style::fs(12)));
     }
-    facts = facts.push(muted(format!("created {}", short_time(task.created_at))).size(style::fs(12)));
+    facts =
+        facts.push(muted(format!("created {}", short_time(task.created_at))).size(style::fs(12)));
     if let Some(done) = task.done_at {
         facts = facts.push(muted(format!("done {}", short_time(done))).size(style::fs(12)));
     }
     col = col.push(facts);
 
     if let Some(results) = results(app, task, theme) {
-        col = col.push(rule::horizontal(1).style(rule::weak)).push(results);
+        col = col
+            .push(rule::horizontal(1).style(rule::weak))
+            .push(results);
     }
     if let Some(links) = links(app, task) {
         col = col.push(rule::horizontal(1).style(rule::weak)).push(links);
     }
 
-    col = col.push(rule::horizontal(1).style(rule::weak)).push(section("ACTIVITY"));
+    col = col
+        .push(rule::horizontal(1).style(rule::weak))
+        .push(section("ACTIVITY"));
     match app.task_events.get(&task.id) {
         None => col = col.push(muted("Loading…").size(style::fs(12))),
-        Some(events) if events.is_empty() => col = col.push(muted("Nothing yet.").size(style::fs(12))),
+        Some(events) if events.is_empty() => {
+            col = col.push(muted("Nothing yet.").size(style::fs(12)))
+        }
         Some(events) => {
             let mut log = column![].spacing(6);
             for e in events {
                 log = log.push(
                     column![
-                        muted(format!("{} · {}", short_time(e.created_at), actor_label(&e.actor, &app.sessions)))
-                            .size(style::fs(11)),
+                        muted(format!(
+                            "{} · {}",
+                            short_time(e.created_at),
+                            actor_label(&e.actor, &app.sessions)
+                        ))
+                        .size(style::fs(11)),
                         text(describe(e)).size(style::fs(12)),
                     ]
                     .spacing(1),
@@ -818,8 +1103,14 @@ fn task_body<'a>(app: &'a App, task: &'a Task, theme: &Theme) -> iced::widget::C
             row![
                 muted("Delete this task and its log?").size(style::fs(12)),
                 space::horizontal(),
-                button(text("Cancel").size(style::fs(12))).on_press(Msg::DeleteTaskCancel).style(style::ghost).padding([4, 8]),
-                button(text("Delete").size(style::fs(12))).on_press(Msg::DeleteTaskConfirm).style(style::danger_button).padding([4, 10]),
+                button(text("Cancel").size(style::fs(12)))
+                    .on_press(Msg::DeleteTaskCancel)
+                    .style(style::ghost)
+                    .padding([4, 8]),
+                button(text("Delete").size(style::fs(12)))
+                    .on_press(Msg::DeleteTaskConfirm)
+                    .style(style::danger_button)
+                    .padding([4, 10]),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -827,7 +1118,10 @@ fn task_body<'a>(app: &'a App, task: &'a Task, theme: &Theme) -> iced::widget::C
     } else {
         row![
             space::horizontal(),
-            button(text("Delete task").size(style::fs(12))).on_press(Msg::DeleteTaskAsk).style(style::ghost).padding([4, 8]),
+            button(text("Delete task").size(style::fs(12)))
+                .on_press(Msg::DeleteTaskAsk)
+                .style(style::ghost)
+                .padding([4, 8]),
         ]
         .into()
     });
@@ -845,12 +1139,17 @@ fn results<'a>(app: &'a App, task: &'a Task, theme: &Theme) -> Option<Element<'a
         Some(s) => s.role.clone().unwrap_or_else(|| s.display_name()),
         None => jgt_core::short_id(id).to_string(),
     };
-    let headline = |label: String, color: Color| text(label).size(style::fs(12)).font(bold()).color(color);
+    let headline =
+        |label: String, color: Color| text(label).size(style::fs(12)).font(bold()).color(color);
     let mut col = column![section("RESULTS")].spacing(6);
     if let Some(test) = &task.test_result {
         let pass = test.status == TestStatus::Pass;
-        col = col.push(headline(format!("Test: {}", if pass { "passed" } else { "failed" }), if pass { good } else { bad }));
-        col = col.push(muted(format!("{} · {}", who(&test.worker), clock(test.at))).size(style::fs(11)));
+        col = col.push(headline(
+            format!("Test: {}", if pass { "passed" } else { "failed" }),
+            if pass { good } else { bad },
+        ));
+        col = col
+            .push(muted(format!("{} · {}", who(&test.worker), clock(test.at))).size(style::fs(11)));
         if !test.summary.trim().is_empty() {
             col = col.push(text(test.summary.trim()).size(style::fs(12)));
         }
@@ -860,23 +1159,65 @@ fn results<'a>(app: &'a App, task: &'a Task, theme: &Theme) -> Option<Element<'a
     }
     if let Some(review) = &task.review_result {
         let approved = review.decision == ReviewDecision::Approved;
-        let verdict = if approved { "approved" } else { "changes requested" };
-        col = col.push(headline(format!("Review round {}: {verdict}", review.round), if approved { good } else { bad }));
-        col = col.push(muted(format!("{} · {}", who(&review.worker), clock(review.at))).size(style::fs(11)));
-        let level = |l: Severity| review.findings.iter().filter(|f| f.level() == l).collect::<Vec<&Finding>>();
-        for (label, findings) in
-            [("Critical", level(Severity::Critical)), ("High", level(Severity::High)), ("Other", level(Severity::Other))]
-        {
+        let verdict = if approved {
+            "approved"
+        } else {
+            "changes requested"
+        };
+        col = col.push(headline(
+            format!("Review round {}: {verdict}", review.round),
+            if approved { good } else { bad },
+        ));
+        col = col.push(
+            muted(format!("{} · {}", who(&review.worker), clock(review.at))).size(style::fs(11)),
+        );
+        if let Some(scope) = &review.scope {
+            for line in review_scope_lines(scope) {
+                col = col.push(text(line).size(style::fs(12)));
+            }
+        }
+        let level = |l: Severity| {
+            review
+                .findings
+                .iter()
+                .filter(|f| f.level() == l)
+                .collect::<Vec<&Finding>>()
+        };
+        for (label, findings) in [
+            ("Critical", level(Severity::Critical)),
+            ("High", level(Severity::High)),
+            ("Other", level(Severity::Other)),
+        ] {
             if findings.is_empty() {
                 continue;
             }
-            col = col.push(muted(format!("{label} · {}", findings.len())).size(style::fs(11)).font(bold()));
+            col = col.push(
+                muted(format!("{label} · {}", findings.len()))
+                    .size(style::fs(11))
+                    .font(bold()),
+            );
             for f in findings {
                 col = col.push(finding(f));
             }
         }
     }
     Some(col.into())
+}
+
+fn review_scope_lines(scope: &jgt_core::ReviewScope) -> Vec<String> {
+    let kind = match scope.kind {
+        jgt_core::ReviewScopeKind::Full => "Full",
+        jgt_core::ReviewScopeKind::Limited => "Limited",
+        jgt_core::ReviewScopeKind::FixOnly => "Fix-only",
+    };
+    let mut lines = vec![format!("Review scope: {kind}")];
+    if !scope.reviewed.trim().is_empty() {
+        lines.push(format!("Reviewed: {}", scope.reviewed.trim()));
+    }
+    if !scope.limitations.trim().is_empty() {
+        lines.push(format!("Limitations: {}", scope.limitations.trim()));
+    }
+    lines
 }
 
 fn finding(f: &Finding) -> Element<'_, Msg> {
@@ -895,7 +1236,11 @@ fn finding(f: &Finding) -> Element<'_, Msg> {
     if !f.required_action.trim().is_empty() {
         col = col.push(muted(format!("→ {}", f.required_action.trim())).size(style::fs(12)));
     }
-    container(col).padding([4, 8]).width(Fill).style(style::pill).into()
+    container(col)
+        .padding([4, 8])
+        .width(Fill)
+        .style(style::pill)
+        .into()
 }
 
 /// The run folder and the chats of the workers that worked on the task.
@@ -911,15 +1256,33 @@ fn links<'a>(app: &'a App, task: &'a Task) -> Option<Element<'a, Msg>> {
         ids.extend(e.meta.get("worker").and_then(|w| w.as_str()));
     }
     let mut workers: Vec<&Session> = Vec::new();
-    for s in ids.into_iter().filter_map(|id| session_by(&app.sessions, id)) {
+    for s in ids
+        .into_iter()
+        .filter_map(|id| session_by(&app.sessions, id))
+    {
         if !workers.iter().any(|w| w.id == s.id) {
             workers.push(s);
         }
     }
-    if task.run_id.is_none() && workers.is_empty() {
+    let prs = if show_merge_card_details(task, app.team_type) {
+        merge_card_prs(task)
+    } else {
+        Vec::new()
+    };
+    if task.run_id.is_none() && workers.is_empty() && !prs.iter().any(|(_, url, _)| url.is_some()) {
         return None;
     }
     let mut col = column![section("LINKS")].spacing(4);
+    for (repository, url, _) in prs {
+        if let Some(url) = url {
+            if let Some(repository) = repository {
+                col = col
+                    .push(row![muted(repository).size(style::fs(11)), pr_button(url)].spacing(6));
+            } else {
+                col = col.push(pr_button(url));
+            }
+        }
+    }
     if let Some(run) = &task.run_id {
         let folder = format!("{}/.team/runs/{run}", task.workspace);
         col = col.push(tip(
@@ -933,11 +1296,15 @@ fn links<'a>(app: &'a App, task: &'a Task) -> Option<Element<'a, Msg>> {
     for w in workers {
         let role = w.role.as_deref().unwrap_or("worker");
         col = col.push(
-            button(text(format!("↳ {role} · {}", w.display_name())).size(style::fs(12)).wrapping(text::Wrapping::None))
-                .on_press(Msg::Select(w.id.clone()))
-                .style(style::session_item(false))
-                .width(Fill)
-                .padding([3, 8]),
+            button(
+                text(format!("↳ {role} · {}", w.display_name()))
+                    .size(style::fs(12))
+                    .wrapping(text::Wrapping::None),
+            )
+            .on_press(Msg::Select(w.id.clone()))
+            .style(style::session_item(false))
+            .width(Fill)
+            .padding([3, 8]),
         );
     }
     Some(col.push(Space::new().height(0)).into())
@@ -948,6 +1315,19 @@ mod tests {
     use super::*;
     use crate::{app::App, hub::Feed};
     use jgt_core::{Event, Harness, SessionStatus};
+
+    #[test]
+    fn review_scope_display_includes_boundary_and_limitations() {
+        let scope = jgt_core::ReviewScope {
+            kind: jgt_core::ReviewScopeKind::FixOnly,
+            reviewed: "fix since abc".into(),
+            limitations: "other changes not reviewed".into(),
+        };
+        assert_eq!(
+            review_scope_lines(&scope),
+            ["Review scope: Fix-only", "Reviewed: fix since abc", "Limitations: other changes not reviewed"]
+        );
+    }
 
     fn task(number: i64, status: TaskStatus, position: i64) -> Task {
         Task {
@@ -963,9 +1343,14 @@ mod tests {
             priority: TaskPriority::Normal,
             waiting: None,
             review_rounds: 0,
+            completed_review_rounds: 0,
             round_limit: jgt_core::ROUND_LIMIT,
             test_result: None,
             review_result: None,
+            review_history: Vec::new(),
+            pr_url: None,
+            pipeline_status: jgt_core::PipelineStatus::Unknown,
+            repository_prs: Default::default(),
             run_id: None,
             worktree: None,
             parent_id: None,
@@ -975,6 +1360,144 @@ mod tests {
             archived: false,
             current_worker: None,
         }
+    }
+
+    #[test]
+    fn merge_card_pipeline_labels_are_explicit() {
+        assert_eq!(pipeline_status_label(PipelineStatus::Unknown), "Unknown");
+        assert_eq!(pipeline_status_label(PipelineStatus::Pending), "Pending");
+        assert_eq!(pipeline_status_label(PipelineStatus::Passed), "Passed");
+        assert_eq!(pipeline_status_label(PipelineStatus::Failed), "Failed");
+    }
+
+    #[test]
+    fn merge_card_pr_link_requires_an_https_url() {
+        let url = "https://github.example/org/repo/pull/12";
+        assert_eq!(pr_link_label(None), "PR unavailable");
+        assert_eq!(valid_pr_url(None), None);
+        assert_eq!(valid_pr_url(Some(url)), Some(url));
+        assert_eq!(pr_link_label(Some(url)), "Open PR ↗");
+        assert_eq!(
+            valid_pr_url(Some("http://github.example/org/repo/pull/12")),
+            None
+        );
+        assert_eq!(valid_pr_url(Some("javascript:alert(1)")), None);
+        assert_eq!(valid_pr_url(Some("https:///missing-host")), None);
+    }
+
+    #[test]
+    fn merge_card_details_are_limited_to_independent_to_merge() {
+        let to_merge = task(1, TaskStatus::ToMerge, 0);
+        assert!(show_merge_card_details(&to_merge, TeamType::Independent));
+        assert!(!show_merge_card_details(&to_merge, TeamType::Default));
+
+        let working = task(2, TaskStatus::Working, 0);
+        assert!(!show_merge_card_details(&working, TeamType::Independent));
+    }
+
+    #[test]
+    fn task_links_include_pr_only_for_independent_to_merge() {
+        let (mut app, _) = App::new(None);
+        let mut merge = task(1, TaskStatus::ToMerge, 0);
+        merge.pr_url = Some("https://github.example/org/repo/pull/12".into());
+
+        assert!(links(&app, &merge).is_none());
+        app.team_type = TeamType::Independent;
+        assert!(links(&app, &merge).is_some());
+
+        merge.pr_url = None;
+        assert!(links(&app, &merge).is_none());
+    }
+
+    #[test]
+    fn merge_card_shows_each_repository_and_filters_invalid_links() {
+        let (mut app, _) = App::new(None);
+        app.team_type = TeamType::Independent;
+        let mut merge = task(1, TaskStatus::ToMerge, 0);
+        merge.pr_url = Some("https://legacy.example/pr/1".into());
+        merge.repository_prs = serde_json::from_str(
+            r#"{
+            "api": {"pr_url": "https://example.com/api/pull/1", "pipeline_status": "passed"},
+            "desktop": {"pr_url": "javascript:alert(1)"},
+            "web": {}
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            merge_card_prs(&merge),
+            vec![
+                (
+                    Some("api"),
+                    Some("https://example.com/api/pull/1"),
+                    PipelineStatus::Passed
+                ),
+                (Some("desktop"), None, PipelineStatus::Unknown),
+                (Some("web"), None, PipelineStatus::Unknown),
+            ]
+        );
+        assert!(links(&app, &merge).is_some());
+        let _ = card(
+            &app,
+            &merge,
+            0,
+            1,
+            Target::Before(TaskStatus::ToMerge, 0),
+            &Theme::Dark,
+        );
+        merge.repository_prs.remove("api");
+        assert!(links(&app, &merge).is_none());
+        app.team_type = TeamType::Default;
+        assert!(links(&app, &merge).is_none());
+    }
+
+    #[test]
+    fn merge_card_uses_legacy_metadata_when_repositories_are_empty() {
+        let mut merge = task(1, TaskStatus::ToMerge, 0);
+        merge.pr_url = Some("https://example.com/pull/1".into());
+        merge.pipeline_status = PipelineStatus::Pending;
+        assert_eq!(
+            merge_card_prs(&merge),
+            vec![(
+                None,
+                Some("https://example.com/pull/1"),
+                PipelineStatus::Pending
+            )]
+        );
+        merge.pr_url = None;
+        merge.pipeline_status = PipelineStatus::Unknown;
+        assert_eq!(
+            merge_card_prs(&merge),
+            vec![(None, None, PipelineStatus::Unknown)]
+        );
+    }
+
+    #[test]
+    fn independent_merge_card_keeps_open_and_drag_interactions() {
+        let (mut app, _) = App::new(None);
+        app.team_type = TeamType::Independent;
+        let mut merge = task(1, TaskStatus::ToMerge, 0);
+        merge.pr_url = Some("https://github.example/org/repo/pull/12".into());
+        merge.pipeline_status = PipelineStatus::Pending;
+        app.boards.insert("/w".into(), Board::new(vec![merge]));
+
+        {
+            let board = app.boards.get("/w").unwrap();
+            let _ = card(
+                &app,
+                board.get("t1").unwrap(),
+                0,
+                1,
+                Target::Before(TaskStatus::ToMerge, 0),
+                &Theme::Dark,
+            );
+        }
+        let _ = app.update(Msg::OpenTask("t1".into()));
+        assert_eq!(app.open_task.as_deref(), Some("t1"));
+        assert!(app.drag.is_none());
+
+        let _ = app.update(Msg::CloseTaskModal);
+        let _ = app.update(Msg::DragStart("t1".into()));
+        assert_eq!(app.drag.as_ref().map(|drag| drag.id.as_str()), Some("t1"));
     }
 
     fn session(id: &str, role: Option<&str>) -> Session {
@@ -993,7 +1516,10 @@ mod tests {
 
     /// The Board column by column, as the app shows it.
     fn order(board: &Board) -> Vec<String> {
-        TaskStatus::ALL.iter().map(|s| keys(board.column(*s)).join(",")).collect()
+        TaskStatus::ALL
+            .iter()
+            .map(|s| keys(board.column(*s)).join(","))
+            .collect()
     }
 
     fn positions(board: &Board, status: TaskStatus) -> Vec<i64> {
@@ -1022,7 +1548,10 @@ mod tests {
         ];
         let board = Board::new(tasks);
         assert_eq!(order(&board).len(), 10);
-        assert_eq!(keys(board.column(TaskStatus::Backlog)), ["JGT-3", "JGT-4", "JGT-1"]);
+        assert_eq!(
+            keys(board.column(TaskStatus::Backlog)),
+            ["JGT-3", "JGT-4", "JGT-1"]
+        );
         assert_eq!(keys(board.column(TaskStatus::OnQueue)), ["JGT-2"]);
         assert!(board.column(TaskStatus::Working).is_empty());
         assert!(board.column(TaskStatus::Testing).is_empty());
@@ -1032,7 +1561,10 @@ mod tests {
         assert!(board.column(TaskStatus::ToOpenPr).is_empty());
         assert!(board.column(TaskStatus::ToMerge).is_empty());
         assert!(board.column(TaskStatus::Done).is_empty());
-        assert_eq!(board.tasks().iter().map(|t| t.number).collect::<Vec<_>>(), [3, 4, 1, 2]);
+        assert_eq!(
+            board.tasks().iter().map(|t| t.number).collect::<Vec<_>>(),
+            [3, 4, 1, 2]
+        );
     }
 
     #[test]
@@ -1040,7 +1572,12 @@ mod tests {
         assert_eq!(MOVE_TO.len(), 10);
         for status in TaskStatus::ALL.iter().copied() {
             assert_eq!(MOVE_TO[status.index()].len(), 9);
-            let expected: Vec<Column> = TaskStatus::ALL.iter().copied().filter(|s| *s != status).map(Column).collect();
+            let expected: Vec<Column> = TaskStatus::ALL
+                .iter()
+                .copied()
+                .filter(|s| *s != status)
+                .map(Column)
+                .collect();
             assert_eq!(MOVE_TO[status.index()].to_vec(), expected);
         }
     }
@@ -1049,7 +1586,10 @@ mod tests {
     fn independent_board_hides_only_three_columns_without_removing_cards() {
         use TaskStatus::*;
         assert_eq!(visible_columns(TeamType::Default), TaskStatus::ALL.to_vec());
-        assert_eq!(visible_columns(TeamType::Independent), [Backlog, OnQueue, Working, Testing, Review, ToMerge, Done]);
+        assert_eq!(
+            visible_columns(TeamType::Independent),
+            [Backlog, OnQueue, Working, Testing, Review, ToMerge, Done]
+        );
 
         let board = Board::new(vec![
             task(1, ToCommit, 0),
@@ -1058,7 +1598,10 @@ mod tests {
             task(4, ToMerge, 0),
             task(5, Done, 0),
         ]);
-        assert_eq!(keys(board.tasks()), ["JGT-1", "JGT-2", "JGT-3", "JGT-4", "JGT-5"]);
+        assert_eq!(
+            keys(board.tasks()),
+            ["JGT-1", "JGT-2", "JGT-3", "JGT-4", "JGT-5"]
+        );
         assert_eq!(keys(board.column(ToCommit)), ["JGT-1"]);
         assert_eq!(keys(board.column(ToPush)), ["JGT-2"]);
         assert_eq!(keys(board.column(ToOpenPr)), ["JGT-3"]);
@@ -1074,15 +1617,28 @@ mod tests {
             .map(|column| column.0)
             .collect();
         assert_eq!(choices, [Backlog, OnQueue, Working, Testing, ToMerge, Done]);
-        assert_eq!(move_to_options(Review, TeamType::Default), MOVE_TO[Review.index()].to_vec());
-        assert_eq!(adjacent_visible_status(Review, true, TeamType::Independent), Some(ToMerge));
-        assert_eq!(adjacent_visible_status(ToMerge, false, TeamType::Independent), Some(Review));
+        assert_eq!(
+            move_to_options(Review, TeamType::Default),
+            MOVE_TO[Review.index()].to_vec()
+        );
+        assert_eq!(
+            adjacent_visible_status(Review, true, TeamType::Independent),
+            Some(ToMerge)
+        );
+        assert_eq!(
+            adjacent_visible_status(ToMerge, false, TeamType::Independent),
+            Some(Review)
+        );
     }
 
     #[test]
     fn to_open_pr_column_sits_between_to_push_and_to_merge() {
         use TaskStatus::*;
-        let git: Vec<TaskStatus> = TaskStatus::ALL.iter().copied().filter(|s| s.is_git_stage()).collect();
+        let git: Vec<TaskStatus> = TaskStatus::ALL
+            .iter()
+            .copied()
+            .filter(|s| s.is_git_stage())
+            .collect();
         assert_eq!(git, [ToCommit, ToPush, ToOpenPr, ToMerge]);
         assert_eq!(ToOpenPr.label(), "To open PR");
 
@@ -1090,15 +1646,30 @@ mod tests {
         assert_eq!(keys(board.column(ToOpenPr)), ["JGT-2"]);
 
         // Dragging a card into To open PR, before the card there and at the end
-        assert_eq!(drop_move(&board, "t1", Target::Before(ToOpenPr, 0)), Some((ToOpenPr, Some(0))));
-        assert_eq!(drop_move(&board, "t1", Target::End(ToOpenPr)), Some((ToOpenPr, None)));
+        assert_eq!(
+            drop_move(&board, "t1", Target::Before(ToOpenPr, 0)),
+            Some((ToOpenPr, Some(0)))
+        );
+        assert_eq!(
+            drop_move(&board, "t1", Target::End(ToOpenPr)),
+            Some((ToOpenPr, None))
+        );
         // And out of it, on to To merge and Done
-        assert_eq!(drop_move(&board, "t2", Target::End(ToMerge)), Some((ToMerge, None)));
-        assert_eq!(drop_move(&board, "t2", Target::End(Done)), Some((Done, None)));
+        assert_eq!(
+            drop_move(&board, "t2", Target::End(ToMerge)),
+            Some((ToMerge, None))
+        );
+        assert_eq!(
+            drop_move(&board, "t2", Target::End(Done)),
+            Some((Done, None))
+        );
 
         // "Move to…" offers To open PR from every other column, and not from itself
         for status in TaskStatus::ALL.iter().copied() {
-            assert_eq!(MOVE_TO[status.index()].contains(&Column(ToOpenPr)), status != ToOpenPr);
+            assert_eq!(
+                MOVE_TO[status.index()].contains(&Column(ToOpenPr)),
+                status != ToOpenPr
+            );
         }
 
         let mut moved = task(1, ToOpenPr, 1);
@@ -1115,12 +1686,24 @@ mod tests {
         assert_eq!(keys(board.column(ToMerge)), ["JGT-1"]);
 
         // Moving to Done via drop (goes to end as date-ordered)
-        assert_eq!(drop_move(&board, "t1", Target::Before(Done, 0)), Some((Done, None)));
-        assert_eq!(drop_move(&board, "t1", Target::End(Done)), Some((Done, None)));
+        assert_eq!(
+            drop_move(&board, "t1", Target::Before(Done, 0)),
+            Some((Done, None))
+        );
+        assert_eq!(
+            drop_move(&board, "t1", Target::End(Done)),
+            Some((Done, None))
+        );
 
         // Moving to On Queue via drop
-        assert_eq!(drop_move(&board, "t1", Target::Before(OnQueue, 0)), Some((OnQueue, Some(0))));
-        assert_eq!(drop_move(&board, "t1", Target::End(OnQueue)), Some((OnQueue, None)));
+        assert_eq!(
+            drop_move(&board, "t1", Target::Before(OnQueue, 0)),
+            Some((OnQueue, Some(0)))
+        );
+        assert_eq!(
+            drop_move(&board, "t1", Target::End(OnQueue)),
+            Some((OnQueue, None))
+        );
 
         // "Move to…" pick_list choices for ToMerge include both Done and OnQueue
         let choices = MOVE_TO[ToMerge.index()];
@@ -1150,7 +1733,10 @@ mod tests {
         let mut b = task(2, OnQueue, 0);
         b.updated_at = 10;
         assert!(board.upsert(b));
-        assert_eq!(order(&board)[..2], ["JGT-1,JGT-3,JGT-4".to_string(), "JGT-2".to_string()]);
+        assert_eq!(
+            order(&board)[..2],
+            ["JGT-1,JGT-3,JGT-4".to_string(), "JGT-2".to_string()]
+        );
         assert_eq!(positions(&board, Backlog), [0, 1, 2]);
         // C's priority set: the hub sends C at position 1 and keeps A, C, D.
         let mut c = task(3, Backlog, 1);
@@ -1177,24 +1763,41 @@ mod tests {
     #[test]
     fn older_versions_are_ignored() {
         let (mut app, _) = App::new(None);
-        app.boards.insert("/w".into(), Board::new(vec![task(1, TaskStatus::Backlog, 0)]));
+        app.boards.insert(
+            "/w".into(),
+            Board::new(vec![task(1, TaskStatus::Backlog, 0)]),
+        );
         let title = |app: &App| app.boards["/w"].get("t1").unwrap().title.clone();
         let mut newer = task(1, TaskStatus::OnQueue, 0);
         newer.title = "newer".into();
         newer.updated_at = 20;
-        let _ = app.update(Msg::Feed(Feed::Event(Box::new(Event::Task { task: newer }))));
+        let _ = app.update(Msg::Feed(Feed::Event(Box::new(Event::Task {
+            task: newer,
+        }))));
         // A late reply to an earlier write, then a move reply, then a Board load, all older.
         let mut older = task(1, TaskStatus::Backlog, 0);
         older.title = "older".into();
         older.updated_at = 10;
         let _ = app.update(Msg::TaskChanged(Ok(older.clone())));
         assert_eq!(title(&app), "newer");
-        let moved = jgt_core::api::MoveResponse { task: older.clone(), coordinator: None, queued: false, git_steps: Vec::new(), branch: None };
+        let moved = jgt_core::api::MoveResponse {
+            task: older.clone(),
+            coordinator: None,
+            queued: false,
+            git_steps: Vec::new(),
+            branch: None,
+        };
         let _ = app.update(Msg::TaskMoved(Ok(Box::new(moved))));
         assert_eq!(title(&app), "newer");
-        let _ = app.update(Msg::BoardLoaded { workspace: "/w".into(), result: Ok(vec![older, task(2, TaskStatus::Backlog, 0)]) });
+        let _ = app.update(Msg::BoardLoaded {
+            workspace: "/w".into(),
+            result: Ok(vec![older, task(2, TaskStatus::Backlog, 0)]),
+        });
         assert_eq!(title(&app), "newer");
-        assert_eq!(order(&app.boards["/w"])[..2], ["JGT-2".to_string(), "JGT-1".to_string()]);
+        assert_eq!(
+            order(&app.boards["/w"])[..2],
+            ["JGT-2".to_string(), "JGT-1".to_string()]
+        );
         // The same or a newer version is taken.
         let mut same = task(1, TaskStatus::OnQueue, 0);
         same.title = "same time".into();
@@ -1205,11 +1808,38 @@ mod tests {
 
     #[test]
     fn actor_label() {
-        let sessions = vec![session("s-tester", Some("tester")), session("s-plain", None)];
+        let sessions = vec![
+            session("s-tester", Some("tester")),
+            session("s-plain", None),
+        ];
         assert_eq!(super::actor_label(&Actor::User, &sessions), "you");
-        assert_eq!(super::actor_label(&Actor::Coordinator { session: "c".into() }, &sessions), "Coordinator");
-        assert_eq!(super::actor_label(&Actor::Worker { session: "s-tester".into() }, &sessions), "tester");
-        assert_eq!(super::actor_label(&Actor::Worker { session: "gone".into() }, &sessions), "worker gone");
+        assert_eq!(
+            super::actor_label(
+                &Actor::Coordinator {
+                    session: "c".into()
+                },
+                &sessions
+            ),
+            "Coordinator"
+        );
+        assert_eq!(
+            super::actor_label(
+                &Actor::Worker {
+                    session: "s-tester".into()
+                },
+                &sessions
+            ),
+            "tester"
+        );
+        assert_eq!(
+            super::actor_label(
+                &Actor::Worker {
+                    session: "gone".into()
+                },
+                &sessions
+            ),
+            "worker gone"
+        );
         assert_eq!(super::actor_label(&Actor::Hub, &sessions), "hub");
 
         let mut t = task(1, TaskStatus::Testing, 0);
@@ -1239,7 +1869,11 @@ mod tests {
         let mut coordinator = session("c", Some(jgt_core::COORDINATOR));
         coordinator.cwd = Some("/w/".into());
         assert_eq!(workspace(&coordinator).as_deref(), Some("/w"));
-        let board = vec![task(1, TaskStatus::Backlog, 0), task(2, TaskStatus::Backlog, 1), task(3, TaskStatus::Backlog, 2)];
+        let board = vec![
+            task(1, TaskStatus::Backlog, 0),
+            task(2, TaskStatus::Backlog, 1),
+            task(3, TaskStatus::Backlog, 2),
+        ];
         app.boards.insert("/w".into(), Board::new(board));
         let send = |app: &mut App, event: Event| {
             let _ = app.update(Msg::Feed(Feed::Event(Box::new(event))));
@@ -1247,19 +1881,43 @@ mod tests {
         let order = |app: &App| order(&app.boards["/w"]);
 
         // JGT-3 moved to the top of Backlog: the hub only sends JGT-3, its neighbours shift down.
-        send(&mut app, Event::Task { task: task(3, TaskStatus::Backlog, 0) });
+        send(
+            &mut app,
+            Event::Task {
+                task: task(3, TaskStatus::Backlog, 0),
+            },
+        );
         assert_eq!(order(&app)[0], "JGT-3,JGT-1,JGT-2");
         // JGT-1 goes to On Queue; an edit of JGT-2 keeps its place.
-        send(&mut app, Event::Task { task: task(1, TaskStatus::OnQueue, 0) });
+        send(
+            &mut app,
+            Event::Task {
+                task: task(1, TaskStatus::OnQueue, 0),
+            },
+        );
         let mut edited = task(2, TaskStatus::Backlog, 1);
         edited.title = "renamed".into();
         send(&mut app, Event::Task { task: edited });
-        assert_eq!(order(&app)[..2], ["JGT-3,JGT-2".to_string(), "JGT-1".to_string()]);
+        assert_eq!(
+            order(&app)[..2],
+            ["JGT-3,JGT-2".to_string(), "JGT-1".to_string()]
+        );
         assert_eq!(app.boards["/w"].get("t2").unwrap().title, "renamed");
         // A new task, then a removal and an archive.
-        send(&mut app, Event::Task { task: task(4, TaskStatus::Backlog, 2) });
+        send(
+            &mut app,
+            Event::Task {
+                task: task(4, TaskStatus::Backlog, 2),
+            },
+        );
         assert_eq!(order(&app)[0], "JGT-3,JGT-2,JGT-4");
-        send(&mut app, Event::TaskRemoved { id: "t3".into(), workspace: "/w".into() });
+        send(
+            &mut app,
+            Event::TaskRemoved {
+                id: "t3".into(),
+                workspace: "/w".into(),
+            },
+        );
         let mut archived = task(4, TaskStatus::Backlog, 1);
         archived.archived = true;
         send(&mut app, Event::Task { task: archived });
@@ -1283,47 +1941,88 @@ mod tests {
             task(6, ToMerge, 0),
         ]);
         // Inside a column: the index among the other cards.
-        assert_eq!(drop_move(&board, "t1", Target::Before(Backlog, 3)), Some((Backlog, Some(2))));
-        assert_eq!(drop_move(&board, "t1", Target::End(Backlog)), Some((Backlog, Some(2))));
-        assert_eq!(drop_move(&board, "t3", Target::Before(Backlog, 0)), Some((Backlog, Some(0))));
-        assert_eq!(drop_move(&board, "t1", Target::Before(Backlog, 2)), Some((Backlog, Some(1))));
+        assert_eq!(
+            drop_move(&board, "t1", Target::Before(Backlog, 3)),
+            Some((Backlog, Some(2)))
+        );
+        assert_eq!(
+            drop_move(&board, "t1", Target::End(Backlog)),
+            Some((Backlog, Some(2)))
+        );
+        assert_eq!(
+            drop_move(&board, "t3", Target::Before(Backlog, 0)),
+            Some((Backlog, Some(0)))
+        );
+        assert_eq!(
+            drop_move(&board, "t1", Target::Before(Backlog, 2)),
+            Some((Backlog, Some(1)))
+        );
         // Where it already is: a click.
         assert_eq!(drop_move(&board, "t2", Target::Before(Backlog, 1)), None);
         assert_eq!(drop_move(&board, "t2", Target::Before(Backlog, 2)), None);
         assert_eq!(drop_move(&board, "t3", Target::End(Backlog)), None);
         // Into another column.
-        assert_eq!(drop_move(&board, "t2", Target::Before(OnQueue, 0)), Some((OnQueue, Some(0))));
-        assert_eq!(drop_move(&board, "t2", Target::End(Working)), Some((Working, None)));
+        assert_eq!(
+            drop_move(&board, "t2", Target::Before(OnQueue, 0)),
+            Some((OnQueue, Some(0)))
+        );
+        assert_eq!(
+            drop_move(&board, "t2", Target::End(Working)),
+            Some((Working, None))
+        );
         // Done is ordered by date.
-        assert_eq!(drop_move(&board, "t4", Target::Before(Done, 0)), Some((Done, None)));
+        assert_eq!(
+            drop_move(&board, "t4", Target::Before(Done, 0)),
+            Some((Done, None))
+        );
         assert_eq!(drop_move(&board, "t5", Target::End(Done)), None);
         // Git columns: To merge can drop into Done or OnQueue.
-        assert_eq!(drop_move(&board, "t6", Target::Before(Done, 0)), Some((Done, None)));
-        assert_eq!(drop_move(&board, "t6", Target::Before(OnQueue, 0)), Some((OnQueue, Some(0))));
+        assert_eq!(
+            drop_move(&board, "t6", Target::Before(Done, 0)),
+            Some((Done, None))
+        );
+        assert_eq!(
+            drop_move(&board, "t6", Target::Before(OnQueue, 0)),
+            Some((OnQueue, Some(0)))
+        );
     }
 
     #[test]
     fn a_drag_ends_on_every_path() {
         let (mut app, _) = App::new(None);
-        app.boards.insert("/w".into(), Board::new(vec![task(1, TaskStatus::Backlog, 0), task(2, TaskStatus::Backlog, 1)]));
+        app.boards.insert(
+            "/w".into(),
+            Board::new(vec![
+                task(1, TaskStatus::Backlog, 0),
+                task(2, TaskStatus::Backlog, 1),
+            ]),
+        );
         // Drop on the same place does nothing (no move, no open).
         let _ = app.update(Msg::DragStart("t1".into()));
         let _ = app.update(Msg::Drop);
         assert_eq!((app.drag.as_ref(), app.open_task.as_deref()), (None, None));
         // A click on the card body opens the task; no drag is started.
         let _ = app.update(Msg::OpenTask("t1".into()));
-        assert_eq!((app.drag.as_ref(), app.open_task.as_deref()), (None, Some("t1")));
+        assert_eq!(
+            (app.drag.as_ref(), app.open_task.as_deref()),
+            (None, Some("t1"))
+        );
         // Released outside any target, or Esc: nothing moves.
         let _ = app.update(Msg::DragStart("t2".into()));
         let _ = app.update(Msg::DragOver(Target::Before(TaskStatus::Backlog, 0)));
-        assert_eq!(app.drag.as_ref().and_then(|d| d.over), Some(Target::Before(TaskStatus::Backlog, 0)));
+        assert_eq!(
+            app.drag.as_ref().and_then(|d| d.over),
+            Some(Target::Before(TaskStatus::Backlog, 0))
+        );
         let _ = app.update(Msg::DragEnd);
         assert!(app.drag.is_none());
         let _ = app.update(Msg::DragStart("t2".into()));
         let esc = iced::keyboard::Event::KeyPressed {
             key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
             modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
-            physical_key: iced::keyboard::key::Physical::Unidentified(iced::keyboard::key::NativeCode::Unidentified),
+            physical_key: iced::keyboard::key::Physical::Unidentified(
+                iced::keyboard::key::NativeCode::Unidentified,
+            ),
             location: iced::keyboard::Location::Standard,
             modifiers: iced::keyboard::Modifiers::empty(),
             text: None,
@@ -1331,7 +2030,11 @@ mod tests {
         };
         let _ = app.update(Msg::Key(esc));
         assert!(app.drag.is_none());
-        assert_eq!(app.open_task.as_deref(), Some("t1"), "Esc ended the drag, not the selection");
+        assert_eq!(
+            app.open_task.as_deref(),
+            Some("t1"),
+            "Esc ended the drag, not the selection"
+        );
         // A drop on another place leaves the drag state cleared (the move goes to the hub).
         let _ = app.update(Msg::DragStart("t2".into()));
         let _ = app.update(Msg::DragOver(Target::Before(TaskStatus::Backlog, 0)));
@@ -1342,7 +2045,10 @@ mod tests {
     #[test]
     fn body_click_opens_task_without_starting_drag() {
         let (mut app, _) = App::new(None);
-        app.boards.insert("/w".into(), Board::new(vec![task(1, TaskStatus::Backlog, 0)]));
+        app.boards.insert(
+            "/w".into(),
+            Board::new(vec![task(1, TaskStatus::Backlog, 0)]),
+        );
         assert!(app.open_task.is_none());
         assert!(app.drag.is_none());
 
@@ -1353,7 +2059,14 @@ mod tests {
 
         // Verify card element can be constructed
         let b = app.boards.get("/w").unwrap();
-        let _ = card(&app, b.get("t1").unwrap(), 0, 1, Target::Before(TaskStatus::Backlog, 0), &Theme::Dark);
+        let _ = card(
+            &app,
+            b.get("t1").unwrap(),
+            0,
+            1,
+            Target::Before(TaskStatus::Backlog, 0),
+            &Theme::Dark,
+        );
     }
 
     #[test]
@@ -1379,7 +2092,10 @@ mod tests {
 
         // Dropping moves the task to the new column
         let b = app.boards.get("/w").unwrap();
-        assert_eq!(drop_move(b, "t1", target), Some((TaskStatus::Working, None)));
+        assert_eq!(
+            drop_move(b, "t1", target),
+            Some((TaskStatus::Working, None))
+        );
 
         let _ = app.update(Msg::Drop);
         assert!(app.drag.is_none(), "drop must clear drag state");
@@ -1401,31 +2117,53 @@ mod tests {
         assert!(app.drag.is_some());
         let _ = app.update(Msg::Drop);
         assert!(app.drag.is_none());
-        assert!(app.open_task.is_none(), "drop on own place must not open task");
+        assert!(
+            app.open_task.is_none(),
+            "drop on own place must not open task"
+        );
 
         // Case 2: DragStart and DragOver its own position, then Drop
         let _ = app.update(Msg::DragStart("t1".into()));
         let _ = app.update(Msg::DragOver(Target::Before(TaskStatus::Backlog, 0)));
         let b = app.boards.get("/w").unwrap();
-        assert_eq!(drop_move(b, "t1", Target::Before(TaskStatus::Backlog, 0)), None);
+        assert_eq!(
+            drop_move(b, "t1", Target::Before(TaskStatus::Backlog, 0)),
+            None
+        );
         let _ = app.update(Msg::Drop);
         assert!(app.drag.is_none());
-        assert!(app.open_task.is_none(), "drop on own place must not open task");
+        assert!(
+            app.open_task.is_none(),
+            "drop on own place must not open task"
+        );
 
         // Verify tasks remain in their original positions
         let b = app.boards.get("/w").unwrap();
-        let backlog_tasks: Vec<_> = b.column(TaskStatus::Backlog).iter().map(|t| t.id.as_str()).collect();
+        let backlog_tasks: Vec<_> = b
+            .column(TaskStatus::Backlog)
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
         assert_eq!(backlog_tasks, vec!["t1", "t2"]);
     }
 
     #[test]
     fn a_queued_task_with_nobody_to_take_it_offers_the_team() {
         let (mut app, _) = App::new(None);
-        app.boards.insert("/w".into(), Board::new(vec![task(1, TaskStatus::Backlog, 0)]));
+        app.boards.insert(
+            "/w".into(),
+            Board::new(vec![task(1, TaskStatus::Backlog, 0)]),
+        );
         let moved = |coordinator, queued| {
             let mut t = task(1, TaskStatus::OnQueue, 0);
             t.updated_at = 5;
-            Msg::TaskMoved(Ok(Box::new(jgt_core::api::MoveResponse { task: t, coordinator, queued, git_steps: Vec::new(), branch: None })))
+            Msg::TaskMoved(Ok(Box::new(jgt_core::api::MoveResponse {
+                task: t,
+                coordinator,
+                queued,
+                git_steps: Vec::new(),
+                branch: None,
+            })))
         };
         let _ = app.update(moved(None, false));
         assert_eq!(app.offer_team, None, "a reorder says nothing");
@@ -1551,7 +2289,9 @@ mod tests {
             Msg::Key(iced::keyboard::Event::KeyPressed {
                 key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
                 modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
-                physical_key: iced::keyboard::key::Physical::Unidentified(iced::keyboard::key::NativeCode::Unidentified),
+                physical_key: iced::keyboard::key::Physical::Unidentified(
+                    iced::keyboard::key::NativeCode::Unidentified,
+                ),
                 location: iced::keyboard::Location::Standard,
                 modifiers: iced::keyboard::Modifiers::empty(),
                 text: None,
@@ -1560,7 +2300,13 @@ mod tests {
         };
         let (mut app, _) = App::new(None);
         app.module = crate::app::Module::Board;
-        app.boards.insert("/w".into(), Board::new(vec![task(1, TaskStatus::Backlog, 0), task(2, TaskStatus::Backlog, 1)]));
+        app.boards.insert(
+            "/w".into(),
+            Board::new(vec![
+                task(1, TaskStatus::Backlog, 0),
+                task(2, TaskStatus::Backlog, 1),
+            ]),
+        );
 
         // A task that does not exist opens nothing.
         let _ = app.update(Msg::OpenTask("t404".into()));
@@ -1577,14 +2323,22 @@ mod tests {
         // The Close button and a backdrop click send CloseTaskModal: the task stays selected.
         let _ = app.update(Msg::CloseTaskModal);
         assert!(!app.task_modal);
-        assert_eq!(app.open_task.as_deref(), Some("t1"), "closing the modal keeps the selection");
+        assert_eq!(
+            app.open_task.as_deref(),
+            Some("t1"),
+            "closing the modal keeps the selection"
+        );
         let _ = crate::view::view(&app);
 
         // Esc closes the modal and keeps the selection.
         let _ = app.update(Msg::OpenTask("t1".into()));
         let _ = app.update(esc());
         assert!(!app.task_modal);
-        assert_eq!(app.open_task.as_deref(), Some("t1"), "Esc closed the modal, not the selection");
+        assert_eq!(
+            app.open_task.as_deref(),
+            Some("t1"),
+            "Esc closed the modal, not the selection"
+        );
 
         // Settings over the modal: Esc closes Settings first, then the modal.
         let _ = app.update(Msg::OpenTask("t1".into()));
@@ -1602,7 +2356,10 @@ mod tests {
         let mut moved = task(1, TaskStatus::Working, 0);
         moved.updated_at += 1;
         moved.details = Some("# Plan".into());
-        let _ = app.update(Msg::TaskDeleted { id: "t2".into(), result: Ok(()) });
+        let _ = app.update(Msg::TaskDeleted {
+            id: "t2".into(),
+            result: Ok(()),
+        });
         let _ = app.update(Msg::TaskChanged(Ok(moved.clone())));
         assert!(app.task_modal);
         assert_eq!(app.open_task().map(|t| t.status), Some(TaskStatus::Working));
@@ -1622,11 +2379,20 @@ mod tests {
     fn task_modal_closes_when_the_task_is_deleted_or_the_board_is_left() {
         let (mut app, _) = App::new(None);
         app.module = crate::app::Module::Board;
-        app.boards.insert("/w".into(), Board::new(vec![task(1, TaskStatus::Backlog, 0), task(2, TaskStatus::Backlog, 1)]));
+        app.boards.insert(
+            "/w".into(),
+            Board::new(vec![
+                task(1, TaskStatus::Backlog, 0),
+                task(2, TaskStatus::Backlog, 1),
+            ]),
+        );
 
         // Deleted while open: the modal closes, no panic on render.
         let _ = app.update(Msg::OpenTask("t1".into()));
-        let _ = app.update(Msg::TaskDeleted { id: "t1".into(), result: Ok(()) });
+        let _ = app.update(Msg::TaskDeleted {
+            id: "t1".into(),
+            result: Ok(()),
+        });
         assert!(!app.task_modal);
         assert!(app.open_task.is_none());
         let _ = crate::view::view(&app);

@@ -6,12 +6,14 @@
 
 use crate::tasks::{describe as describe_event, parse_column, show};
 use jgt_core::{
-    ClientError, Harness, HubClient, Message, MessageKind, NotifyLevel, QuestionStatus, Session, Task, TaskEvent,
-    TaskEventKind, TaskPriority, TaskStatus,
+    ClientError, Harness, HubClient, Message, MessageKind, NotifyLevel, PipelineStatus,
+    QuestionStatus, RepositoryPrMetadata, Session, Task, TaskEvent, TaskEventKind, TaskPriority,
+    TaskStatus,
     api::{
         ActorRequest, AgentMessageRequest, CreateTaskRequest, MessagesResponse, MoveResponse,
-        MoveTaskRequest, PatchSessionRequest, PatchTaskRequest, QuestionRequest, ResultRequest, TaskEventRequest,
-        TaskEventsResponse, TasksResponse, WaitingInput,
+        MoveTaskRequest, PatchSessionRequest, PatchTaskRequest, QuestionRequest, ResultRequest,
+        ReviewBoundaryRequest, ReviewBoundaryResponse,
+        TaskEventRequest, TaskEventsResponse, TasksResponse, WaitingInput,
     },
     client::encode_query,
     team::TASK_ENV,
@@ -112,6 +114,9 @@ pub struct TaskListArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TaskGetArgs {
+    /// Include the current cycle and boundary for this completed review round.
+    #[serde(default)]
+    pub boundary_round: Option<i64>,
     /// The task key (JGT-12). Default: the task you were started on.
     #[serde(default)]
     pub key: Option<String>,
@@ -129,8 +134,45 @@ pub struct WaitingArg {
     pub question_id: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub enum PipelineStatusArg {
+    #[default]
+    #[serde(rename = "unknown")]
+    Unknown,
+    #[serde(rename = "pending")]
+    Pending,
+    #[serde(rename = "passed")]
+    Passed,
+    #[serde(rename = "failed")]
+    Failed,
+}
+
+impl From<PipelineStatusArg> for PipelineStatus {
+    fn from(status: PipelineStatusArg) -> Self {
+        match status {
+            PipelineStatusArg::Unknown => Self::Unknown,
+            PipelineStatusArg::Pending => Self::Pending,
+            PipelineStatusArg::Passed => Self::Passed,
+            PipelineStatusArg::Failed => Self::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RepositoryPrMetadataArg {
+    /// Display-only PR URL for this repository.
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    /// Display-only pipeline state; defaults to unknown.
+    #[serde(default)]
+    pub pipeline_status: PipelineStatusArg,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TaskUpdateArgs {
+    /// Record a completed review boundary: task_id, cycle, round, branch, commit_id.
+    #[serde(default)]
+    pub review_boundary: Option<serde_json::Value>,
     /// The task key (JGT-12).
     pub key: String,
     /// The Details: plan, files, what must not change, acceptance criteria (markdown). Never the
@@ -152,6 +194,8 @@ pub struct TaskUpdateArgs {
     /// "category": "security"|"secret"|"performance"|"patterns"|"docs"|"behavior"|null, "location": "…",
     /// "problem": "…", "required_action": "…"}]}. Recorded in Review. Findings severity is blocking|high|medium|low
     /// (critical also accepted); an approved review carries only medium/low findings; "changes" needs a blocking/high (or critical) finding.
+    /// Optional scope: {"kind":"full"|"limited"|"fix_only", "reviewed":"…", "limitations":"…"}.
+    /// Limited and fix-only approvals require nonempty reviewed scope and limitations.
     #[serde(default)]
     pub review_result: Option<serde_json::Value>,
     /// The run folder name (`.team/runs/<run-id>/`).
@@ -160,6 +204,18 @@ pub struct TaskUpdateArgs {
     /// The worktree name (`.team/worktrees/<name>`).
     #[serde(default)]
     pub worktree: Option<String>,
+    /// Set the display-only PR URL. Omit it to leave the current URL unchanged.
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    /// Clear the display-only PR URL. Cannot be combined with `pr_url`.
+    #[serde(default)]
+    pub clear_pr_url: bool,
+    /// Display-only pipeline state; it never authorizes Done or Git operations.
+    #[serde(default)]
+    pub pipeline_status: Option<PipelineStatusArg>,
+    /// Replace all repository display metadata, keyed by child repository name. Use {} to clear; omit to leave unchanged.
+    #[serde(default)]
+    pub repository_prs: Option<std::collections::BTreeMap<String, RepositoryPrMetadataArg>>,
     #[schemars(description = "Internal: filled in automatically by the client. Leave empty.")]
     #[serde(default)]
     pub jgt_session: Option<String>,
@@ -225,13 +281,53 @@ fn tool_error(text: impl Into<String>) -> Result<CallToolResult, McpError> {
 }
 
 fn ok(text: impl Into<String>) -> Result<CallToolResult, McpError> {
-    Ok(CallToolResult::success(vec![ContentBlock::text(text.into())]))
+    Ok(CallToolResult::success(vec![ContentBlock::text(
+        text.into(),
+    )]))
+}
+
+fn apply_pr_display_args(
+    req: &mut PatchTaskRequest,
+    pr_url: Option<String>,
+    clear_pr_url: bool,
+    pipeline_status: Option<PipelineStatusArg>,
+) -> Result<(), String> {
+    if clear_pr_url && pr_url.is_some() {
+        return Err("pr_url and clear_pr_url cannot both be set".into());
+    }
+    if clear_pr_url {
+        req.pr_url = Some(None);
+    } else if let Some(pr_url) = pr_url {
+        req.pr_url = Some(Some(pr_url));
+    }
+    if let Some(status) = pipeline_status {
+        req.pipeline_status = Some(status.into());
+    }
+    Ok(())
+}
+
+fn repository_pr_metadata(
+    repositories: std::collections::BTreeMap<String, RepositoryPrMetadataArg>,
+) -> std::collections::BTreeMap<String, RepositoryPrMetadata> {
+    repositories
+        .into_iter()
+        .map(|(key, metadata)| {
+            (
+                key,
+                RepositoryPrMetadata {
+                    pr_url: metadata.pr_url,
+                    pipeline_status: metadata.pipeline_status.into(),
+                },
+            )
+        })
+        .collect()
 }
 
 fn describe(e: &ClientError) -> String {
     match e {
         ClientError::Unavailable(_) => {
-            "jg-team-dev is not running, so the user cannot be reached through it right now.".to_string()
+            "jg-team-dev is not running, so the user cannot be reached through it right now."
+                .to_string()
         }
         other => format!("jg-team-dev error: {other}"),
     }
@@ -239,7 +335,11 @@ fn describe(e: &ClientError) -> String {
 
 /// `/v1/tasks/<task>[<tail>]?workspace=…`, so `<task>` may be a key.
 fn task_path(workspace: &str, task: &str, tail: &str) -> String {
-    format!("/v1/tasks/{}{tail}?workspace={}", encode_query(task.trim()), encode_query(workspace))
+    format!(
+        "/v1/tasks/{}{tail}?workspace={}",
+        encode_query(task.trim()),
+        encode_query(workspace)
+    )
 }
 
 fn render_inbox(messages: &[Message]) -> String {
@@ -336,7 +436,13 @@ impl JgtMcp {
         })
     }
 
-    async fn post(&self, session: &Session, kind: MessageKind, body: String, meta: serde_json::Value) -> Result<(), String> {
+    async fn post(
+        &self,
+        session: &Session,
+        kind: MessageKind,
+        body: String,
+        meta: serde_json::Value,
+    ) -> Result<(), String> {
         self.client
             .post::<_, Message>(
                 &format!("/v1/sessions/{}/messages", session.id),
@@ -347,28 +453,56 @@ impl JgtMcp {
             .map_err(|e| describe(&e))
     }
 
-    #[tool(description = "Send a message to the user's jg-team-dev chat for this session. Use it to report \
-        progress, results, or anything the user should read even when they are away from the terminal.")]
-    async fn chat_send(&self, Parameters(args): Parameters<SendArgs>) -> Result<CallToolResult, McpError> {
+    #[tool(
+        description = "Send a message to the user's jg-team-dev chat for this session. Use it to report \
+        progress, results, or anything the user should read even when they are away from the terminal."
+    )]
+    async fn chat_send(
+        &self,
+        Parameters(args): Parameters<SendArgs>,
+    ) -> Result<CallToolResult, McpError> {
         let session = match self.session(args.jgt_session.as_deref()).await {
             Ok(s) => s,
             Err(e) => return tool_error(e),
         };
-        match self.post(&session, MessageKind::Text, args.text, serde_json::Value::Null).await {
+        match self
+            .post(
+                &session,
+                MessageKind::Text,
+                args.text,
+                serde_json::Value::Null,
+            )
+            .await
+        {
             Ok(()) => ok("Sent."),
             Err(e) => tool_error(e),
         }
     }
 
-    #[tool(description = "Send the user a desktop notification (also shown highlighted in the chat). Use it \
-        when you finish a task, hit a blocker, or need the user's attention.")]
-    async fn chat_notify(&self, Parameters(args): Parameters<NotifyArgs>) -> Result<CallToolResult, McpError> {
+    #[tool(
+        description = "Send the user a desktop notification (also shown highlighted in the chat). Use it \
+        when you finish a task, hit a blocker, or need the user's attention."
+    )]
+    async fn chat_notify(
+        &self,
+        Parameters(args): Parameters<NotifyArgs>,
+    ) -> Result<CallToolResult, McpError> {
         let session = match self.session(args.jgt_session.as_deref()).await {
             Ok(s) => s,
             Err(e) => return tool_error(e),
         };
-        let level: NotifyLevel = args.level.as_deref().unwrap_or("info").parse().unwrap_or(NotifyLevel::Info);
-        let body = match args.body.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+        let level: NotifyLevel = args
+            .level
+            .as_deref()
+            .unwrap_or("info")
+            .parse()
+            .unwrap_or(NotifyLevel::Info);
+        let body = match args
+            .body
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+        {
             Some(b) => format!("**{}**\n\n{b}", args.title.trim()),
             None => format!("**{}**", args.title.trim()),
         };
@@ -379,9 +513,14 @@ impl JgtMcp {
         }
     }
 
-    #[tool(description = "Ask the user a question in jg-team-dev and wait for the answer. Offer `options` for \
-        quick replies. Returns the user's answer, or says that nobody answered in time.")]
-    async fn chat_ask(&self, Parameters(args): Parameters<AskArgs>) -> Result<CallToolResult, McpError> {
+    #[tool(
+        description = "Ask the user a question in jg-team-dev and wait for the answer. Offer `options` for \
+        quick replies. Returns the user's answer, or says that nobody answered in time."
+    )]
+    async fn chat_ask(
+        &self,
+        Parameters(args): Parameters<AskArgs>,
+    ) -> Result<CallToolResult, McpError> {
         let session = match self.session(args.jgt_session.as_deref()).await {
             Ok(s) => s,
             Err(e) => return tool_error(e),
@@ -412,30 +551,45 @@ impl JgtMcp {
             )
             .await;
         match answered {
-            Ok(q) if q.status == QuestionStatus::Answered => {
-                ok(format!("The user answered: {}", q.answer.unwrap_or_default()))
-            }
+            Ok(q) if q.status == QuestionStatus::Answered => ok(format!(
+                "The user answered: {}",
+                q.answer.unwrap_or_default()
+            )),
             Ok(_) => ok(format!("The user did not answer within {timeout} seconds.")),
             Err(e) => tool_error(describe(&e)),
         }
     }
 
-    #[tool(description = "Fetch messages the user sent from jg-team-dev that you have not received yet.")]
-    async fn chat_inbox(&self, Parameters(args): Parameters<SessionOnlyArgs>) -> Result<CallToolResult, McpError> {
+    #[tool(
+        description = "Fetch messages the user sent from jg-team-dev that you have not received yet."
+    )]
+    async fn chat_inbox(
+        &self,
+        Parameters(args): Parameters<SessionOnlyArgs>,
+    ) -> Result<CallToolResult, McpError> {
         let session = match self.session(args.jgt_session.as_deref()).await {
             Ok(s) => s,
             Err(e) => return tool_error(e),
         };
-        match self.client.post::<_, MessagesResponse>(&format!("/v1/sessions/{}/take", session.id), &()).await {
+        match self
+            .client
+            .post::<_, MessagesResponse>(&format!("/v1/sessions/{}/take", session.id), &())
+            .await
+        {
             Ok(r) => ok(render_inbox(&r.messages)),
             Err(e) => tool_error(describe(&e)),
         }
     }
 
-    #[tool(description = "Wait until the user sends a message from jg-team-dev, then return it (default 90 \
+    #[tool(
+        description = "Wait until the user sends a message from jg-team-dev, then return it (default 90 \
         seconds, so the call stays in the foreground). Use it when you have nothing left to do within this turn; \
-        do not leave it running when your turn ends: messages that arrive between turns reach you automatically.")]
-    async fn chat_wait(&self, Parameters(args): Parameters<WaitArgs>) -> Result<CallToolResult, McpError> {
+        do not leave it running when your turn ends: messages that arrive between turns reach you automatically."
+    )]
+    async fn chat_wait(
+        &self,
+        Parameters(args): Parameters<WaitArgs>,
+    ) -> Result<CallToolResult, McpError> {
         let session = match self.session(args.jgt_session.as_deref()).await {
             Ok(s) => s,
             Err(e) => return tool_error(e),
@@ -443,7 +597,11 @@ impl JgtMcp {
         let timeout = args.timeout_secs.unwrap_or(90).clamp(1, 3600);
         // Claude Code may move a long call to the background and show its result only later: the
         // hub hands the messages out again until the PostToolUse hook of this call confirms them.
-        let ack = if self.harness == Harness::ClaudeCode { "&ack=true" } else { "" };
+        let ack = if self.harness == Harness::ClaudeCode {
+            "&ack=true"
+        } else {
+            ""
+        };
         let result = self
             .client
             .get_long::<MessagesResponse>(
@@ -452,25 +610,46 @@ impl JgtMcp {
             )
             .await;
         match result {
-            Ok(r) if r.messages.is_empty() => ok(format!("No message from the user in {timeout} seconds.")),
+            Ok(r) if r.messages.is_empty() => {
+                ok(format!("No message from the user in {timeout} seconds."))
+            }
             Ok(r) => ok(render_inbox(&r.messages)),
             Err(e) => tool_error(describe(&e)),
         }
     }
 
-    #[tool(description = "Show a short status line (what you are doing right now) in the jg-team-dev chat header. \
-        An empty text clears it.")]
-    async fn chat_status(&self, Parameters(args): Parameters<TextArgs>) -> Result<CallToolResult, McpError> {
-        self.patch(args.jgt_session.as_deref(), PatchSessionRequest {
+    #[tool(
+        description = "Show a short status line (what you are doing right now) in the jg-team-dev chat header. \
+        An empty text clears it."
+    )]
+    async fn chat_status(
+        &self,
+        Parameters(args): Parameters<TextArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.patch(
+            args.jgt_session.as_deref(),
+            PatchSessionRequest {
             status_text: Some(args.text),
             ..Default::default()
-        })
+            },
+        )
         .await
     }
 
-    #[tool(description = "Rename this session's chat box in jg-team-dev (a short title for the task).")]
-    async fn chat_set_title(&self, Parameters(args): Parameters<TextArgs>) -> Result<CallToolResult, McpError> {
-        self.patch(args.jgt_session.as_deref(), PatchSessionRequest { title: Some(args.text), ..Default::default() })
+    #[tool(
+        description = "Rename this session's chat box in jg-team-dev (a short title for the task)."
+    )]
+    async fn chat_set_title(
+        &self,
+        Parameters(args): Parameters<TextArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.patch(
+            args.jgt_session.as_deref(),
+            PatchSessionRequest {
+                title: Some(args.text),
+                ..Default::default()
+            },
+        )
             .await
     }
 
@@ -482,8 +661,11 @@ impl JgtMcp {
         let session = self.session(explicit).await?;
         let folder = match (&session.parent_id, session.is_coordinator()) {
             (Some(parent), false) => {
-                let coordinator: Session =
-                    self.client.get(&format!("/v1/sessions/{parent}")).await.map_err(|e| describe(&e))?;
+                let coordinator: Session = self
+                    .client
+                    .get(&format!("/v1/sessions/{parent}"))
+                    .await
+                    .map_err(|e| describe(&e))?;
                 coordinator.cwd
             }
             _ => session.cwd.clone(),
@@ -493,17 +675,30 @@ impl JgtMcp {
     }
 
     /// The Coordinator's Board; non-coordinators get a clear error before the hub is asked.
-    async fn coordinator_board(&self, explicit: Option<&str>) -> Result<(ActorRequest, String), String> {
+    async fn coordinator_board(
+        &self,
+        explicit: Option<&str>,
+    ) -> Result<(ActorRequest, String), String> {
         let (session, workspace) = self.board(explicit).await?;
         if !session.is_coordinator() {
             return Err(session.not_coordinator_error());
         }
-        Ok((ActorRequest::Session { session: session.id }, workspace))
+        Ok((
+            ActorRequest::Session {
+                session: session.id,
+            },
+            workspace,
+        ))
     }
 
-    #[tool(description = "List this folder's Board in column order (Done left out unless include_done). \
-        Filter with status: backlog, on_queue, working, testing, review, to_commit, to_push, to_open_pr, to_merge or done.")]
-    async fn task_list(&self, Parameters(args): Parameters<TaskListArgs>) -> Result<CallToolResult, McpError> {
+    #[tool(
+        description = "List this folder's Board in column order (Done left out unless include_done). \
+        Filter with status: backlog, on_queue, working, testing, review, to_commit, to_push, to_open_pr, to_merge or done."
+    )]
+    async fn task_list(
+        &self,
+        Parameters(args): Parameters<TaskListArgs>,
+    ) -> Result<CallToolResult, McpError> {
         let (session, workspace) = match self.board(args.jgt_session.as_deref()).await {
             Ok(b) => b,
             Err(e) => return tool_error(e),
@@ -533,23 +728,46 @@ impl JgtMcp {
         }
     }
 
-    #[tool(description = "Read a Board task: description, Details, results, round and log. Without key: the \
-        task you were started on.")]
-    async fn task_get(&self, Parameters(args): Parameters<TaskGetArgs>) -> Result<CallToolResult, McpError> {
+    #[tool(
+        description = "Read a Board task: description, Details, results, round and log. Without key: the \
+        task you were started on."
+    )]
+    async fn task_get(
+        &self,
+        Parameters(args): Parameters<TaskGetArgs>,
+    ) -> Result<CallToolResult, McpError> {
         let (_, workspace) = match self.board(args.jgt_session.as_deref()).await {
             Ok(b) => b,
             Err(e) => return tool_error(e),
         };
-        let key = args.key.filter(|k| !k.trim().is_empty()).or_else(|| std::env::var(TASK_ENV).ok());
+        let key = args
+            .key
+            .filter(|k| !k.trim().is_empty())
+            .or_else(|| std::env::var(TASK_ENV).ok());
         let Some(key) = key else {
             return tool_error("Name the task: key = \"JGT-12\" (you were not started on a task).");
         };
-        let task = match self.client.get::<Task>(&task_path(&workspace, &key, "")).await {
+        let task = match self
+            .client
+            .get::<Task>(&task_path(&workspace, &key, ""))
+            .await
+        {
             Ok(t) => t,
             Err(e) => return tool_error(describe(&e)),
         };
         let mut text = show(&task);
-        if let Ok(r) = self.client.get::<TaskEventsResponse>(&task_path(&workspace, &task.id, "/events")).await {
+        if let Some(round) = args.boundary_round {
+            let path = format!("{}&round={round}", task_path(&workspace, &task.id, "/review-boundary"));
+            match self.client.get::<ReviewBoundaryResponse>(&path).await {
+                Ok(boundary) => text.push_str(&format!("\n## Review boundary\n{}\n", serde_json::to_string(&boundary).unwrap_or_default())),
+                Err(e) => return tool_error(describe(&e)),
+            }
+        }
+        if let Ok(r) = self
+            .client
+            .get::<TaskEventsResponse>(&task_path(&workspace, &task.id, "/events"))
+            .await
+        {
             if let Some(why) = review_skipped(&task, &r.events) {
                 text.push_str(&format!("\n## Review: skipped ({why})\n"));
             }
@@ -561,25 +779,68 @@ impl JgtMcp {
         ok(text)
     }
 
-    #[tool(description = "Coordinator only. Write a task's Details (never the user's description), set or \
-        clear Waiting for you, record the coder's or the reviewer's result, or link its run and worktree.")]
-    async fn task_update(&self, Parameters(args): Parameters<TaskUpdateArgs>) -> Result<CallToolResult, McpError> {
+    #[tool(
+        description = "Coordinator only. Write a task's Details (never the user's description), set or \
+        clear Waiting for you, record the coder's or the reviewer's result, link its run and worktree, or set \
+        or clear the display-only PR URL, pipeline status, and per-repository PR metadata. These display fields never authorize Done or Git operations."
+    )]
+    async fn task_update(
+        &self,
+        Parameters(args): Parameters<TaskUpdateArgs>,
+    ) -> Result<CallToolResult, McpError> {
         let (actor, workspace) = match self.coordinator_board(args.jgt_session.as_deref()).await {
             Ok(b) => b,
             Err(e) => return tool_error(e),
         };
         let mut task = None;
+        if let Some(value) = args.review_boundary {
+            let boundary: jgt_core::ReviewBoundary = match serde_json::from_value(value) {
+                Ok(boundary) => boundary,
+                Err(e) => return tool_error(format!("review_boundary: {e}")),
+            };
+            let req = ReviewBoundaryRequest { actor: actor.clone(), boundary };
+            if let Err(e) = self.client.post::<_, ReviewBoundaryResponse>(&task_path(&workspace, &args.key, "/review-boundary"), &req).await {
+                return tool_error(describe(&e));
+            }
+            match self.client.get::<Task>(&task_path(&workspace, &args.key, "")).await {
+                Ok(t) => task = Some(t),
+                Err(e) => return tool_error(describe(&e)),
+            }
+        }
         let mut req = PatchTaskRequest::new(actor.clone());
         req.details = args.details;
         req.run_id = args.run_id;
         req.worktree = args.worktree;
+        req.repository_prs = args.repository_prs.map(repository_pr_metadata);
+        if let Err(e) = apply_pr_display_args(
+            &mut req,
+            args.pr_url,
+            args.clear_pr_url,
+            args.pipeline_status,
+        ) {
+            return tool_error(e);
+        }
         req.waiting = match (args.waiting, args.clear_waiting) {
-            (Some(w), _) => Some(Some(WaitingInput { reason: w.reason, question_id: w.question_id })),
+            (Some(w), _) => Some(Some(WaitingInput {
+                reason: w.reason,
+                question_id: w.question_id,
+            })),
             (None, true) => Some(None),
             (None, false) => None,
         };
-        if req.details.is_some() || req.waiting.is_some() || req.run_id.is_some() || req.worktree.is_some() {
-            match self.client.patch::<_, Task>(&task_path(&workspace, &args.key, ""), &req).await {
+        if req.details.is_some()
+            || req.waiting.is_some()
+            || req.run_id.is_some()
+            || req.worktree.is_some()
+            || req.pr_url.is_some()
+            || req.pipeline_status.is_some()
+            || req.repository_prs.is_some()
+        {
+            match self
+                .client
+                .patch::<_, Task>(&task_path(&workspace, &args.key, ""), &req)
+                .await
+            {
                 Ok(t) => task = Some(t),
                 Err(e) => return tool_error(describe(&e)),
             }
@@ -599,25 +860,36 @@ impl JgtMcp {
                     Err(e) => return tool_error(format!("review_result: {e}")),
                 },
             };
-            match self.client.post::<_, Task>(&task_path(&workspace, &args.key, "/results"), &req).await {
+            match self
+                .client
+                .post::<_, Task>(&task_path(&workspace, &args.key, "/results"), &req)
+                .await
+            {
                 Ok(t) => task = Some(t),
                 Err(e) => return tool_error(describe(&e)),
             }
         }
         match task {
             Some(t) => ok(render_change(&t)),
-            None => tool_error("Nothing to change: pass details, waiting, clear_waiting, a result, run_id or worktree."),
+            None => tool_error(
+                "Nothing to change: pass details, waiting, clear_waiting, a result, run_id, worktree, pr_url, clear_pr_url or pipeline_status.",
+            ),
         }
     }
 
-    #[tool(description = "Coordinator only. Move a task to another column: backlog, on_queue, working, \
+    #[tool(
+        description = "Coordinator only. Move a task to another column: backlog, on_queue, working, \
         testing, review, to_commit, to_push, to_open_pr, to_merge or done (done from Review is routed by git policy: \
         the card stops in the column of the first git step that is OFF). The answer lists the git steps to run now \
         (commit, push, open_pr, merge_pr) and the task's branch. \
         The hub checks the gates; a refusal is final, so report it. \
         Review->Done: Done is accepted only for an approved review; \
-        the hub files a follow-up in Backlog with a priority it sets itself.")]
-    async fn task_move(&self, Parameters(args): Parameters<TaskMoveArgs>) -> Result<CallToolResult, McpError> {
+        the hub files a follow-up in Backlog with a priority it sets itself."
+    )]
+    async fn task_move(
+        &self,
+        Parameters(args): Parameters<TaskMoveArgs>,
+    ) -> Result<CallToolResult, McpError> {
         let (actor, workspace) = match self.coordinator_board(args.jgt_session.as_deref()).await {
             Ok(b) => b,
             Err(e) => return tool_error(e),
@@ -626,22 +898,40 @@ impl JgtMcp {
             Ok(to) => to,
             Err(e) => return tool_error(e),
         };
-        let req = MoveTaskRequest { actor, to, position: None, reason: args.reason };
-        match self.client.post::<_, MoveResponse>(&task_path(&workspace, &args.key, "/move"), &req).await {
+        let req = MoveTaskRequest {
+            actor,
+            to,
+            position: None,
+            reason: args.reason,
+        };
+        match self
+            .client
+            .post::<_, MoveResponse>(&task_path(&workspace, &args.key, "/move"), &req)
+            .await
+        {
             Ok(r) => ok(render_move(&r)),
             Err(e) => tool_error(describe(&e)),
         }
     }
 
-    #[tool(description = "Coordinator only. Create a task in Backlog: a subtask or a review \
-        follow-up (parent = its task). queue = true queues a subtask of a task the user queued.")]
-    async fn task_create(&self, Parameters(args): Parameters<TaskCreateArgs>) -> Result<CallToolResult, McpError> {
+    #[tool(
+        description = "Coordinator only. Create a task in Backlog: a subtask or a review \
+        follow-up (parent = its task). queue = true queues a subtask of a task the user queued."
+    )]
+    async fn task_create(
+        &self,
+        Parameters(args): Parameters<TaskCreateArgs>,
+    ) -> Result<CallToolResult, McpError> {
         let (actor, workspace) = match self.coordinator_board(args.jgt_session.as_deref()).await {
             Ok(b) => b,
             Err(e) => return tool_error(e),
         };
         let parent_id = match &args.parent {
-            Some(key) => match self.client.get::<Task>(&task_path(&workspace, key, "")).await {
+            Some(key) => match self
+                .client
+                .get::<Task>(&task_path(&workspace, key, ""))
+                .await
+            {
                 Ok(t) => Some(t.id),
                 Err(e) => return tool_error(describe(&e)),
             },
@@ -663,36 +953,80 @@ impl JgtMcp {
         if !args.queue {
             return ok(format!("{} created in Backlog.", task.key));
         }
-        let req = MoveTaskRequest { actor, to: TaskStatus::OnQueue, position: None, reason: Some("subtask".into()) };
-        match self.client.post::<_, MoveResponse>(&task_path(&workspace, &task.id, "/move"), &req).await {
-            Ok(r) => ok(format!("{} created and queued. {}", r.task.key, render_change(&r.task))),
-            Err(e) => tool_error(format!("{} created in Backlog, but not queued: {}", task.key, describe(&e))),
+        let req = MoveTaskRequest {
+            actor,
+            to: TaskStatus::OnQueue,
+            position: None,
+            reason: Some("subtask".into()),
+        };
+        match self
+            .client
+            .post::<_, MoveResponse>(&task_path(&workspace, &task.id, "/move"), &req)
+            .await
+        {
+            Ok(r) => ok(format!(
+                "{} created and queued. {}",
+                r.task.key,
+                render_change(&r.task)
+            )),
+            Err(e) => tool_error(format!(
+                "{} created in Backlog, but not queued: {}",
+                task.key,
+                describe(&e)
+            )),
         }
     }
 
-    #[tool(description = "Coordinator only. Add a question, answer, link or comment to a task's activity log.")]
-    async fn task_log(&self, Parameters(args): Parameters<TaskLogArgs>) -> Result<CallToolResult, McpError> {
+    #[tool(
+        description = "Coordinator only. Add a question, answer, link or comment to a task's activity log."
+    )]
+    async fn task_log(
+        &self,
+        Parameters(args): Parameters<TaskLogArgs>,
+    ) -> Result<CallToolResult, McpError> {
         let (actor, workspace) = match self.coordinator_board(args.jgt_session.as_deref()).await {
             Ok(b) => b,
             Err(e) => return tool_error(e),
         };
         let kind = match args.kind.trim().to_lowercase().parse::<TaskEventKind>() {
-            Ok(k @ (TaskEventKind::Question | TaskEventKind::Answer | TaskEventKind::Link | TaskEventKind::Comment)) => k,
+            Ok(
+                k @ (TaskEventKind::Question
+                | TaskEventKind::Answer
+                | TaskEventKind::Link
+                | TaskEventKind::Comment),
+            ) => k,
             _ => return tool_error("kind is one of: question, answer, link, comment."),
         };
-        let req = TaskEventRequest { actor, kind, body: args.text, meta: serde_json::Value::Null };
-        match self.client.post::<_, TaskEvent>(&task_path(&workspace, &args.key, "/events"), &req).await {
+        let req = TaskEventRequest {
+            actor,
+            kind,
+            body: args.text,
+            meta: serde_json::Value::Null,
+        };
+        match self
+            .client
+            .post::<_, TaskEvent>(&task_path(&workspace, &args.key, "/events"), &req)
+            .await
+        {
             Ok(_) => ok("Logged."),
             Err(e) => tool_error(describe(&e)),
         }
     }
 
-    async fn patch(&self, explicit: Option<&str>, req: PatchSessionRequest) -> Result<CallToolResult, McpError> {
+    async fn patch(
+        &self,
+        explicit: Option<&str>,
+        req: PatchSessionRequest,
+    ) -> Result<CallToolResult, McpError> {
         let session = match self.session(explicit).await {
             Ok(s) => s,
             Err(e) => return tool_error(e),
         };
-        match self.client.patch::<_, Session>(&format!("/v1/sessions/{}?source=agent", session.id), &req).await {
+        match self
+            .client
+            .patch::<_, Session>(&format!("/v1/sessions/{}?source=agent", session.id), &req)
+            .await
+        {
             Ok(_) => ok("Updated."),
             Err(e) => tool_error(describe(&e)),
         }
@@ -703,7 +1037,10 @@ impl JgtMcp {
 impl ServerHandler for JgtMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("jg-team-dev", env!("CARGO_PKG_VERSION")))
+            .with_server_info(Implementation::new(
+                "jg-team-dev",
+                env!("CARGO_PKG_VERSION"),
+            ))
             .with_instructions(INSTRUCTIONS)
     }
 }
@@ -720,9 +1057,19 @@ fn review_skipped<'a>(task: &Task, events: &'a [jgt_core::TaskEvent]) -> Option<
     if !task.status.is_past_review() {
         return None;
     }
-    let column = |e: &jgt_core::TaskEvent, k: &str| e.meta.get(k).and_then(|v| v.as_str()).and_then(|s| s.parse::<TaskStatus>().ok());
-    let entered = events.iter().rev().filter(|e| e.kind == jgt_core::TaskEventKind::Moved).find(|e| {
-        column(e, "to").is_some_and(|s| s.is_past_review()) && !column(e, "from").is_some_and(|s| s.is_past_review())
+    let column = |e: &jgt_core::TaskEvent, k: &str| {
+        e.meta
+            .get(k)
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<TaskStatus>().ok())
+    };
+    let entered = events
+        .iter()
+        .rev()
+        .filter(|e| e.kind == jgt_core::TaskEventKind::Moved)
+        .find(|e| {
+            column(e, "to").is_some_and(|s| s.is_past_review())
+                && !column(e, "from").is_some_and(|s| s.is_past_review())
     })?;
     entered.meta.get("review_skipped").and_then(|v| v.as_str())
 }
@@ -732,12 +1079,226 @@ mod tests {
     use super::*;
 
     #[test]
+    fn review_boundary_is_exposed_in_task_schemas() {
+        let tools = JgtMcp::tool_router().list_all();
+        for (name, field) in [("task_get", "boundary_round"), ("task_update", "review_boundary")] {
+            let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+            assert!(tool.input_schema.get("properties").unwrap().get(field).is_some());
+        }
+    }
+
+    #[test]
+    fn review_scope_survives_mcp_result_serialization() {
+        let value = serde_json::json!({"decision":"approved", "worker":"reviewer", "findings":[],
+            "scope":{"kind":"fix_only", "reviewed":"fix since abc", "limitations":"rest not reviewed"}});
+        let input: jgt_core::api::ReviewResultInput = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(input).unwrap(), value);
+    }
+
+    #[test]
     fn the_board_tools_are_listed() {
-        let names: Vec<String> = JgtMcp::tool_router().list_all().into_iter().map(|t| t.name.to_string()).collect();
-        for tool in ["task_list", "task_get", "task_update", "task_move", "task_create", "task_log"] {
+        let names: Vec<String> = JgtMcp::tool_router()
+            .list_all()
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        for tool in [
+            "task_list",
+            "task_get",
+            "task_update",
+            "task_move",
+            "task_create",
+            "task_log",
+        ] {
             assert!(names.iter().any(|n| n == tool), "{tool} in {names:?}");
         }
         assert!(!names.iter().any(|n| n == "task_decide"));
+    }
+
+    #[test]
+    fn task_update_schema_exposes_display_metadata() {
+        let tools = JgtMcp::tool_router().list_all();
+        let update = tools
+            .iter()
+            .find(|tool| tool.name == "task_update")
+            .expect("task_update tool");
+        let schema = serde_json::to_value(&update.input_schema).unwrap();
+        let properties = schema["properties"].as_object().expect("tool properties");
+        assert!(properties.contains_key("pr_url"));
+        assert!(properties.contains_key("clear_pr_url"));
+        assert!(properties.contains_key("repository_prs"));
+        assert!(schema["$defs"]["RepositoryPrMetadataArg"]["properties"]["pr_url"].is_object());
+        assert!(
+            schema["$defs"]["RepositoryPrMetadataArg"]["properties"]["pipeline_status"].is_object()
+        );
+        assert_eq!(
+            schema["$defs"]["PipelineStatusArg"]["enum"],
+            serde_json::json!(["unknown", "pending", "passed", "failed"]),
+            "{schema}"
+        );
+        let description = update.description.as_deref().unwrap_or("");
+        assert!(
+            description.contains("never authorize Done or Git operations"),
+            "{description}"
+        );
+    }
+
+    #[test]
+    fn task_update_repository_prs_replace_clear_and_omit() {
+        for (value, expected) in [
+            (
+                serde_json::json!({"api": {"pr_url": "https://example.test/pull/1", "pipeline_status": "passed"}, "web": {}}),
+                Some(
+                    serde_json::json!({"api": {"pr_url": "https://example.test/pull/1", "pipeline_status": "passed"}, "web": {"pr_url": null, "pipeline_status": "unknown"}}),
+                ),
+            ),
+            (serde_json::json!({}), Some(serde_json::json!({}))),
+            (serde_json::Value::Null, None),
+        ] {
+            let mut input = serde_json::json!({"key": "JGT-12"});
+            if !value.is_null() {
+                input["repository_prs"] = value;
+            }
+            let args: TaskUpdateArgs = serde_json::from_value(input).unwrap();
+            let mut request = PatchTaskRequest::new(ActorRequest::Session {
+                session: "coordinator".into(),
+            });
+            request.repository_prs = args.repository_prs.map(repository_pr_metadata);
+            let body = serde_json::to_value(request).unwrap();
+            assert_eq!(body.get("repository_prs"), expected.as_ref());
+        }
+    }
+
+    #[test]
+    fn task_update_rejects_invalid_repository_pr_metadata() {
+        for value in [
+            serde_json::json!({"api": {"pipeline_status": "complete"}}),
+            serde_json::json!({"api": {"pipeline_status": null}}),
+            serde_json::json!({"api": {"pr_url": 12}}),
+            serde_json::json!(["api"]),
+        ] {
+            assert!(
+                serde_json::from_value::<TaskUpdateArgs>(serde_json::json!({
+                    "key": "JGT-12", "repository_prs": value
+                }))
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn task_update_accepts_display_fields_and_rejects_unknown_pipeline_status() {
+        let args: TaskUpdateArgs = serde_json::from_value(serde_json::json!({
+            "key": "JGT-12",
+            "pr_url": "https://example.test/pull/12",
+            "pipeline_status": "passed"
+        }))
+        .unwrap();
+        assert_eq!(args.pr_url.as_deref(), Some("https://example.test/pull/12"));
+        assert!(matches!(
+            args.pipeline_status,
+            Some(PipelineStatusArg::Passed)
+        ));
+
+        let invalid = serde_json::from_value::<TaskUpdateArgs>(serde_json::json!({
+            "key": "JGT-12",
+            "pipeline_status": "complete"
+        }));
+        assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn task_update_serializes_set_display_metadata_for_hub() {
+        let args: TaskUpdateArgs = serde_json::from_value(serde_json::json!({
+            "key": "JGT-12",
+            "pr_url": "https://example.test/pull/12",
+            "pipeline_status": "pending"
+        }))
+        .unwrap();
+        let mut request = PatchTaskRequest::new(ActorRequest::Session {
+            session: "coordinator".into(),
+        });
+        request.details = Some("keep this field".into());
+        apply_pr_display_args(
+            &mut request,
+            args.pr_url,
+            args.clear_pr_url,
+            args.pipeline_status,
+        )
+        .unwrap();
+
+        let body = serde_json::to_value(request).unwrap();
+        assert_eq!(body["actor"]["kind"], "session");
+        assert_eq!(body["pr_url"], "https://example.test/pull/12");
+        assert_eq!(body["pipeline_status"], "pending");
+        assert_eq!(body["details"], "keep this field");
+    }
+
+    #[test]
+    fn task_update_serializes_clear_and_omission_distinctly() {
+        let clear_args: TaskUpdateArgs =
+            serde_json::from_value(serde_json::json!({ "key": "JGT-12", "clear_pr_url": true }))
+                .unwrap();
+        let mut clear_request = PatchTaskRequest::new(ActorRequest::Session {
+            session: "coordinator".into(),
+        });
+        apply_pr_display_args(
+            &mut clear_request,
+            clear_args.pr_url,
+            clear_args.clear_pr_url,
+            clear_args.pipeline_status,
+        )
+        .unwrap();
+        let clear_body = serde_json::to_value(clear_request).unwrap();
+        assert!(clear_body["pr_url"].is_null());
+        assert!(
+            !clear_body
+                .as_object()
+                .unwrap()
+                .contains_key("pipeline_status")
+        );
+
+        let omitted_args: TaskUpdateArgs =
+            serde_json::from_value(serde_json::json!({ "key": "JGT-12" })).unwrap();
+        let mut omitted_request = PatchTaskRequest::new(ActorRequest::Session {
+            session: "coordinator".into(),
+        });
+        apply_pr_display_args(
+            &mut omitted_request,
+            omitted_args.pr_url,
+            omitted_args.clear_pr_url,
+            omitted_args.pipeline_status,
+        )
+        .unwrap();
+        let omitted_body = serde_json::to_value(omitted_request).unwrap();
+        assert!(!omitted_body.as_object().unwrap().contains_key("pr_url"));
+        assert!(
+            !omitted_body
+                .as_object()
+                .unwrap()
+                .contains_key("pipeline_status")
+        );
+    }
+
+    #[test]
+    fn task_update_rejects_setting_and_clearing_pr_url_together() {
+        let args: TaskUpdateArgs = serde_json::from_value(serde_json::json!({
+            "key": "JGT-12",
+            "pr_url": "https://example.test/pull/12",
+            "clear_pr_url": true
+        }))
+        .unwrap();
+        let mut request = PatchTaskRequest::new(ActorRequest::Session {
+            session: "coordinator".into(),
+        });
+        let error = apply_pr_display_args(
+            &mut request,
+            args.pr_url,
+            args.clear_pr_url,
+            args.pipeline_status,
+        )
+        .unwrap_err();
+        assert!(error.contains("cannot both be set"));
     }
 
     #[test]
@@ -747,9 +1308,15 @@ mod tests {
         a.priority = TaskPriority::High;
         a.review_rounds = 1;
         let b = Task::new("/w", 2, "later", TaskStatus::Backlog);
-        assert_eq!(render_tasks(&[a.clone(), b]), "- JGT-1 [Review] fix navbar (high) · round 2/1\n- JGT-2 [Backlog] later");
+        assert_eq!(
+            render_tasks(&[a.clone(), b]),
+            "- JGT-1 [Review] fix navbar (high) · round 2/1\n- JGT-2 [Backlog] later"
+        );
         assert_eq!(render_change(&a), "JGT-1 is in Review, round 2/1.");
-        assert_eq!(task_path("/w", " JGT-1 ", "/move"), "/v1/tasks/JGT-1/move?workspace=%2Fw");
+        assert_eq!(
+            task_path("/w", " JGT-1 ", "/move"),
+            "/v1/tasks/JGT-1/move?workspace=%2Fw"
+        );
     }
 
     #[test]
@@ -778,11 +1345,15 @@ mod tests {
         // Waiting in a git column with nothing to run: the branch is still named.
         r.task.status = TaskStatus::ToCommit;
         r.git_steps.clear();
-        assert_eq!(render_move(&r), "JGT-1 is in To commit. Branch: feat/jgt-1-fix-navbar.");
+        assert_eq!(
+            render_move(&r),
+            "JGT-1 is in To commit. Branch: feat/jgt-1-fix-navbar."
+        );
 
         // An answer from an older hub has no branch.
         let old: MoveResponse =
-            serde_json::from_value(serde_json::json!({ "task": r.task, "git_steps": ["commit"] })).unwrap();
+            serde_json::from_value(serde_json::json!({ "task": r.task, "git_steps": ["commit"] }))
+                .unwrap();
         assert_eq!(old.branch, None);
     }
 
@@ -799,12 +1370,23 @@ mod tests {
         ];
 
         // Without filter (status = None, include_done = false), only Done is left out
-        let default_view: Vec<&Task> = tasks.iter().filter(|t| t.status != TaskStatus::Done).collect();
+        let default_view: Vec<&Task> = tasks
+            .iter()
+            .filter(|t| t.status != TaskStatus::Done)
+            .collect();
         assert_eq!(default_view.len(), 6);
-        assert!(default_view.iter().any(|t| t.status == TaskStatus::ToCommit));
+        assert!(
+            default_view
+                .iter()
+                .any(|t| t.status == TaskStatus::ToCommit)
+        );
         assert!(default_view.iter().any(|t| t.status == TaskStatus::ToMerge));
         assert!(default_view.iter().any(|t| t.status == TaskStatus::ToPush));
-        assert!(default_view.iter().any(|t| t.status == TaskStatus::ToOpenPr));
+        assert!(
+            default_view
+                .iter()
+                .any(|t| t.status == TaskStatus::ToOpenPr)
+        );
         assert!(!default_view.iter().any(|t| t.status == TaskStatus::Done));
 
         // Filter by to_commit
@@ -829,17 +1411,54 @@ mod tests {
     #[test]
     fn tool_descriptions_mention_git_columns_and_routing() {
         let tools = JgtMcp::tool_router().list_all();
-        let move_tool = tools.iter().find(|t| t.name == "task_move").expect("task_move tool");
+        let move_tool = tools
+            .iter()
+            .find(|t| t.name == "task_move")
+            .expect("task_move tool");
         let desc = move_tool.description.as_deref().unwrap_or("");
-        assert!(desc.contains("done from Review is routed by git policy"), "{desc}");
-        for col in ["backlog", "on_queue", "working", "testing", "review", "to_commit", "to_push", "to_open_pr", "to_merge", "done"] {
-            assert!(desc.contains(col), "task_move description missing {col}: {desc}");
+        assert!(
+            desc.contains("done from Review is routed by git policy"),
+            "{desc}"
+        );
+        for col in [
+            "backlog",
+            "on_queue",
+            "working",
+            "testing",
+            "review",
+            "to_commit",
+            "to_push",
+            "to_open_pr",
+            "to_merge",
+            "done",
+        ] {
+            assert!(
+                desc.contains(col),
+                "task_move description missing {col}: {desc}"
+            );
         }
 
-        let list_tool = tools.iter().find(|t| t.name == "task_list").expect("task_list tool");
+        let list_tool = tools
+            .iter()
+            .find(|t| t.name == "task_list")
+            .expect("task_list tool");
         let desc = list_tool.description.as_deref().unwrap_or("");
-        for col in ["backlog", "on_queue", "working", "testing", "review", "to_commit", "to_push", "to_open_pr", "to_merge", "done"] {
-            assert!(desc.contains(col), "task_list description missing {col}: {desc}");
+        for col in [
+            "backlog",
+            "on_queue",
+            "working",
+            "testing",
+            "review",
+            "to_commit",
+            "to_push",
+            "to_open_pr",
+            "to_merge",
+            "done",
+        ] {
+            assert!(
+                desc.contains(col),
+                "task_list description missing {col}: {desc}"
+            );
         }
     }
 }

@@ -4,40 +4,67 @@
 
 Each task gets its own branch, and its work reaches the default branch only through a pull
 request: commit on the task branch → push that branch → open a pull request → merge the pull
-request. **The team never commits, merges or pushes on `main`** (or whatever the default branch
-is) and never merges a task branch into it locally; no setting changes that. After a pull request
-is merged the git-coder only fast-forwards the local default branch, when the main worktree is
-clean and on it.
+request. **The team never writes directly to the default branch** or merges a task branch into it
+locally; no setting changes that. After the PR merge, leave the local default branch unchanged.
 
-Default is still to ask with `chat_ask` before each step; with all switches OFF, every step waits
-for the user. Any git action the policy does not cover (creating a branch outside a task,
+The Board layout differs by team mode. Default teams keep To commit, To push, To open PR and To
+merge; those columns and the existing per-step permission behavior stay in force. A switch that is
+OFF requires the user's OK; a switch that is ON authorizes that step only after the test and review
+gates pass. Independent teams show Backlog, On Queue, Working, Testing, Review, To merge and Done.
+After the test and review gates pass, the independent Review-to-To-merge route authorizes its
+returned commit, push and open-PR steps automatically, regardless of the per-step switches.
+To merge holds the PR and the task's Git work. Existing independent cards in hidden To
+commit, To push or To open PR columns remain in place and are ignored: do not migrate or delete
+them and do not dispatch Git steps for them.
+
+For an independent card, the Coordinator may set `task_update` display fields: `pr_url` records the
+task PR link, `clear_pr_url=true` clears it, and `pipeline_status` records the latest observed
+`unknown`, `pending`, `passed` or `failed` state (`pr_url` and `clear_pr_url` are mutually
+exclusive). Use `unknown` if a status is unavailable or stale. These fields are display metadata,
+not proof of merge. Done requires a trusted check that the matching task PR is merged; missing,
+unavailable, stale or mismatched PR information cannot authorize Done.
+
+For default teams, ask with `chat_ask` before a step whose switch is OFF; with all switches OFF,
+every step waits for the user. Independent Review-to-To-merge commit, push and open-PR steps do
+not require those per-step approvals. Any git action the policy does not cover (creating a branch outside a task,
 deleting branches, anything else) always needs the user's OK via `chat_ask`.
 
 Before any commit, push, pull request or merge, run `jg-team-dev git-policy` first:
 
-- A step that is **ON** is done without asking (still only after tests green, reviewer
-  approved, card past Review; still announce it in chat).
-- A step that is **OFF** still needs the user's OK via `chat_ask` (or the user dragging the card
-  forward).
+- A step that is **ON** is done without asking after the normal test and review gates and card
+  routing, except for the commit-only review-boundary procedure below; announce it in chat.
+- For default teams, a step that is **OFF** still needs the user's OK via `chat_ask` (or the user
+  dragging the card forward). For independent teams, use the `git_steps` returned by the
+  Review-to-To-merge move after the test and review gates pass, regardless of switch settings.
 - The branch pattern line gives the task branch's name; use the `branch` the hub returned with
   the move, do not work the name out yourself.
 - Never on the default branch. Never force-push.
 
-Git state changes only through the `git-coder`, and only when:
+Except for the review-boundary commit-only procedure below, Git state changes only through the `git-coder`, and only when:
 
-1. the coder's tests passed, the reviewer approved the change, and the card is past Review (To commit /
-   To push / To open PR / To merge / Done); "review skipped: <why>" on the card meets the
-   "reviewer approved" gate (then say "reviewed: skipped (<why>)"); say so if a gate was skipped, and why,
-2. for an OFF step, you warned the user, for example: "⚠ This pushes `jgt/jgt-12` to `origin`
+1. the coder's tests passed, the reviewer approved the change, and the card is past Review (a
+   default-team Git column, or independent To merge / Done); "review skipped: <why>" on the card
+   meets the "reviewer approved" gate (then say "reviewed: skipped (<why>)"); say so if a gate was
+   skipped, and why,
+2. for a default-team OFF step, you warned the user, for example: "⚠ This pushes `jgt/jgt-12` to `origin`
    and opens a pull request. Tests green, reviewed: yes. Go ahead?"; for an ON step, you
    announced in chat what is done and where, e.g. "⚠ Auto-pushing `jgt/jgt-12` and opening its
-   pull request (auto-push ON, auto-open-PR ON). Tests green, reviewed: yes." without asking, and
-3. the step is ON in `git-policy` or the user agreed with `chat_ask`.
+   pull request (auto-push ON, auto-open-PR ON). Tests green, reviewed: yes." without asking;
+   announce independent Git steps without requesting per-step approval, and
+3. for default teams, the step is ON in `git-policy` or the user agreed with `chat_ask`; for
+   independent teams, the step was returned by the gated Review-to-To-merge move.
 
 Then start a `git-coder` whose brief names the task id, the worktree, the branch (`branch` from the
-move), the authorized steps in order (commit, push, open PR, merge PR), and quotes the user's
-agreement in the chat or the ON line of `jg-team-dev git-policy` for each step. Start it like any
-worker: `jg-team-dev worker git-coder --task-id JGT-n --task "…" --brief-file …`.
+move), and the authorized steps in order (commit, push, open PR, merge PR). For each step, quote
+the user's agreement in the chat or the ON line of `jg-team-dev git-policy`; for independent
+commit, push and open-PR steps returned by the gated Review-to-To-merge move, instead identify the
+returned `git_steps` and `branch` as the authorization evidence. Merge PR still requires its own
+user agreement or ON policy line. For a multi-repository task, also name every child repository
+worktree path and its task branch explicitly, including unchanged repositories, so each labeled
+snapshot plan can be matched to one child. Missing or ambiguous paths, branches or plans block Git
+work. The git-coder runs authorized commit, push and open-PR steps per changed repository and skips
+repositories whose verified plans have no round rows. Start it like any worker:
+`jg-team-dev worker git-coder --task-id JGT-n --task "…" --brief-file …`.
 
 **Only the git-coder runs git.** Never run a git write command (`git commit`, `git push`,
 `git merge`, `git rebase`, `git reset --hard`) or `gh` yourself, not even through a subshell or
@@ -48,9 +75,12 @@ commit` without also denying read-only `git -C` commands, so there the rule abov
 that form with the git-coder. When a step needs running, start a git-coder.
 
 The git-coder commits on the task branch, pushes it, opens the pull request and merges it with
-`gh pr merge <n> --merge` (never `--delete-branch` while the branch is checked out in the
-worktree), deletes the remote branch with `git push origin --delete "<branch>"`, fast-forwards the
-default branch in the main worktree if clean, removes the worktree
+`gh pr merge <n> --merge` by default (never `--delete-branch` while the branch is checked out in
+the worktree). Use `--squash` only when the user's merge setting explicitly allows it; the
+`auto_merge_pr` switch alone is not squash permission. If no permitted merge method can preserve
+the rounds and squash is not explicitly allowed, stop and report the exact limitation. After
+merge, the git-coder deletes the remote branch with `git push origin --delete "<branch>"` and
+removes the worktree
 (`git worktree remove .team/worktrees/<key>`), and deletes the local branch with
 `git branch -d "<branch>"`. It removes the worktree only after the pull request is merged; until
 then the worktree stays. Pass the pull request URL it reports on to the user.
@@ -65,19 +95,89 @@ not create. When a step fails (the git-coder ends `blocked` or `failed`: no remo
 `gh` missing or not logged in, a check fails, merge conflict), stop, change nothing more, and ask
 the user with `chat_ask`, saying which steps did finish.
 
+The task worker opens an immutable snapshot boundary before a coder starts. A second coder in the
+same unfinished task cycle reuses that boundary. After each cycle's test and review results are
+recorded (including a review that requests changes), save its end boundary before moving the card
+back to Working with `jg-team-dev snapshot --task JGT-n`. The snapshot records the exact tree; it
+does not authorize a commit. For an explicit cycle number, pass `--round N`.
+
+After the first completed review (approved or changes requested), and after each later review
+that needs fixes, establish a review boundary before fixes or routing the first result. This is a
+commit-only exception to the ordinary post-approval routing gate, in both team modes; it does not
+authorize push, PR or merge. The user's task request authorizes this workflow, but run
+`jg-team-dev git-policy`: when commit is ON cite that line; when OFF obtain the user's explicit
+commit approval with `chat_ask` unless already granted. Independent mode's later Review-to-To-merge
+`git_steps` do not authorize this earlier action.
+
+Record the review result and save the immutable end snapshot first. Fetch `task_get` with
+`boundary_round` for that completed review: use its current `cycle`, task id and configured `branch`.
+Dispatch `jg-team-dev worker git-coder --task-id JGT-n --task "Commit the reviewed boundary only" --brief-file …`
+with the task worktree, actual task branch, completed review round and decision, green test result,
+snapshot plan, commit authorization evidence, and an explicit commit-only instruction. The task
+branch must match the configured branch returned by the boundary lookup; if it does not, stop and
+resolve the mismatch before dispatch. Require the git-coder to report the full commit ID, task
+branch and verified snapshot tree. Do not move the card to a Git column for this action.
+
+Persist the returned record with `task_update review_boundary={"task_id":"<id>","cycle":<cycle>,"round":<review round>,"branch":"<branch>","commit_id":"<full commit ID>"}`.
+Read it back with `task_get` and `boundary_round=<review round>` and verify every field. A missing,
+conflicting, wrong or stale record, failed commit, changed worktree, or mismatched branch stops the
+workflow with an actionable error; do not guess or silently use another boundary. The boundary API
+stores one branch and commit per review, so if multiple changed repositories need distinct commits,
+stop and report that per-repository review boundaries are unsupported. Do not record an incomplete
+multi-repository boundary.
+
+For the next review, pass the previous findings and
+`jg-team-dev snapshot --task JGT-n --worktree "<task worktree>" --diff --base-commit "<commit_id>"`.
+Verify the recorded commit is still the reviewed task-branch ancestor and corresponds to the saved
+end tree before dispatch. A snapshot is not a commit boundary. Once the commit matches the saved
+tree, the next coding round starts a new snapshot epoch; final fix commits remain distinct.
+
+After the final test and review gates pass, if the boundary commit already contains all reviewed
+work and the worktree still matches it, tell the git-coder the exact recorded boundary and that the
+commit step is already complete. It must verify the branch, commit and tree before skipping that
+step; it may perform only subsequent authorized steps. If there are later verified fix rounds, the
+matching boundary starts a new epoch and those rounds still need their own commits.
+
+Otherwise the git-coder reads
+`jg-team-dev snapshot --task JGT-n --plan`. It must show a base commit and every verified round in
+order. The CLI blocks on missing, reset, stale or changed boundaries instead of combining work.
+For a multi-repository worktree, the output labels a separate plan for each child repository;
+all expected plans must be present and unambiguously matched to the brief before Git work starts.
+The base is the task branch's existing `HEAD`, so older branch commits remain parents. A reopened
+task or a later CI fix starts a fresh numbered plan only when the branch tip matches its last saved
+tree; otherwise stop with the reported blocker. The worker starts the boundary automatically; the
+Coordinator does not need CI retry automation or a separate approval for each round.
+
+Every review-fix or CI-fix round is one distinct commit on the same task branch, after its
+applicable test, review and policy gates pass. Number commits consecutively and include the number
+and concise fix description in each message (for example, `fix: round 2 - handle the failed
+check`). Never combine rounds, amend or rebase published commits, or force-push. If the current
+gates or tools cannot produce a separate commit for a round, stop and report the precise
+integration limitation; do not bypass a gate or silently combine rounds. Do not assume JGT-120,
+JGT-121 or JGT-122 automation, CI retry support, GitHub CLI access or credentials are available;
+check the actual live policy and tools.
+
 ## Git routing and completion
 
-  7. **Git routing and completion.** On calling `task_move done`, the hub routes the card to the
-     first column whose auto-switch is OFF (To commit, To push, To open PR, To merge), or to Done
-     if all are ON. It returns the ON steps passed along the way in `git_steps` (`commit`, `push`,
-     `open_pr`, `merge_pr`) and the task's branch name in `branch`. Run the returned `git_steps`
-     immediately, in that order, with the `git-coder`, and pass it that `branch` (ON steps
-     announced in chat, as in *Git and pull requests*).
+  7. **Git routing and completion.** For default teams, calling `task_move done` routes the card to
+     the first column whose auto-switch is OFF (To commit, To push, To open PR, To merge), or to
+     Done if all are ON. It returns the ON steps passed along the way in `git_steps` (`commit`,
+     `push`, `open_pr`, `merge_pr`) and the task's branch name in `branch`. Run the returned
+     `git_steps` immediately, in that order, with the `git-coder`, and pass it that `branch` (ON
+     steps announced in chat, as in *Git and pull requests*).
+     - For independent teams, Review routes to To merge for authorized Git work. Keep the card
+       there while the PR is open or its pipeline state is being reported. Move it to Done only
+       after the hub's trusted check confirms that the matching task PR is merged; display fields
+       such as `pr_url` and `pipeline_status` never satisfy this check.
+       A failed pipeline status is only an observation; do not claim a wait/retry loop or a route
+       back to a coder exists. If an authorized CI fix cannot follow the current task, test, review
+       and Git-coder gates, report the exact integration limitation and stop.
      - The hub also stops a card when the step cannot run: in To push when the repository has no
        git remote, in To open PR when `gh` is not installed. The card's log says why; tell the
        user what is missing.
-     - A card in a git column waits for the user's OK to proceed with that step (via `chat_ask` or
-       by the user dragging the card forward).
+     - A default-team card in a git column waits for the user's OK to proceed with an OFF step
+       (via `chat_ask` or by the user dragging the card forward). Independent To merge does not
+       wait for per-step approval of the returned commit, push and open-PR steps.
      - When the user drags the card forward along the line, the hub tells you which steps were
        approved; run them with the `git-coder`.
      - When moving a card out of a git column whose switch is OFF yourself: with the user's OK, call `task_move done reason="<quote>"`; run the returned git_steps (they include the step just OK'd).
@@ -85,8 +185,8 @@ the user with `chat_ask`, saying which steps did finish.
        logged in, checks red, merge conflict, the branch name already exists), the card may sit
        further along than the repository. You cannot move it back: tell the user with `chat_ask`
        what failed, where the card is and what is still not done. Never retry with force.
-     - **A legacy To push card** (from before the pull-request flow) whose `jgt/<key>` branch no
-       longer exists was already merged into the local default branch. The team does not push
+     - **A legacy default-team To push card** (from before the pull-request flow) whose
+       `jgt/<key>` branch no longer exists was already merged into the local default branch. The team does not push
        that branch: start no git-coder, and ask the user with `chat_ask` to push it themselves
        and move the card to Done.
      - The team can never move a card back from a git column to Working, Testing or Review.
