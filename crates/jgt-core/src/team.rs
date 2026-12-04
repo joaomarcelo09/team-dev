@@ -170,6 +170,9 @@ pub fn git_permission_settings(skill: &str) -> Option<String> {
 
 /// Where `settings.json`, `mcp.json` and `plugin/` for team sessions are written.
 pub fn files_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("JGT_TEAM_FILES_DIR") {
+        return PathBuf::from(path);
+    }
     files_dir_in(&paths::data_dir())
 }
 

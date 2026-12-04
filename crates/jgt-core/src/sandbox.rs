@@ -212,6 +212,13 @@ fn team_spec_with_paths(
         if let Some(dir) = program.canonicalize().ok().and_then(|path| path.parent().map(Path::to_path_buf)) {
             push_read_only_dir(&mut extra_read_only_mounts, &dir, &project);
         }
+        if let Ok(real) = program.canonicalize() {
+            if real.extension().is_some_and(|ext| ext == "js") {
+                if let Some(package) = real.parent().and_then(Path::parent) {
+                    push_read_only_dir(&mut extra_read_only_mounts, package, &project);
+                }
+            }
+        }
     }
     if extra_read_only_mounts.iter().any(|mount| exposes_hub(mount)) {
         return Err("a tool mount would expose the hub data directory".into());
@@ -507,6 +514,38 @@ fn wrap_plan_in_mode(
             .find(|(name, _)| name == key)
             .map(|(_, v)| v.as_str())
     };
+    // The Codex coordinator is a JG Team supervisor which locates Codex after entering
+    // the sandbox. Mount the host-resolved executable and its npm package, if any.
+    if plan.args.first().is_some_and(|arg| arg == "codex-coordinator") {
+        let codex = crate::launch::find_program("codex", config.commands.codex.as_deref())?;
+        spec.allowed_env.push(("JGT_CODEX_PROGRAM".into(), codex.as_os_str().to_os_string()));
+        if let Some(dir) = codex.parent() {
+            push_read_only_dir(&mut spec.extra_read_only_mounts, dir, &spec.project);
+            let path = spec.allowed_env.iter_mut().find(|(key, _)| key == "PATH").ok_or("sandbox PATH missing")?;
+            let mut dirs: Vec<_> = std::env::split_paths(&path.1).collect();
+            dirs.push(dir.to_path_buf());
+            path.1 = std::env::join_paths(dirs).map_err(|e| e.to_string())?;
+        }
+        if let Ok(real) = codex.canonicalize() {
+            if let Some(dir) = real.parent() {
+                let package = if real.extension().is_some_and(|ext| ext == "js") {
+                    dir.parent().unwrap_or(dir)
+                } else { dir };
+                push_read_only_dir(&mut spec.extra_read_only_mounts, package, &spec.project);
+            }
+        }
+        let data = data_dir.canonicalize().unwrap_or_else(|_| data_dir.to_path_buf());
+        let socket = paths::socket_path();
+        if spec.extra_read_only_mounts.iter().any(|mount| {
+            let source = mount.canonicalize().unwrap_or_else(|_| mount.clone());
+            data.starts_with(&source) || socket.starts_with(&source)
+                || source.starts_with(data.join("sandbox-tokens"))
+                || source.starts_with(data.join("sandbox-bearers"))
+        }) {
+            return Err("a tool mount would expose the hub data directory".into());
+        }
+    }
+    spec.allowed_env.push(("JGT_TEAM_FILES_DIR".into(), crate::team::files_dir_in(data_dir).into_os_string()));
     let token = if let Some(token) = setting(crate::sandbox_token::ENV) {
         let launch =
             crate::sandbox_token::launch(data_dir, token).ok_or("invalid worker launch")?;
@@ -1629,6 +1668,24 @@ exit 4
         let mut state_spec = spec(&temp.0);
         state_spec.session_state[0].1 = PathBuf::from(SANDBOX_HUB_SOCKET);
         assert!(wrap(&launch, &state_spec).is_err());
+    }
+
+    #[test]
+    fn npm_harness_mounts_its_package_with_platform_dependencies() {
+        use std::os::unix::fs::symlink;
+        let temp = TempDir::new();
+        let project = temp.0.join("project");
+        let home = temp.0.join("home");
+        let bin = temp.0.join("node/bin");
+        let package = temp.0.join("node/lib/codex");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        std::fs::write(package.join("bin/codex.js"), "").unwrap();
+        symlink(package.join("bin/codex.js"), bin.join("codex")).unwrap();
+        let spec = team_spec_with_paths(&Config::default(), &project, &home, &temp.0.join("data"), &bin.join("codex"), &bin.join("jgt"), true).unwrap().unwrap();
+        assert!(spec.extra_read_only_mounts.contains(&package));
     }
 
     #[test]

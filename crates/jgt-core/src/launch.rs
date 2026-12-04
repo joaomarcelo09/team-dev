@@ -456,7 +456,9 @@ fn spawn_wrapped(plan: &LaunchPlan, wrapped: crate::sandbox::SandboxCommand) -> 
     use std::os::unix::process::CommandExt;
 
     let mut cmd = Command::new(&wrapped.program);
-    cmd.args(&wrapped.args).stdin(Stdio::null());
+    // Background sessions must outlive the short-lived CLI that launches them.
+    // Bubblewrap's parent-death signal otherwise kills the coordinator immediately.
+    cmd.args(wrapped.args.iter().filter(|arg| plan.wait || *arg != "--die-with-parent")).stdin(Stdio::null());
     if let Some(dir) = &plan.cwd {
         cmd.current_dir(dir);
     }

@@ -250,7 +250,13 @@ impl Supervisor {
 pub async fn run(args: CodexCoordinatorArgs) -> Result<()> {
     let config = Config::load();
     let folder = args.folder.canonicalize().with_context(|| format!("{} does not exist", args.folder.display()))?;
-    let program = Codex.find(&config).map_err(anyhow::Error::msg)?;
+    let program = if jgt_core::sandbox_token::is_present() {
+        let path = std::env::var_os("JGT_CODEX_PROGRAM").map(PathBuf::from).context("sandbox has no host-selected Codex program")?;
+        if !path.is_file() { bail!("host-selected Codex program is unavailable inside the sandbox"); }
+        path
+    } else {
+        Codex.find(&config).map_err(anyhow::Error::msg)?
+    };
     let exe = jgt_core::launch::cli_exe().map_err(anyhow::Error::msg)?;
     let files = team::files_dir();
     let fresh = args.external_id.is_none();
@@ -258,9 +264,12 @@ pub async fn run(args: CodexCoordinatorArgs) -> Result<()> {
         Some(id) => id,
         None => crate::workers::new_uuid()?,
     };
-    let sup = Supervisor { client: HubClient::default(), config, folder, program, exe, external_id };
+    let mut sup = Supervisor { client: HubClient::default(), config, folder, program, exe, external_id };
 
     let mut session = sup.register(if fresh { "startup" } else { "resume" }).await?;
+    if jgt_core::sandbox_token::is_present() {
+        sup.config = sup.client.get("/v1/config").await.context("reading host coordinator settings")?;
+    }
     if session.is_retired() || session.status == SessionStatus::Ended {
         bail!("this Coordinator has ended; start a new one");
     }
