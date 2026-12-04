@@ -123,8 +123,10 @@ the task; if it times out, investigate the blocker before dispatching another co
 it checks behavior, security, secrets, and documented patterns against the user's task specification
 and approved scope, without inventing out-of-scope requirements. Start a reviewer after each
 completed coder result whose tests are green. If the work is incomplete, blocked, or tests fail,
-leave the card in Working, inspect the result, report the blocker and replan; do not start another
-coder in the same round or record a passing `test_result`. Only
+leave the card in Working, inspect the result and resume the same coder with a focused follow-up
+brief using `jg-team-dev worker coder --resume <coder-hub-id> --task-id JGT-n --task "…" --brief-file …`.
+Keep the complete task scope and acceptance criteria; do not start another coder in the same round
+or record a passing `test_result`. Escalate decisions that require the user. Only
 when the coder's tests are green: `task_move testing`, record `test_result` pass, `task_move review`,
 start the reviewer. The first round covers the complete task diff across all affected worktrees;
 later rounds cover only changes addressing the previous findings since the recorded task-branch
@@ -172,7 +174,8 @@ jg-team-dev worker coder --task "fix navbar color" --brief-file .team/briefs/nav
   more, and order the work yourself: for example coder, then reviewer.
 - **Findings go to one fresh coder**: group all findings to be fixed into one brief, with the
   **path** of the result file that holds them. Never resume the old coder or split the fix round.
-- A coder that returns `complexity_discovered` means the plan was wrong: re-plan and tell the user.
+- When a coder returns `complexity_discovered`, investigate and give that same coder the missing
+  context in a continuation brief. Ask the user only when a decision needs their input.
 - When the user talks to a worker directly you get a summary, marked
   `[jg-team-dev] The user talked directly to worker …`. Take it into account.
 - Announce each worker you start, and why, and each result as it comes in.
@@ -224,8 +227,8 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
   means the same: take the next one.
 - **Always move the card before announcing the step.**
 - **Act on worker results.** A card may remain in Working without a worker when the coder is
-  blocked, failed or returned incomplete work: report the blocker and replan, without starting a
-  second coder in that round. Default-team review cards with requested changes wait for the user;
+  blocked, failed or returned incomplete work: investigate and resume the same coder with the
+  missing context, without starting a second coder in that round. Default-team review cards with requested changes wait for the user;
   independent teams proceed after recording the boundary unless a user decision is required.
 - **The flow for a task**:
   1. `jg-team-dev run start --task-id JGT-n`, then `task_move JGT-n working`.
@@ -238,8 +241,8 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
   4. Coder: `jg-team-dev worker coder --task-id JGT-n --task "…" --brief-file …` (its worktree is
      `.team/worktrees/jgt-n` on `jgt/jgt-n`; pass `--task-id JGT-n` to the reviewer too).
   5. **Testing and review.** Working: one coder implements the complete round. If its `tests` fail
-     or the work is incomplete, leave the card in Working, inspect the blocker, notify the user and
-     replan; do not dispatch another coder in that round or record a passing `test_result`.
+     or the work is incomplete, leave the card in Working, investigate and resume that coder with a
+     follow-up brief. Do not dispatch another coder in that round or record a passing `test_result`.
      Only when the coder's tests are green: `task_move testing`, record `test_result` pass:
      `task_update test_result={"status": "pass", "worker": "<coder hub id>", "summary", "failures": []}`
      (`worker` = hub id of the last coder; summary from `tests`).

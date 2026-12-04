@@ -1469,6 +1469,23 @@ impl Hub {
             .filter(|name| !name.is_empty())
             .ok_or_else(|| HubError::BadRequest("the run folder has no id".into()))?
             .to_string();
+        let continuation = if let Some(worker_id) = &req.resume_worker {
+            if req.skill != "coder" || req.model.is_some() || req.effort.is_some() {
+                return Err(HubError::BadRequest("a continuation must keep the coder's original settings".into()));
+            }
+            let worker = self.session(worker_id)?;
+            if worker.external_id != req.session_id || worker.sandbox_project.as_deref() != project.to_str() {
+                return Err(HubError::Forbidden("coder identity does not match this project".into()));
+            }
+            let task_id = req.task_id.as_deref().ok_or_else(|| HubError::BadRequest("a continuation requires its task".into()))?;
+            let task = self.db.board(|b| b.task(task_id))?.ok_or_else(|| HubError::BadRequest("task not found".into()))?;
+            let record = jgt_core::coder_resume::load(&self.data_dir, &worker.external_id)
+                .map_err(|_| HubError::Forbidden("no host-owned continuation record for this coder".into()))?;
+            if !record.matches(parent, &worker, &task, &project, &cwd, &run_dir) {
+                return Err(HubError::Forbidden("coder continuation does not match the current task, round, run or worktree".into()));
+            }
+            Some(record)
+        } else { None };
         if let Some(name) = &req.worktree {
             jgt_core::team::check_worktree_name(name).map_err(HubError::BadRequest)?;
         }
@@ -1510,10 +1527,11 @@ impl Hub {
             cwd: &cwd,
             run_dir: &run_dir,
             task_id: req.task_id.as_deref(),
-            model: req.model.as_deref(),
-            effort: req.effort.as_deref(),
+            model: continuation.as_ref().map(|r| r.model.as_str()).or(req.model.as_deref()),
+            effort: continuation.as_ref().map(|r| r.effort.as_str()).or(req.effort.as_deref()),
         };
         let mut plan = jgt_core::launch::worker_run_plan(self.worker_cli()?, &spec, &self.data_dir);
+        if let Some(record) = &continuation { plan.args.extend(["--resume-thread".into(), record.thread.clone()]); }
         plan.args.extend([
             "--project-brief".to_string(),
             brief.to_string_lossy().into_owned(),
@@ -1575,14 +1593,14 @@ impl Hub {
             Some(&req.skill),
             Some(&req.parent),
             Some(&req.session_id),
-            false,
+            req.resume_worker.is_some(),
         )
         .map_err(|_| HubError::Internal(anyhow::anyhow!("could not issue worker launch")))?;
         let review_task = (req.skill == "reviewer")
             .then_some(req.task_id.as_deref())
             .flatten();
         let grant_file = jgt_core::sandbox_token::file(&self.data_dir, &token);
-        if let Err(error) = self.db.board(|b| {
+        let prior_launch = match self.db.board(|b| {
             if !b
                 .launch_session(&coordinator.id)?
                 .is_some_and(|s| s.id == req.parent && s.status.is_connected())
@@ -1591,11 +1609,17 @@ impl Hub {
                     "Coordinator launch is no longer active".into(),
                 ));
             }
-            b.reserve_worker(&launch, review_task, req.review_round)
+            if let Some(worker) = &req.resume_worker {
+                let record = jgt_core::coder_resume::load(&self.data_dir, &req.session_id)
+                    .map_err(|_| HubError::Forbidden("coder continuation record unavailable".into()))?;
+                b.reserve_coder_resume(&launch, worker, &record).map(Some)
+            } else {
+                b.reserve_worker(&launch, review_task, req.review_round).map(|()| None)
+            }
         }) {
-            let _ = std::fs::remove_file(grant_file);
-            return Err(error);
-        }
+            Ok(prior) => prior,
+            Err(error) => { let _ = std::fs::remove_file(grant_file); return Err(error); }
+        };
         plan.env
             .push((jgt_core::sandbox_token::WORKER_ENV.into(), token));
         let started = jgt_core::confined::write_private(&brief_copy, brief.as_bytes())
@@ -1605,10 +1629,12 @@ impl Hub {
             let _ = std::fs::remove_file(&brief_copy);
             let _ = std::fs::remove_file(grant_file);
             self.db.board::<_, rusqlite::Error>(|b| {
-                b.c.execute(
-                    "DELETE FROM sandbox_launches WHERE id=?1 AND session_id IS NULL",
-                    [&launch.id],
-                )
+                if let Some(prior) = &prior_launch {
+                    b.c.execute("DELETE FROM sandbox_launches WHERE id=?1 AND reported=1", [&launch.id])?;
+                    b.c.execute("UPDATE sandbox_launches SET retired=0 WHERE id=?1", [prior])
+                } else {
+                    b.c.execute("DELETE FROM sandbox_launches WHERE id=?1 AND session_id IS NULL", [&launch.id])
+                }
             })?;
             return Err(HubError::Internal(error));
         }

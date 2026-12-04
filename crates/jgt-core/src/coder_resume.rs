@@ -1,6 +1,6 @@
 //! Host-owned identity for continuing a coder in the same task and worktree.
 use serde::{Deserialize, Serialize};
-use std::{fs, io::{self, Write}, os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt}, path::{Component, Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}};
+use std::{fs, io::{self, Write}, os::fd::AsRawFd, os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt}, path::{Component, Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CoderResume {
@@ -15,6 +15,21 @@ pub struct CoderResume {
     pub model: String,
     pub effort: String,
     pub resumable: bool,
+}
+
+impl CoderResume {
+    /// Check the host-owned record against the live task and worker, never a sandbox's claims.
+    pub fn matches(&self, parent: &crate::Session, worker: &crate::Session, task: &crate::Task, project: &Path, worktree: &Path, run: &Path) -> bool {
+        self.resumable && self.worker == worker.external_id && self.coordinator == parent.id
+            && self.task == task.id && self.project == project && self.worktree == worktree
+            && self.run == run && self.round == task.snapshot_round()
+            && task.workspace == project.to_string_lossy() && task.status == crate::TaskStatus::Working
+            && !task.archived && task.run_id.as_deref() == run.file_name().and_then(|s| s.to_str())
+            && worker.role.as_deref() == Some("coder") && worker.parent_id.as_deref() == Some(&parent.id)
+            && worker.harness == crate::Harness::Codex && !worker.status.is_connected()
+            && worker.status != crate::SessionStatus::Ended
+            && worker.cwd.as_deref() == worktree.to_str()
+    }
 }
 
 fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid coder continuation") }
@@ -64,4 +79,61 @@ pub fn load(data: &Path, worker: &str) -> io::Result<CoderResume> {
     if value.worker != worker { return Err(invalid()); }
     validate(&value)?;
     Ok(value)
+}
+
+/// Hold this descriptor for the entire resumed turn to reject simultaneous host launches.
+pub fn lock(data: &Path, worker: &str) -> io::Result<fs::File> {
+    let path = directory(data)?.join(format!(".{}.lock", key(worker)?));
+    let file = fs::OpenOptions::new().read(true).write(true).create(true).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o7777 != 0o600 || meta.nlink() != 1 { return Err(invalid()); }
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 { return Err(io::Error::last_os_error()); }
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Session, Task, TaskStatus};
+
+    #[test]
+    fn only_one_turn_can_hold_a_worker_lock() {
+        let dir = std::env::temp_dir().join(format!("jgt-resume-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = lock(&dir, "worker").unwrap();
+        assert!(lock(&dir, "worker").is_err());
+        drop(first);
+        assert!(lock(&dir, "worker").is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn continuation_is_bound_to_the_worker_task_round_and_paths() {
+        let session = |id: &str, role: &str, parent: Option<&str>| -> Session {
+            serde_json::from_value(serde_json::json!({"id":id,"harness":"codex","external_id":id,
+                "cwd":"/project/.team/worktrees/jgt-1","status":"disconnected","listen":false,
+                "mirror":false,"archived":false,"awaiting_reply":false,"created_at":0,"updated_at":0,
+                "last_seen_at":0,"role":role,"parent_id":parent})).unwrap()
+        };
+        let parent = session("parent", "coordinator", None);
+        let worker = session("worker", "coder", Some("parent"));
+        let mut task = Task::new("/project", 1, "test", TaskStatus::Working);
+        task.run_id = Some("run".into());
+        let record = CoderResume { worker:"worker".into(), coordinator:"parent".into(), task:task.id.clone(),
+            project:"/project".into(), worktree:"/project/.team/worktrees/jgt-1".into(),
+            run:"/project/.team/runs/run".into(), round:1, thread:"thread".into(), model:"m".into(),
+            effort:"low".into(), resumable:true };
+        let matches = |r: &CoderResume, t: &Task| r.matches(&parent, &worker, t, &r.project, &r.worktree, &r.run);
+        assert!(matches(&record, &task));
+        task.review_rounds = 1;
+        assert!(!matches(&record, &task));
+        task.review_rounds = 0;
+        task.run_id = Some("other".into());
+        assert!(!matches(&record, &task));
+        task.run_id = Some("run".into());
+        let mut completed = record.clone(); completed.resumable = false;
+        assert!(!matches(&completed, &task));
+        assert!(!record.matches(&parent, &worker, &task, &record.project, Path::new("/project/other"), &record.run));
+    }
 }

@@ -181,6 +181,9 @@ pub struct WorkerStartRequest {
     pub parent: String,
     /// Our id for the worker: its Claude Code session id, the hub's `external_id`.
     pub session_id: String,
+    /// Hub identity of a completed coder whose conversation is being continued.
+    #[serde(default)]
+    pub resume_worker: Option<String>,
     /// coder, reviewer or git-coder.
     pub skill: String,
     /// Short task title, as `worker-run --task`.

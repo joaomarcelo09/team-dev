@@ -316,11 +316,22 @@ pub struct Finished<'a> {
 
 /// Saves a worker's result in `worker-results/` and records its end. Returns the result file.
 pub fn worker_finished_in(files: Files, run: &Path, f: &Finished) -> Result<PathBuf> {
-    let name = format!("{}-{}.md", f.skill, jgt_core::short_id(f.worker));
     let dir = run.join(RESULTS);
     let state = if f.ok { "finished" } else { "failed" };
     let text = format!("# {} · {} ({state})\n\n{}\n", f.skill, f.task.trim(), f.result.trim());
-    files.write(&dir.join(&name), text.as_bytes(), confined::WriteMode::Replace)?;
+    let mut name = String::new();
+    for attempt in 1..=1000 {
+        name = if attempt == 1 {
+            format!("{}-{}.md", f.skill, jgt_core::short_id(f.worker))
+        } else {
+            format!("{}-{}-{attempt}.md", f.skill, jgt_core::short_id(f.worker))
+        };
+        match files.write(&dir.join(&name), text.as_bytes(), confined::WriteMode::CreateNew) {
+            Ok(()) => break,
+            Err(e) if e.chain().any(|cause| cause.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists)) && attempt < 1000 => continue,
+            Err(e) => return Err(e),
+        }
+    }
     append_in(
         files,
         run,
@@ -518,6 +529,21 @@ mod tests {
         assert_eq!(slug("Fix the navbar color!"), "fix-the-navbar-color");
         assert_eq!(slug("  ---  "), "run");
         assert!(slug(&"a".repeat(100)).len() <= 40);
+    }
+
+    #[test]
+    fn resumed_worker_keeps_each_result() {
+        let dir = project("resume-results");
+        let run = create(&dir, "Fix", "brief", "coord-1").unwrap();
+        let first = Finished { worker: "worker-12345678", skill: "coder", task: "fix", ok: false,
+            secs: 1, cost_usd: None, result: "first attempt", harness: Harness::Codex,
+            model: "m", effort: "low", tokens: (None, None) };
+        let second = Finished { result: "second attempt", ok: true, ..first };
+        let first_path = worker_finished_in(Files::Direct, &run.dir, &first).unwrap();
+        let second_path = worker_finished_in(Files::Direct, &run.dir, &second).unwrap();
+        assert_ne!(first_path, second_path);
+        assert!(std::fs::read_to_string(first_path).unwrap().contains("first attempt"));
+        assert!(std::fs::read_to_string(second_path).unwrap().contains("second attempt"));
     }
 
     #[test]

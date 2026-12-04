@@ -31,6 +31,9 @@ use std::{
 pub struct WorkerArgs {
     /// coder, reviewer or git-coder.
     pub skill: String,
+    /// Continue this completed coder's existing conversation within the same task round.
+    #[arg(long)]
+    pub resume: Option<String>,
     /// Short task title, shown as the worker's chat title (`<skill> · <task>`).
     #[arg(long)]
     pub task: String,
@@ -172,7 +175,7 @@ fn harness_ready(config: &Config, harness: Harness) -> std::result::Result<(), S
 fn task_worktree(args: &WorkerArgs, task: Option<&Task>) -> Option<String> {
     match (&args.worktree, task) {
         (Some(name), _) => Some(name.clone()),
-        (None, Some(t)) if args.cwd.is_none() && !args.main_worktree => Some(t.key.to_lowercase()),
+        (None, Some(t)) if args.cwd.is_none() && !args.main_worktree => Some(t.worktree.clone().unwrap_or_else(|| t.key.to_lowercase())),
         _ => None,
     }
 }
@@ -301,6 +304,10 @@ pub async fn start(args: WorkerArgs) -> Result<()> {
             args.skill,
             WORKER_SKILLS.join(", ")
         );
+    }
+    if args.resume.is_some() {
+        anyhow::ensure!(args.skill == "coder" && args.task_id.is_some(), "--resume requires a coder and --task-id");
+        anyhow::ensure!(args.cwd.is_none() && args.worktree.is_none() && !args.main_worktree && args.run.is_none() && args.model.is_none() && args.effort.is_none(), "a resumed coder keeps its original worktree, run, model and effort");
     }
     let brief = read_brief(&args)?;
     if let Some(e) = args
@@ -453,12 +460,17 @@ async fn prepare_worker_start(
             )?,
         },
     };
+    let id = if let Some(worker_id) = &args.resume {
+        let worker: Session = client.get(&format!("/v1/sessions/{worker_id}")).await?;
+        anyhow::ensure!(worker.role.as_deref() == Some("coder") && worker.parent_id.as_deref() == Some(&parent.id) && worker.harness == Harness::Codex && !worker.status.is_connected(), "the selected worker is not a finished Codex coder of this Coordinator");
+        worker.external_id
+    } else { new_uuid()? };
     Ok(PreparedWorker {
         task,
         worktree_name,
         cwd,
         run,
-        id: new_uuid()?,
+        id,
     })
 }
 
@@ -563,12 +575,13 @@ async fn request_worker_start(
     let project = sandbox_project(parent)?;
     let briefs = prepared.run.dir.join("briefs");
     std::fs::create_dir_all(&briefs)?;
-    let brief_file = briefs.join(format!("{}.md", prepared.id));
+    let brief_file = briefs.join(format!("{}.md", if args.resume.is_some() { new_uuid()? } else { prepared.id.clone() }));
     std::fs::write(&brief_file, brief)?;
     let request = WorkerStartRequest {
         token: token.to_string(),
         parent: parent.id.clone(),
         session_id: prepared.id.clone(),
+        resume_worker: args.resume.clone(),
         skill: args.skill.clone(),
         task: args.task.clone(),
         brief_file: project_relative(&project, &brief_file),
@@ -607,9 +620,17 @@ async fn start_on_host(
     parent: Session,
 ) -> Result<()> {
     let prepared = prepare_worker_start(client, &args, &brief, &parent).await?;
+    let continuation = if let Some(worker_id) = &args.resume {
+        let worker: Session = client.get(&format!("/v1/sessions/{worker_id}")).await?;
+        let task = prepared.task.as_ref().context("a continuation needs its task")?;
+        let record = jgt_core::coder_resume::load(&paths::data_dir(), &worker.external_id)
+            .context("no host-owned continuation record for this coder")?;
+        anyhow::ensure!(record.matches(&parent, &worker, task, &sandbox_project(&parent)?, &prepared.cwd.canonicalize()?, &prepared.run.dir.canonicalize()?), "the coder continuation does not match the current task, round, run or worktree");
+        Some(record)
+    } else { None };
     let briefs = paths::data_dir().join("briefs");
     std::fs::create_dir_all(&briefs)?;
-    let brief_file = briefs.join(format!("{}.md", prepared.id));
+    let brief_file = briefs.join(format!("{}.md", if args.resume.is_some() { new_uuid()? } else { prepared.id.clone() }));
     std::fs::write(&brief_file, &brief)?;
     let spec = jgt_core::launch::WorkerRunSpec {
         skill: &args.skill,
@@ -620,11 +641,12 @@ async fn start_on_host(
         cwd: &prepared.cwd,
         run_dir: &prepared.run.dir,
         task_id: prepared.task.as_ref().map(|t| t.id.as_str()),
-        model: args.model.as_deref(),
-        effort: args.effort.as_deref(),
+        model: continuation.as_ref().map(|r| r.model.as_str()).or(args.model.as_deref()),
+        effort: continuation.as_ref().map(|r| r.effort.as_str()).or(args.effort.as_deref()),
     };
-    let plan =
+    let mut plan =
         jgt_core::launch::worker_run_plan(std::env::current_exe()?, &spec, &paths::data_dir());
+    if let Some(record) = &continuation { plan.args.extend(["--resume-thread".into(), record.thread.clone()]); }
     jgt_core::launch::spawn(&plan).map_err(anyhow::Error::msg)?;
     announce_worker_started(client, &parent, &prepared, &args.skill, &args.task).await?;
     println!(
@@ -1148,6 +1170,10 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
     let client = HubClient::default();
     let title = team::worker_title(&args.skill, &args.task);
     let started = Instant::now();
+    let _continuation_lock = if args.resume_thread.is_some() {
+        Some(jgt_core::coder_resume::lock(&paths::data_dir(), &args.session_id)
+            .context("this coder is already being resumed")?)
+    } else { None };
     // Never hang: any failure to start reaches the Coordinator at once.
     let Started {
         settings,
@@ -1180,8 +1206,8 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
     } else {
         register(&client, &args, &settings, &title, child.id(), token).await
     };
-    if scoped_reviewer && !adapter.caps().registers_itself && registered.is_none() {
-        anyhow::bail!("reviewer registration was refused");
+    if (scoped_reviewer || args.resume_thread.is_some()) && !adapter.caps().registers_itself && registered.is_none() {
+        anyhow::bail!("worker registration was refused");
     }
     // Its chat header and Team row show what it runs on (H7).
     tokio::spawn(record_settings(
@@ -1876,6 +1902,7 @@ mod tests {
         .unwrap();
         let args = WorkerArgs {
             skill: "reviewer".into(),
+            resume: None,
             task: "review it".into(),
             brief_file: None,
             cwd: Some(project.clone()),
@@ -1989,6 +2016,7 @@ mod tests {
     fn brief_must_not_be_empty() {
         let args = WorkerArgs {
             skill: "coder".into(),
+            resume: None,
             task: "t".into(),
             brief_file: None,
             cwd: None,
@@ -2008,6 +2036,7 @@ mod tests {
     fn worker_worktree_defaults_to_the_task_key() {
         let mut args = WorkerArgs {
             skill: "coder".into(),
+            resume: None,
             task: "t".into(),
             brief_file: None,
             cwd: None,
@@ -2022,6 +2051,9 @@ mod tests {
         };
         let task = Task::new("/w", 12, "fix navbar", jgt_core::TaskStatus::Working);
         assert_eq!(task_worktree(&args, Some(&task)).as_deref(), Some("jgt-12"));
+        let mut existing = task.clone();
+        existing.worktree = Some("custom-branch".into());
+        assert_eq!(task_worktree(&args, Some(&existing)).as_deref(), Some("custom-branch"));
         assert!(worktree::check_name("jgt-12").is_ok());
         assert_eq!(task_worktree(&args, None), None, "no task, no default");
         args.worktree = Some("shared".into());
@@ -2038,6 +2070,7 @@ mod tests {
     fn a_git_coder_starts_in_its_tasks_worktree_on_its_own_settings() {
         let args = WorkerArgs {
             skill: "git-coder".into(),
+            resume: None,
             task: "push it".into(),
             brief_file: None,
             cwd: None,

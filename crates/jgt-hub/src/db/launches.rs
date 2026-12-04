@@ -178,6 +178,27 @@ impl Board<'_> {
         Ok(())
     }
 
+    /// Atomically reserve a replacement grant for an existing finished coder.
+    pub fn reserve_coder_resume(&self, launch: &Launch, worker_id: &str, record: &jgt_core::coder_resume::CoderResume) -> HubResult<String> {
+        let denied = || HubError::Conflict("coder continuation is no longer available".into());
+        let lookup = |id: &str| self.c.query_row(&format!("SELECT {SESSION_COLUMNS} FROM sessions s WHERE s.id=?1"), [id], session_from_row).optional();
+        let worker = lookup(worker_id)?.ok_or_else(denied)?;
+        let parent = lookup(&record.coordinator)?.ok_or_else(denied)?;
+        let task = self.task(&record.task)?.ok_or_else(denied)?;
+        if !parent.status.is_connected() || !self.current_parent(Some(&parent.id), launch.project.to_str())?
+            || !record.matches(&parent, &worker, &task, &launch.project, &record.worktree, &record.run)
+            || launch.external_id.as_deref() != Some(worker.external_id.as_str()) {
+            return Err(denied());
+        }
+        let old: String = self.c.query_row(
+            "SELECT id FROM sandbox_launches WHERE session_id=?1 AND retired=0 AND reported=0",
+            [worker_id], |row| row.get(0)).optional()?.ok_or_else(denied)?;
+        self.c.execute("UPDATE sandbox_launches SET retired=1 WHERE id=?1", [&old])?;
+        self.c.execute("INSERT INTO sandbox_launches(id,external_id,session_id,reported) VALUES(?1,?2,?3,1)",
+            params![launch.id, worker.external_id, worker_id])?;
+        Ok(old)
+    }
+
     pub fn record_review_launch(&self, task: &jgt_core::Task, worker: &Session) -> HubResult<()> {
         if task.archived
             || task.review_result.is_some()
