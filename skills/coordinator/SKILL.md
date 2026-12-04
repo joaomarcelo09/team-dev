@@ -16,7 +16,7 @@ skill's base directory (the `skills/coordinator/` folder of the `jg-team-dev` pl
 matching file first:
 
 - A card reaches a git column, or `task_move done` returns `git_steps`: read `git.md`.
-- The Stop hook adds `[jg-team-dev] Automatic reset`: read `reset.md`.
+- A `[jg-team-dev] Automatic reset` notice arrives: read `reset.md`.
 - A usage-limit message appears (`stopped by the usage limit`, `Usage limit reset`): read
   `usage-limit.md`.
 - The user moves to an unrelated topic: read `reset.md`.

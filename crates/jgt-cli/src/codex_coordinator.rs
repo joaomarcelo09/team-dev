@@ -18,10 +18,12 @@
 //! with `chat_inbox`). The thread id is kept in `<folder>/.team/codex/threads/<external id>`,
 //! which the team sandbox can write too.
 
+use crate::auto_reset;
 use anyhow::{Context, Result, bail};
 use jgt_core::{
     COORDINATOR, Harness, HubClient, Message, Session, SessionStatus,
-    api::{EndRequest, MessagesResponse, PatchSessionRequest, RegisterRequest, StateRequest},
+    api::{EndRequest, MessagesResponse, PatchSessionRequest, RegisterRequest, SessionsResponse, StateRequest, TasksResponse},
+    client::encode_query,
     config::Config,
     format_for_agent,
     harness::{Codex, HarnessAdapter, codex::coordinator_turn_args, skill_text},
@@ -53,6 +55,10 @@ pub struct CodexCoordinatorArgs {
 /// Where the Codex thread of a Coordinator is kept, by its hub `external_id`.
 fn thread_file(folder: &Path, external_id: &str) -> PathBuf {
     folder.join(".team").join("codex").join("threads").join(external_id)
+}
+
+fn reset_marker(folder: &Path, session_id: &str) -> PathBuf {
+    folder.join(".team").join("codex").join("reset-notice").join(session_id)
 }
 
 fn read_thread(folder: &Path, external_id: &str) -> Option<String> {
@@ -109,6 +115,32 @@ fn wake_prompt(note: Option<&str>, messages: &[Message]) -> String {
         }
         None => body,
     }
+}
+
+fn reset_prompt(notice: Option<String>, messages: &[Message]) -> Option<String> {
+    notice.map(|notice| {
+        let body = format_for_agent(messages);
+        if body.is_empty() { notice } else { format!("{notice}\n\n{body}") }
+    })
+}
+
+fn pending_wake_prompt(wake: String, pending: Option<auto_reset::Notice>) -> String {
+    match pending {
+        Some(auto_reset::Notice::Blocked) => format!(
+            "[jg-team-dev] A reset is still pending. Finish existing work and outstanding decisions; do not start a new card.\n\n{wake}"
+        ),
+        Some(auto_reset::Notice::Safe) => format!(
+            "[jg-team-dev] A reset is still pending at the safe point. Complete the previously requested handover and reset before starting a new card.\n\n{wake}"
+        ),
+        None => wake,
+    }
+}
+
+fn reset_transition(tokens: Option<u64>, limit: Option<u64>, previous: Option<auto_reset::Notice>, blocked: bool) -> Option<auto_reset::Notice> {
+    let limit = limit.filter(|limit| *limit > 0)?;
+    if auto_reset::over_limit(tokens, Some(limit)).is_none() && previous.is_none() { return None; }
+    let now = if blocked { auto_reset::Notice::Blocked } else { auto_reset::Notice::Safe };
+    auto_reset::should_notify(previous, now).then_some(now)
 }
 
 struct Supervisor {
@@ -224,6 +256,36 @@ impl Supervisor {
         let _: Result<Session, _> = self.client.patch(&format!("/v1/sessions/{}?source=agent", session.id), &req).await;
     }
 
+    /// Run after each completed turn, before waiting for another message. A notice immediately
+    /// starts another turn on the same thread, just as the Claude Stop hook does.
+    async fn reset_notice(&self, session: &Session, thread: &str) -> Option<String> {
+        let limit = self.config.team.for_skill(COORDINATOR, &self.folder).reset_window?;
+        if limit == 0 { return None; }
+        let home = std::env::var_os("CODEX_HOME").map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))?;
+        let marker = reset_marker(&self.folder, &session.id);
+        let previous = auto_reset::read_marker(&marker);
+        let measured = auto_reset::codex_context_tokens(&home.join("sessions"), thread);
+        if auto_reset::over_limit(measured, Some(limit)).is_none() && previous.is_none() {
+            return None;
+        }
+        let workspace = team::project_folder(self.folder.to_str()?);
+        let tasks: TasksResponse = self.client.get(&format!("/v1/tasks?workspace={}", encode_query(&workspace))).await.ok()?;
+        let sessions: SessionsResponse = self.client.get("/v1/sessions?archived=true").await.ok()?;
+        let blockers = auto_reset::safe_point_blockers(&session.id, &tasks.tasks, &sessions.sessions);
+        let now = reset_transition(measured, Some(limit), previous, !blockers.is_empty())?;
+        auto_reset::write_marker(&marker, now).ok()?;
+        let tokens = measured.unwrap_or(limit);
+        let notice = auto_reset::notice_text(tokens, limit, &blockers, &self.exe.display().to_string());
+        Some(if measured.is_none_or(|tokens| tokens < limit) {
+            notice.replacen(
+                &format!("your context is {tokens} tokens, past the reset limit of {limit}"),
+                &format!("a reset is pending after your context reached the limit of {limit} tokens"),
+                1,
+            )
+        } else { notice })
+    }
+
     async fn notify(&self, session: &Session, text: &str) {
         let req = jgt_core::api::AgentMessageRequest {
             kind: jgt_core::MessageKind::Notify,
@@ -279,6 +341,10 @@ pub async fn run(args: CodexCoordinatorArgs) -> Result<()> {
     } else {
         let messages = sup.take(&session).await?;
         let wake = wake_prompt(args.prompt.as_deref(), &messages);
+        let pending = sup.config.team.for_skill(COORDINATOR, &sup.folder).reset_window
+            .filter(|limit| *limit > 0)
+            .and_then(|_| auto_reset::read_marker(&reset_marker(&sup.folder, &session.id)));
+        let wake = pending_wake_prompt(wake, pending);
         match thread {
             Some(_) => wake,
             // Its first turn never got a thread (Codex failed before starting one): start over.
@@ -313,7 +379,17 @@ pub async fn run(args: CodexCoordinatorArgs) -> Result<()> {
             return Ok(());
         }
 
+        let notice = if outcome.ok {
+            match thread.as_deref() {
+                Some(thread) => sup.reset_notice(&session, thread).await,
+                None => None,
+            }
+        } else { None };
         let mut messages = sup.take(&session).await?;
+        if let Some(next) = reset_prompt(notice, &messages) {
+            prompt = next;
+            continue;
+        }
         if messages.is_empty() && session.listen {
             messages = sup.listen(&session).await?;
         }
@@ -357,5 +433,106 @@ mod tests {
     fn a_wake_prompt_without_messages_still_says_something() {
         assert!(wake_prompt(None, &[]).contains("back online"));
         assert_eq!(wake_prompt(Some("You were reconnected."), &[]), "You were reconnected.");
+    }
+
+    #[test]
+    fn reset_notice_starts_an_immediate_followup_turn() {
+        assert_eq!(reset_prompt(Some("reset at the safe point".into()), &[]).as_deref(), Some("reset at the safe point"));
+        assert_eq!(reset_prompt(None, &[]), None);
+        let message = Message {
+            id: 1, session_id: "s1".into(), direction: jgt_core::Direction::ToAgent,
+            kind: jgt_core::MessageKind::Text, body: "A decision arrived".into(), meta: serde_json::json!({}),
+            delivery: jgt_core::Delivery::Queued, created_at: 0, delivered_at: None, read_at: None, question: None,
+        };
+        let prompt = reset_prompt(Some("reset pending".into()), &[message]).unwrap();
+        assert!(prompt.contains("reset pending") && prompt.contains("A decision arrived"));
+    }
+
+    #[test]
+    fn turn_lifecycle_waits_for_blockers_then_notifies_once_at_the_safe_point() {
+        use auto_reset::Notice::{Blocked, Safe};
+        assert_eq!(reset_transition(Some(79_999), Some(80_000), None, false), None);
+        assert_eq!(reset_transition(Some(80_000), None, None, false), None);
+        assert_eq!(reset_transition(Some(80_000), Some(0), None, false), None);
+        assert_eq!(reset_transition(Some(80_000), Some(80_000), None, true), Some(Blocked));
+        assert_eq!(reset_transition(Some(90_000), Some(80_000), Some(Blocked), true), None);
+        assert_eq!(reset_transition(Some(50_000), Some(80_000), Some(Blocked), false), Some(Safe));
+        assert_eq!(reset_transition(None, Some(80_000), Some(Blocked), false), Some(Safe));
+        assert_eq!(reset_transition(Some(90_000), Some(80_000), Some(Safe), false), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn completed_codex_turn_resumes_for_reset_and_hands_over_to_a_fresh_session() {
+        use std::os::unix::fs::PermissionsExt;
+        use jgt_core::{Task, TaskStatus};
+        let root = std::env::temp_dir().join(format!("jgt-codex-reset-turn-{}", std::process::id()));
+        let files = root.join("files");
+        let skill = files.join("plugin/skills/coordinator");
+        let sessions = root.join("sessions/2026/12/04");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\nname: coordinator\n---\n\n# Coordinator\n").unwrap();
+        let program = root.join("codex");
+        std::fs::write(&program, r##"#!/bin/sh
+if [ "$1" = debug ]; then printf '{}\n'; exit; fi
+printf '%s\n' "$@" > turn-args
+printf '%s\n' '{"type":"thread.started","thread_id":"abcd-1234"}' '{"type":"item.completed","item":{"type":"agent_message","text":"Done"}}' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+"##).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sup = Supervisor {
+            client: HubClient::default(), config: Config::default(), folder: root.clone(), program,
+            exe: PathBuf::from("/bin/jg-team-dev"), external_id: "old-session".into(),
+        };
+        let first = sup.turn(None, "first turn").await.unwrap();
+        assert!(first.ok);
+        assert_eq!(first.conversation.as_deref(), Some("abcd-1234"));
+        std::fs::write(sessions.join("rollout-2026-12-04-abcd-1234.jsonl"),
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":80000}}}}"#).unwrap();
+        let tokens = auto_reset::codex_context_tokens(&root.join("sessions"), "abcd-1234");
+        let active = [Task::new("/w", 1, "active", TaskStatus::Working)];
+        let blockers = auto_reset::safe_point_blockers("old-session", &active, &[]);
+        let blocked = reset_transition(tokens, Some(80_000), None, !blockers.is_empty()).unwrap();
+        let marker = reset_marker(&sup.folder, "old-session");
+        auto_reset::write_marker(&marker, blocked).unwrap();
+        let notice = auto_reset::notice_text(tokens.unwrap(), 80_000, &blockers, "/bin/jg-team-dev");
+        assert!(notice.contains("Do not start a new card"));
+        let prompt = reset_prompt(Some(notice), &[]).unwrap();
+        let resumed = sup.turn(first.conversation.as_deref(), &prompt).await.unwrap();
+        assert!(resumed.ok);
+        let args = std::fs::read_to_string(root.join("turn-args")).unwrap();
+        assert!(args.contains("exec\nresume\n"));
+        assert!(args.contains("abcd-1234\n"));
+        // Recreate the supervisor as on reconnect; the pending state is in the project, not
+        // the sandbox runtime. A lower or unavailable measurement must not cancel the reset.
+        drop(sup);
+        let sup = Supervisor {
+            client: HubClient::default(), config: Config::default(), folder: root.clone(),
+            program: root.join("codex"), exe: PathBuf::from("/bin/jg-team-dev"), external_id: "old-session".into(),
+        };
+        let marker = reset_marker(&sup.folder, "old-session");
+        let previous = auto_reset::read_marker(&marker);
+        assert_eq!(previous, Some(auto_reset::Notice::Blocked));
+        assert_eq!(auto_reset::read_marker(&reset_marker(&sup.folder, "new-session")), None);
+        assert_eq!(reset_transition(Some(50_000), Some(80_000), previous, true), None);
+        let wake = pending_wake_prompt(wake_prompt(None, &[]), previous);
+        assert!(wake.contains("do not start a new card"));
+        let safe = reset_transition(None, Some(80_000), previous, false).unwrap();
+        assert_eq!(safe, auto_reset::Notice::Safe);
+        auto_reset::write_marker(&marker, safe).unwrap();
+        assert_eq!(reset_transition(tokens, Some(80_000), auto_reset::read_marker(&marker), false), None);
+        let notice = auto_reset::notice_text(tokens.unwrap(), 80_000, &[], "/bin/jg-team-dev");
+        for item in ["goal", "decisions", "Board state", "worktrees", "next queued work", "reset --summary"] {
+            assert!(notice.contains(item), "{item}");
+        }
+        let summary = Path::new(".team/tasks/task-handover.md");
+        let note = jgt_core::launch::handover_note(Some(summary));
+        let plan = jgt_core::launch::codex_coordinator_plan(PathBuf::from("/bin/jg-team-dev"), &root, None, Some(&note));
+        assert!(!plan.args.iter().any(|arg| arg == "--external-id"));
+        assert!(plan.args.contains(&note));
+        let fresh_prompt = first_prompt(&files, &sup.exe, Some(&note)).unwrap();
+        assert!(fresh_prompt.contains(".team/tasks/task-handover.md"));
+        assert!(fresh_prompt.contains("task_list"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
