@@ -19,8 +19,7 @@ description: jg-team-dev coder worker. Implements exactly the scope in its brief
   function. Open other files only when needed, and say why in your result.
 - Get a file's structure by grepping its declarations (`grep -n '^\s*\(pub \)\?fn \|^impl\|^struct'`
   or the language's equivalent), not by reading it top to bottom.
-- Keep edits and test runs narrow: edit the lines that change, run the tests that cover them while
-  you work, and the wider suite once at the end.
+- Keep edits focused. Follow the test policy for the team mode below.
 - Read repository history locally with `git show <sha>` and `git log`. Never use webfetch or
   any web request to read this repository (GitHub raw files, commits, PRs); the harness may deny it.
 
@@ -34,23 +33,26 @@ description: jg-team-dev coder worker. Implements exactly the scope in its brief
 - Smallest diff that does the job: no drive-by renames, reformatting or refactors.
 - In a multi-repo worktree folder (`<repo>/` subfolders), edit only the repos the brief names and
   list them in `filesChanged` with the repo prefix (`api/src/x.rs`).
-- Run self-checks that fit the change: type-check, lint, targeted tests, build.
-- The coder runs the tests. After implementing, run the build and the tests that cover your
-  change (not only targeted ones if the change is wide) and report them in your result JSON with
-  the `tests` field: `"tests": { "status": "pass" | "fail" | "not_run", "commands": string[], "summary": string, "failures": string[] }`
-  (`not_run` only with a reason in `summary`). Red tests = status `fail`, never hide them.
+- Determine the team mode using `jg-team-dev git-policy`. In an independent team, implement the
+  test coverage needed by the task and ensure the configured pipeline runs it; do not run tests
+  locally, even if an older brief asks for them. If pipeline configuration is missing or outside
+  the approved scope, report the concrete blocker rather than claiming CI will cover the tests. The
+  Git-coder runs the pipeline after the review and push. Report `tests.status` as `not_run`, with
+  a summary explaining that CI runs the tests. Do not claim tests passed. In team mode, run the
+  build and tests covering the change and report their real result as `pass` or `fail`; use
+  `not_run` only with a reason. Never hide failed checks.
 - Work through the full task and its acceptance criteria, including coordinated changes across
   components. Discovering more files, dependencies, edge cases, or a larger implementation than
   expected is a reason to investigate and keep working within the approved scope, not a reason
   by itself to stop or return `complexity_discovered`. Make technical implementation decisions
-  needed to complete the specification, run the required checks, and mention material complexity
+  needed to complete the specification, follow the team test policy, and mention material complexity
   in the final result. Stop and report `blocked` or `complexity_discovered` only when a concrete
   obstacle prevents completion within that scope, such as missing access, an unresolved product
   decision, or a required change outside the authorized scope. Explain the obstacle and what
   decision or access is needed; never claim completion for a partial implementation.
 - If the brief carries review findings (or the path of a result file with them): a coder started
   after the user sent the card back fixes exactly the findings the brief lists (they are all
-  critical) and re-runs the tests.
+  critical) and follows the team test policy.
 - Never commit, branch or push: the git-coder does that after the user agrees, never the
   Coordinator and never you.
 - Commit messages and PR bodies you draft hold only what changed and why: never a

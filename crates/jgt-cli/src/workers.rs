@@ -676,6 +676,13 @@ fn final_json(result: &str) -> Option<Value> {
     serde_json::from_str(body[..end].trim()).ok()
 }
 
+fn coder_completed(result: &str, independent: bool) -> bool {
+    let value = final_json(result);
+    let tests = value.as_ref().and_then(|v| v.pointer("/tests/status")).and_then(Value::as_str);
+    value.as_ref().and_then(|v| v.get("status")).and_then(Value::as_str) == Some("completed")
+        && if independent { matches!(tests, Some("not_run" | "pass")) } else { tests == Some("pass") }
+}
+
 fn clip(text: &str, max: usize) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.chars().count() <= max {
@@ -1297,9 +1304,8 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
                 let project = PathBuf::from(&task.workspace).canonicalize()?;
                 let worktree = args.cwd.canonicalize()?;
                 let run = args.run_dir.canonicalize()?;
-                let result_json = final_json(&result);
-                let completed = result_json.as_ref().and_then(|v| v.get("status")).and_then(Value::as_str) == Some("completed")
-                    && result_json.as_ref().and_then(|v| v.pointer("/tests/status")).and_then(Value::as_str) == Some("pass");
+                let independent = forced_project().is_some() || sandbox::is_independent(&args.cwd);
+                let completed = coder_completed(&result, independent);
                 let record = jgt_core::coder_resume::CoderResume {
                     worker: args.session_id.clone(), coordinator: args.parent.clone(), task: task.id.clone(),
                     project, worktree, run, round: task.snapshot_round(), thread: thread.to_string(),
@@ -1619,6 +1625,17 @@ mod tests {
                 && text.ends_with("Full result: in the worker's chat."),
             "{text}"
         );
+    }
+
+    #[test]
+    fn independent_completion_does_not_require_a_local_test_pass() {
+        let not_run = "```json\n{\"status\":\"completed\",\"tests\":{\"status\":\"not_run\"}}\n```";
+        assert!(coder_completed(not_run, true));
+        assert!(!coder_completed(not_run, false));
+        let passed = "```json\n{\"status\":\"completed\",\"tests\":{\"status\":\"pass\"}}\n```";
+        assert!(coder_completed(passed, false));
+        let failed = "```json\n{\"status\":\"failed\",\"tests\":{\"status\":\"not_run\"}}\n```";
+        assert!(!coder_completed(failed, true));
     }
 
     #[test]

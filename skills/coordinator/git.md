@@ -10,8 +10,8 @@ locally; no setting changes that. After the PR merge, leave the local default br
 The Board layout differs by team mode. Default teams keep To commit, To push, To open PR and To
 merge; those columns and the existing per-step permission behavior stay in force. A switch that is
 OFF requires the user's OK; a switch that is ON authorizes that step only after the test and review
-gates pass. Independent teams show Backlog, On Queue, Working, Testing, Review, To merge and Done.
-After the test and review gates pass, the independent Review-to-To-merge route authorizes its
+gates pass. Independent teams show Backlog, On Queue, Working, Review, To merge and Done.
+After the review gate passes, the independent Review-to-To-merge route authorizes its
 returned commit, push and open-PR steps automatically, regardless of the per-step switches.
 To merge holds the PR and the task's Git work. Existing independent cards in hidden To
 commit, To push or To open PR columns remain in place and are ignored: do not migrate or delete
@@ -31,18 +31,18 @@ deleting branches, anything else) always needs the user's OK via `chat_ask`.
 
 Before any commit, push, pull request or merge, run `jg-team-dev git-policy` first:
 
-- A step that is **ON** is done without asking after the normal test and review gates and card
+- A step that is **ON** is done without asking after the review gate, the local test gate in team mode, and card
   routing, except for the commit-only review-boundary procedure below; announce it in chat.
 - For default teams, a step that is **OFF** still needs the user's OK via `chat_ask` (or the user
   dragging the card forward). For independent teams, use the `git_steps` returned by the
-  Review-to-To-merge move after the test and review gates pass, regardless of switch settings.
+  Review-to-To-merge move after the review gate passes, regardless of switch settings.
 - The branch pattern line gives the task branch's name; use the `branch` the hub returned with
   the move, do not work the name out yourself.
 - Never on the default branch. Never force-push.
 
 Except for the review-boundary commit-only procedure below, Git state changes only through the `git-coder`, and only when:
 
-1. the coder's tests passed, the reviewer approved the change, and the card is past Review (a
+1. the reviewer approved the change, the card is past Review, and local tests passed in team mode (a
    default-team Git column, or independent To merge / Done); "review skipped: <why>" on the card
    meets the "reviewer approved" gate (then say "reviewed: skipped (<why>)"); say so if a gate was
    skipped, and why,
@@ -96,7 +96,7 @@ not create. When a step fails (the git-coder ends `blocked` or `failed`: no remo
 the user with `chat_ask`, saying which steps did finish.
 
 The task worker opens an immutable snapshot boundary before a coder starts. A second coder in the
-same unfinished task cycle reuses that boundary. After each cycle's test and review results are
+same unfinished task cycle reuses that boundary. After each cycle's review and any team-mode test results are
 recorded (including a review that requests changes), save its end boundary before moving the card
 back to Working with `jg-team-dev snapshot --task JGT-n`. The snapshot records the exact tree; it
 does not authorize a commit. For an explicit cycle number, pass `--round N`.
@@ -112,7 +112,7 @@ commit approval with `chat_ask` unless already granted. Independent mode's later
 Record the review result and save the immutable end snapshot first. Fetch `task_get` with
 `boundary_round` for that completed review: use its current `cycle`, task id and configured `branch`.
 Dispatch `jg-team-dev worker git-coder --task-id JGT-n --task "Commit the reviewed boundary only" --brief-file …`
-with the task worktree, actual task branch, completed review round and decision, green test result,
+with the task worktree, actual task branch, completed review round and decision, green test result in team mode,
 snapshot plan, commit authorization evidence, and an explicit commit-only instruction. The task
 branch must match the configured branch returned by the boundary lookup; if it does not, stop and
 resolve the mismatch before dispatch. Require the git-coder to report the full commit ID, task
@@ -132,7 +132,7 @@ Verify the recorded commit is still the reviewed task-branch ancestor and corres
 end tree before dispatch. A snapshot is not a commit boundary. Once the commit matches the saved
 tree, the next coding round starts a new snapshot epoch; final fix commits remain distinct.
 
-After the final test and review gates pass, if the boundary commit already contains all reviewed
+After the final review gate and any team-mode local test gate pass, if the boundary commit already contains all reviewed
 work and the worktree still matches it, tell the git-coder the exact recorded boundary and that the
 commit step is already complete. It must verify the branch, commit and tree before skipping that
 step; it may perform only subsequent authorized steps. If there are later verified fix rounds, the
@@ -180,7 +180,7 @@ check the actual live policy and tools.
        not count as reviewer rounds. Unavailable or stale evidence blocks merge. A failed pipeline
        returns a safe report path; raw log excerpts may be unavailable. Move the task to Working
        with `reason: "ci failure: <reportPath>"`, start a fresh coder on the same task branch, run
-       tests and save the tested snapshot. Move Testing to Done to route back to To merge, then run
+       the fix and save its snapshot without local tests. Move Working to Done to route back to To merge, then run
        the returned commit/push steps and poll CI again. Do not start a reviewer to analyze the CI
        failure, and do not count it as a review round.
      - The hub also stops a card when the step cannot run: in To push when the repository has no

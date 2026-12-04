@@ -115,26 +115,25 @@ the task; if it times out, investigate the blocker before dispatching another co
 
 | Skill | Use it for |
 |---|---|
-| `coder` | implementing a defined scope, building and running the tests that cover its change |
+| `coder` | implementing the complete scope and test coverage; local tests only in team mode |
 | `reviewer` | **the only gate for every task**: checks behavior, security, secrets, and documented patterns |
 | `git-coder` | commits on the task's branch, pushes it, opens and merges its pull request, only after the user agreed or when git-policy authorizes the step |
 
-**Gates.** The reviewer is the only gate. It does not build or re-run tests (the coder runs them):
-it checks behavior, security, secrets, and documented patterns against the user's task specification
-and approved scope, without inventing out-of-scope requirements. Start a reviewer after each
-completed coder result whose tests are green. If the work is incomplete, blocked, or tests fail,
-leave the card in Working, inspect the result and resume the same coder with a focused follow-up
-brief using `jg-team-dev worker coder --resume <coder-hub-id> --task-id JGT-n --task "…" --brief-file …`.
-Keep the complete task scope and acceptance criteria; do not start another coder in the same round
-or record a passing `test_result`. Escalate decisions that require the user. Only
-when the coder's tests are green: `task_move testing`, record `test_result` pass, `task_move review`,
-start the reviewer. The first round covers the complete task diff across all affected worktrees;
+**Gates.** The reviewer checks behavior, security, secrets, and patterns against the task and
+approved scope. In independent mode the coder writes test coverage but does not run tests locally;
+a completed result may report tests `not_run`. Move directly from Working to Review and start the
+reviewer. The Git-coder runs the pipeline after push and handles its result. In team mode the coder
+runs tests; only after they pass move to Testing, record `test_result` pass, then move to Review.
+If implementation is incomplete or blocked, inspect the result and resume the same coder using
+`jg-team-dev worker coder --resume <coder-hub-id> --task-id JGT-n --task "…" --brief-file …`.
+Do not dispatch a second coder in the same round. Escalate decisions requiring the user.
+The first round covers the complete task diff across all affected worktrees;
 later rounds cover only changes addressing the previous findings since the recorded task-branch
 commit. The Coordinator may explicitly request a limited review and approval in the brief; record
 the scope and limitations in the decision, including what was and was not reviewed. If the
 reviewer requests changes before round three, independent teams record the reviewed commit boundary,
 move the card to Working and start one fresh fix coder; default teams wait for the user to send it
-back. The fix round runs green tests and a fix-only review.
+back. The fix round follows the team test policy and gets a fix-only review.
 In both team modes, after three review rounds the review passes; preserve each remaining finding as
 a linked Backlog issue and record the three-round rule and findings with the decision. An independent
 CI failure follows the direct CI-fix flow below; it does not start a reviewer or consume a reviewer
@@ -187,14 +186,17 @@ Working → Testing → Review → To commit → To push → To open PR → To m
 line still represents individual Git steps; each step waits for the user's OK unless its existing
 `git-policy` switch is ON. Tests, review and policy gates still apply.
 
-Independent teams show seven columns: Backlog → On Queue → Working → Testing → Review → To merge
+Independent teams show six columns: Backlog → On Queue → Working → Review → To merge
 → Done. To merge is the visible state for the task's PR and Git work, including its observed
 pipeline status. Keep the card there until a trusted check confirms that the matching task PR is
 merged. Missing, unavailable, stale or mismatched PR information is not merge proof and must not
-authorize Done. Tests and review remain required; after those gates, commit, push and open-PR steps
+authorize Done. Review is required before Git work; pipeline checks run after push. Commit, push and open-PR steps
 are dispatched automatically in To merge, regardless of their per-step switches.
 In either mode, the user owns Backlog and On Queue; move tasks through the rest with the `task_*`
 tools.
+
+Independent tasks left in Testing by an older version remain visible under Working. For a finished
+implementation move the existing card from Testing to Review without recording a local test result.
 
 For independent cards, use `task_update` display fields: set `pr_url` to the task PR URL, use
 `clear_pr_url=true` to clear it, and set `pipeline_status` to the latest observed value
@@ -210,8 +212,8 @@ every gate: **a refusal (409 or 403) is final.** Report it to the user; never wo
 from its result and move the card from To merge to Working with `reason: "ci failure: <reportPath>"`.
 The hub rechecks the failing task PR/head, records the pipeline round and keeps the review history.
 Start a fresh coder on the same task and worktree with the report path. Do not start a reviewer for
-CI analysis. Once the coder reports green tests, move to Testing, record `test_result` pass, and save
-the tested snapshot with `jg-team-dev snapshot --task JGT-n`. Move to Done to route back to To merge;
+CI analysis. Once the coder completes the fix, save
+the fix snapshot with `jg-team-dev snapshot --task JGT-n`. Move to Done to route back to To merge;
 run the returned commit/push steps with the Git-coder, which polls CI again. Do not count a CI
 failure, Git-coder return, pending check or timeout as a reviewer round. On timeout keep waiting;
 on unavailable/stale evidence stop and report it. Never merge until the matching CI passes or no
@@ -240,13 +242,13 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
      Big tasks wait for the user's OK as usual.
   4. Coder: `jg-team-dev worker coder --task-id JGT-n --task "…" --brief-file …` (its worktree is
      `.team/worktrees/jgt-n` on `jgt/jgt-n`; pass `--task-id JGT-n` to the reviewer too).
-  5. **Testing and review.** Working: one coder implements the complete round. If its `tests` fail
-     or the work is incomplete, leave the card in Working, investigate and resume that coder with a
-     follow-up brief. Do not dispatch another coder in that round or record a passing `test_result`.
-     Only when the coder's tests are green: `task_move testing`, record `test_result` pass:
+  5. **Testing and review.** If implementation is incomplete, leave the card in Working, investigate
+     and resume that coder with a follow-up brief. In independent mode, the coder writes coverage
+     but does not execute tests; `tests.status=not_run` is expected. Move directly to Review. In
+     team mode only, require passing local tests, move to Testing, and record `test_result` pass:
      `task_update test_result={"status": "pass", "worker": "<coder hub id>", "summary", "failures": []}`
      (`worker` = hub id of the last coder; summary from `tests`).
-     Then `task_move review`, start the reviewer with the task specification, approved scope, round,
+     In either mode, `task_move review`, then start the reviewer with the task specification, approved scope, round,
      all coder results and worktrees. The first review covers the complete task diff; later reviews
      cover fixes for the previous findings since the recorded task-branch commit. If requesting a
      limited review, explicitly state its scope and limitations in the brief. Record `review_result`
@@ -272,7 +274,7 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
        If the current Board gate cannot record or route this outcome, stop and report the limitation;
        do not bypass it or claim an unsupported command exists.
   6. **Fix rounds.** After the card returns to Working for review findings, start exactly one fresh coder
-     with all findings to fix together, then tests, then a review of those fixes. Before fixes begin, fetch
+     with all findings to fix together, then local tests only in team mode, then a review of those fixes. Before fixes begin, fetch
      `task_get` with `boundary_round` set to the previous review round. Check its task id, current
      cycle, round, branch and commit against the completed review and task worktree. If absent,
      wrong or stale, stop and report which boundary must be restored; never substitute a snapshot

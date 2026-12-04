@@ -15,7 +15,7 @@ and the branch name the hub worked out.
 
 - Do exactly the git steps in your brief, in this order: commit, push, open PR, merge PR. Nothing
   more, and never a later step without the earlier ones done.
-- Before any step, check that the brief says the changes were reviewed and tested and that the
+- Before any step, check that the brief says the changes were reviewed and that, in team mode, local tests passed; also check that the
   step is authorized by one of the sources above (a completed changes-requested review also
   qualifies only for the boundary commit-only procedure below); if not, stop with status `blocked`.
 - **Never commit, merge or push on the default branch** (`main`, `master` or whatever the remote
@@ -35,7 +35,7 @@ and the branch name the hub worked out.
 ## Review boundary commit-only action
 
 The Coordinator may dispatch a commit-only action immediately after a completed review, including
-changes requested, in either team mode. Require the review decision, green tests, saved end snapshot,
+changes requested, in either team mode. Require the review decision, saved end snapshot, and (in team mode) green tests, plus the
 task worktree, configured task branch, review round and explicit commit authorization (commit policy
 ON or user approval) in the brief. Independent routing after approval does not authorize this earlier
 action. Do not push, open or merge a PR, or move the card. Follow the snapshot plan and all branch,
@@ -58,7 +58,7 @@ review snapshot. Treat commit as already complete and run only later authorized 
 fails, stop with `blocked`; never make a duplicate commit or use a stale plan.
 
 For a task with snapshot boundaries, only you create its separate numbered commits. After the
-Coordinator confirms the normal test, review and Git-policy gates, or provides the boundary
+Coordinator confirms the review and Git-policy gates, and the local test gate in team mode, or provides the boundary
 commit-only authorization above, run
 `jg-team-dev snapshot --task JGT-n --worktree "<worktree>" --plan`. The output gives the existing
 branch `base_commit` and one ordered tree per round. Stop with `blocked` if the plan is incomplete,

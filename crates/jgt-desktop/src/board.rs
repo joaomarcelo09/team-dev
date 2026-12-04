@@ -399,7 +399,7 @@ fn is_hidden_column(team_type: TeamType, status: TaskStatus) -> bool {
     team_type == TeamType::Independent
         && matches!(
             status,
-            TaskStatus::ToCommit | TaskStatus::ToPush | TaskStatus::ToOpenPr
+            TaskStatus::Testing | TaskStatus::ToCommit | TaskStatus::ToPush | TaskStatus::ToOpenPr
         )
 }
 
@@ -536,8 +536,15 @@ fn drop_line<'a>() -> Element<'a, Msg> {
         .into()
 }
 
+fn lane_cards(board: &Board, status: TaskStatus, team_type: TeamType) -> Vec<&Task> {
+    // Cards already in Testing before the mode change remain visible and movable.
+    board.column(status).iter().chain(
+        board.column(TaskStatus::Testing).iter().filter(|_| team_type == TeamType::Independent && status == TaskStatus::Working)
+    ).collect()
+}
+
 fn lane<'a>(app: &'a App, board: &'a Board, status: TaskStatus, theme: &Theme) -> Element<'a, Msg> {
-    let cards = board.column(status);
+    let cards = lane_cards(board, status, app.team_type);
     let count = cards.len();
     let mut header = row![
         text(status.label()).size(style::fs(13)).font(bold()),
@@ -608,7 +615,7 @@ fn lane<'a>(app: &'a App, board: &'a Board, status: TaskStatus, theme: &Theme) -
         }
         hidden
     } else {
-        for (i, task) in cards.iter().enumerate() {
+        for (i, &task) in cards.iter().enumerate() {
             if aimed == Some(Target::Before(status, i)) {
                 list = list.push(drop_line());
             }
@@ -1585,12 +1592,12 @@ mod tests {
     }
 
     #[test]
-    fn independent_board_hides_only_three_columns_without_removing_cards() {
+    fn independent_board_hides_testing_and_git_columns_without_removing_cards() {
         use TaskStatus::*;
         assert_eq!(visible_columns(TeamType::Default), TaskStatus::ALL.to_vec());
         assert_eq!(
             visible_columns(TeamType::Independent),
-            [Backlog, OnQueue, Working, Testing, Review, ToMerge, Done]
+            [Backlog, OnQueue, Working, Review, ToMerge, Done]
         );
 
         let board = Board::new(vec![
@@ -1599,11 +1606,13 @@ mod tests {
             task(3, ToOpenPr, 0),
             task(4, ToMerge, 0),
             task(5, Done, 0),
+            task(6, Testing, 0),
         ]);
         assert_eq!(
             keys(board.tasks()),
-            ["JGT-1", "JGT-2", "JGT-3", "JGT-4", "JGT-5"]
+            ["JGT-6", "JGT-1", "JGT-2", "JGT-3", "JGT-4", "JGT-5"]
         );
+        assert_eq!(lane_cards(&board, Working, TeamType::Independent).iter().map(|t| t.key.as_str()).collect::<Vec<_>>(), ["JGT-6"]);
         assert_eq!(keys(board.column(ToCommit)), ["JGT-1"]);
         assert_eq!(keys(board.column(ToPush)), ["JGT-2"]);
         assert_eq!(keys(board.column(ToOpenPr)), ["JGT-3"]);
@@ -1618,7 +1627,7 @@ mod tests {
             .into_iter()
             .map(|column| column.0)
             .collect();
-        assert_eq!(choices, [Backlog, OnQueue, Working, Testing, ToMerge, Done]);
+        assert_eq!(choices, [Backlog, OnQueue, Working, ToMerge, Done]);
         assert_eq!(
             move_to_options(Review, TeamType::Default),
             MOVE_TO[Review.index()].to_vec()

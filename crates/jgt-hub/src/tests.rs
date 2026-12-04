@@ -3026,8 +3026,10 @@ mod board {
 
         /// From Working: a green test, then the review.
         fn pass(&self, t: &Task, decision: ReviewDecision, findings: Vec<FindingInput>) -> Task {
-            self.mv(t, Testing).unwrap();
-            self.test(t, TestStatus::Pass).unwrap();
+            if self.hub.config().team.team_type_in(self.hub.data_dir(), std::path::Path::new(&self.ws)) != TeamType::Independent {
+                self.mv(t, Testing).unwrap();
+                self.test(t, TestStatus::Pass).unwrap();
+            }
             self.mv(t, Review).unwrap();
             self.review(t, decision, findings).unwrap()
         }
@@ -4914,9 +4916,11 @@ mod board {
             let t = team_for_hub(hub_with(Db::open(&path).unwrap(), Config::default()), ws);
             set_team_type(&t, mode);
             let task = t.working("reviews");
-            t.mv(&task, Testing).unwrap();
-            t.test(&task, TestStatus::Fail).unwrap();
-            assert_eq!(t.user_move(&task, Working).completed_review_rounds, 0);
+            if mode == TeamType::Default {
+                t.mv(&task, Testing).unwrap();
+                t.test(&task, TestStatus::Fail).unwrap();
+                assert_eq!(t.user_move(&task, Working).completed_review_rounds, 0);
+            }
             for expected in 1..=3 {
                 let decision = if expected == 3 { ReviewDecision::Approved } else { ReviewDecision::Changes };
                 let findings = || if expected == 3 { vec![] } else { vec![high()] };
@@ -5616,7 +5620,7 @@ mod board {
         assert_eq!(msgs.len(), before + 1);
         let expected_msg = format!(
             "[jg-team-dev] Task {} \"stalled feature\" has sat in Working for 10 min with no worker running. \
-             Take the next step of the flow now (test_result → review → reviewer → review_result → Done → git-coder), \
+             Take the next step for your team mode: independent teams go to review and run tests in the pipeline; default teams record local test results before review, \
              or tell the user what blocks it.",
             task.key
         );
@@ -6380,7 +6384,7 @@ mod board {
     }
 
     #[test]
-    fn independent_done_requests_require_green_tests_and_a_review() {
+    fn independent_done_requests_require_a_review_but_not_local_tests() {
         let folder = temp_project("independent-done-gates");
         let t = team_in(folder.to_str().unwrap());
         set_team_type(&t, TeamType::Independent);
@@ -6388,29 +6392,18 @@ mod board {
         let no_test = t.working("no test");
         t.user_move(&no_test, Review);
         let why = conflict(t.user_mv_full(&no_test, Done));
-        assert!(why.contains("needs a green test of this pass"), "{why}");
+        assert!(why.contains("needs a review of this pass"), "{why}");
         assert_eq!(t.get(&no_test).status, Review);
         t.user_move(&no_test, Backlog);
 
         let no_review = t.working("no review");
-        t.mv(&no_review, Testing).unwrap();
-        t.test(&no_review, TestStatus::Pass).unwrap();
+        assert!(t.mv(&no_review, Testing).is_err());
         t.mv(&no_review, Review).unwrap();
+        assert!(t.get(&no_review).test_result.is_none());
         let why = conflict(t.user_mv_full(&no_review, Done));
         assert!(why.contains("needs a review of this pass"), "{why}");
         assert_eq!(t.get(&no_review).status, Review);
         t.user_move(&no_review, Backlog);
-
-        let red_test = t.working("red test");
-        t.mv(&red_test, Testing).unwrap();
-        t.test(&red_test, TestStatus::Fail).unwrap();
-        t.user_move(&red_test, Review);
-        t.review(&red_test, ReviewDecision::Approved, vec![])
-            .unwrap();
-        let why = conflict(t.user_mv_full(&red_test, Done));
-        assert!(why.contains("needs a green test of this pass"), "{why}");
-        assert_eq!(t.get(&red_test).status, Review);
-        t.user_move(&red_test, Backlog);
 
         let untested_manual_move = t.working("untested manual move");
         let resp = t.user_mv_full(&untested_manual_move, ToMerge).unwrap();
@@ -6947,10 +6940,7 @@ mod board {
             assert_eq!(task.review_result.as_ref().unwrap().decision, ReviewDecision::Approved);
             std::fs::write(worktree.join("fix.txt"), format!("fix {fix}\n")).unwrap();
             git(&["add", "fix.txt"]);
-            team.mv(&task, Testing).unwrap();
-            assert!(team.mv_full(&task, Done).is_err(), "a CI fix must have passing tests");
-            team.test(&task, TestStatus::Pass).unwrap();
-            assert!(team.mv_full(&task, Done).is_err(), "a CI fix must have its own tested snapshot");
+            assert!(team.mv_full(&task, Done).is_err(), "a CI fix must have its own snapshot");
             let updated_tree = git(&["write-tree"]);
             let base_tree = git(&["rev-parse", "HEAD^{tree}"]);
             let epoch = fix + 1;
@@ -6978,7 +6968,7 @@ mod board {
     }
 
     #[test]
-    fn a_matching_merged_pr_does_not_bypass_the_test_gate() {
+    fn a_matching_merged_pr_does_not_bypass_the_review_gate() {
         let folder = temp_project("merge-verify-test-gate");
         let t = team_in(folder.to_str().unwrap());
         set_team_type(&t, TeamType::Independent);
@@ -7000,7 +6990,7 @@ mod board {
             )));
 
         let why = conflict(t.mv_full(&task, Done));
-        assert!(why.contains("needs a green test of this pass"), "{why}");
+        assert!(why.contains("needs a review of this pass"), "{why}");
         assert_eq!(t.get(&task).status, ToMerge);
         let _ = std::fs::remove_dir_all(&folder);
     }

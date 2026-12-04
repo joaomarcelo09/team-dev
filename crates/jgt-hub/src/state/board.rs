@@ -788,8 +788,8 @@ impl Hub {
         Ok(())
     }
 
-    fn review_passed(task: &Task, to: TaskStatus) -> Result<(), String> {
-        if task.test_result.as_ref().map(|t| t.status) != Some(TestStatus::Pass) {
+    fn review_passed(task: &Task, to: TaskStatus, team_type: TeamType) -> Result<(), String> {
+        if team_type != TeamType::Independent && task.test_result.as_ref().map(|t| t.status) != Some(TestStatus::Pass) {
             return Err(format!(
                 "{} needs a green test of this pass (K6)",
                 to.label()
@@ -927,6 +927,9 @@ impl Hub {
                 }
             }
             (Working, Testing) => {
+                if team_type == TeamType::Independent {
+                    return refused("independent tasks go directly from Working to Review".into());
+                }
                 if let Some(w) = &task.waiting {
                     return refused(format!("{} waits for the user: {}", task.key, w.reason));
                 }
@@ -943,8 +946,13 @@ impl Hub {
                 }
             }
             (Testing, Review) => {
-                if task.test_result.as_ref().map(|t| t.status) != Some(TestStatus::Pass) {
+                if team_type != TeamType::Independent && task.test_result.as_ref().map(|t| t.status) != Some(TestStatus::Pass) {
                     return refused("Review needs a green test of this pass".into());
+                }
+            }
+            (Working, Review) if team_type == TeamType::Independent && !task.pipeline_fix_active => {
+                if let Some(w) = &task.waiting {
+                    return refused(format!("{} waits for the user: {}", task.key, w.reason));
                 }
             }
             (Review, Working) => {
@@ -975,7 +983,7 @@ impl Hub {
                 let passed = if from == Testing {
                     Self::review_skip_allowed(task, to, reason)
                 } else {
-                    Self::review_passed(task, to)
+                    Self::review_passed(task, to, team_type)
                 };
                 if let Err(why) = passed {
                     return refused(why);
@@ -1105,7 +1113,7 @@ impl Hub {
             && req.to == TaskStatus::Done
             && task.status == TaskStatus::ToMerge
         {
-            let review_gate = Self::review_passed(&task, TaskStatus::Done);
+            let review_gate = Self::review_passed(&task, TaskStatus::Done, team_type);
             let Some(binding) = saved_merge_binding.as_ref() else {
                 let reason = review_gate.as_ref().err().cloned().unwrap_or_else(|| {
                     MergeVerificationFailure::MissingBranch.reason().to_string()
@@ -1213,12 +1221,12 @@ impl Hub {
                         "this pull request was used in an earlier task cycle",
                     ));
                 }
-                Self::review_passed(&task, TaskStatus::Done).map_err(HubError::Conflict)?;
+                Self::review_passed(&task, TaskStatus::Done, team_type).map_err(HubError::Conflict)?;
             }
             let independent_ci_fix_return = team_type == TeamType::Independent
                 && matches!(actor, Actor::Coordinator { .. })
                 && req.to == TaskStatus::Done
-                && from == TaskStatus::Testing
+                && matches!(from, TaskStatus::Working | TaskStatus::Testing)
                 && task.pipeline_fix_active;
             let independent_done_route = team_type == TeamType::Independent
                 && req.to == TaskStatus::Done
@@ -1268,13 +1276,13 @@ impl Hub {
                 ));
             }
             let entered_from_review = from.is_git_stage() && Self::entered_past_review_from(&b.events(&task.id)?) == Some(TaskStatus::Review);
-            let git_authorized = policy_available && (((from == TaskStatus::Review || independent_ci_fix_return || entered_from_review) && Self::review_passed(&task, to).is_ok())
+            let git_authorized = policy_available && (((from == TaskStatus::Review || independent_ci_fix_return || entered_from_review) && Self::review_passed(&task, to, team_type).is_ok())
                 || (actor != Actor::User && from == TaskStatus::Testing && Self::review_skip_allowed(&task, to, reason).is_ok())
                 || (from.is_git_stage() && task.test_result.as_ref().is_some_and(|r| r.status == TestStatus::Pass)
                     && Self::review_skip_recorded(&b.events(&task.id)?)));
             git_ready = git_authorized;
             if actor != Actor::User && from.is_git_stage() && to.is_past_review() && !git_authorized {
-                return Err(HubError::Conflict(Self::review_passed(&task, to).err().unwrap_or_else(|| "Git work needs a current green test and approved review".into())));
+                return Err(HubError::Conflict(Self::review_passed(&task, to, team_type).err().unwrap_or_else(|| "Git work needs an approved review and the required checks".into())));
             }
             let moved_git_steps: Vec<String> = git
                 .steps_between(from, to)
@@ -1309,7 +1317,7 @@ impl Hub {
                 gate_git.auto_merge_pr = true;
             }
             let gate = if independent_ci_fix_return {
-                Ok(Self::review_passed(&task, to))
+                Ok(Self::review_passed(&task, to, team_type))
             } else {
                 self.check_team_move(b, &task, to, wip_limit, reason, &gate_git, team_type)
             }?;
@@ -1363,7 +1371,7 @@ impl Hub {
                         let branch = bound_branch.as_ref().expect("Git work has a bound branch");
                         let tree = reviewed_snapshot(&task);
                         if independent_ci_fix_return && tree.is_none() {
-                            return Err(HubError::Conflict("CI fix needs a matching tested snapshot before returning to Git".into()));
+                            return Err(HubError::Conflict("CI fix needs a matching fix snapshot before returning to Git".into()));
                         }
                         b.bind_task_merge_branch(&task, &branch, &policy, tree.as_deref())?;
                         if independent_ci_fix_return {
@@ -2174,7 +2182,7 @@ impl Hub {
             let minutes = ((now - last_activity).max(0) / (60 * 1000)).max(1);
             let text = format!(
                 "[jg-team-dev] Task {} \"{}\" has sat in {} for {minutes} min with no worker running. \
-                 Take the next step of the flow now (test_result → review → reviewer → review_result → Done → git-coder), \
+                 Take the next step for your team mode: independent teams go to review and run tests in the pipeline; default teams record local test results before review, \
                  or tell the user what blocks it.",
                 task.key,
                 task.title,
