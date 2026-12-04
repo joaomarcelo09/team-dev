@@ -57,6 +57,10 @@ fn thread_file(folder: &Path, external_id: &str) -> PathBuf {
     folder.join(".team").join("codex").join("threads").join(external_id)
 }
 
+fn reset_marker(folder: &Path, session_id: &str) -> PathBuf {
+    folder.join(".team").join("codex").join("reset-notice").join(session_id)
+}
+
 fn read_thread(folder: &Path, external_id: &str) -> Option<String> {
     std::fs::read_to_string(thread_file(folder, external_id)).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
 }
@@ -118,6 +122,18 @@ fn reset_prompt(notice: Option<String>, messages: &[Message]) -> Option<String> 
         let body = format_for_agent(messages);
         if body.is_empty() { notice } else { format!("{notice}\n\n{body}") }
     })
+}
+
+fn pending_wake_prompt(wake: String, pending: Option<auto_reset::Notice>) -> String {
+    match pending {
+        Some(auto_reset::Notice::Blocked) => format!(
+            "[jg-team-dev] A reset is still pending. Finish existing work and outstanding decisions; do not start a new card.\n\n{wake}"
+        ),
+        Some(auto_reset::Notice::Safe) => format!(
+            "[jg-team-dev] A reset is still pending at the safe point. Complete the previously requested handover and reset before starting a new card.\n\n{wake}"
+        ),
+        None => wake,
+    }
 }
 
 fn reset_transition(tokens: Option<u64>, limit: Option<u64>, previous: Option<auto_reset::Notice>, blocked: bool) -> Option<auto_reset::Notice> {
@@ -247,7 +263,7 @@ impl Supervisor {
         if limit == 0 { return None; }
         let home = std::env::var_os("CODEX_HOME").map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))?;
-        let marker = auto_reset::marker_path(&session.id);
+        let marker = reset_marker(&self.folder, &session.id);
         let previous = auto_reset::read_marker(&marker);
         let measured = auto_reset::codex_context_tokens(&home.join("sessions"), thread);
         if auto_reset::over_limit(measured, Some(limit)).is_none() && previous.is_none() {
@@ -325,6 +341,10 @@ pub async fn run(args: CodexCoordinatorArgs) -> Result<()> {
     } else {
         let messages = sup.take(&session).await?;
         let wake = wake_prompt(args.prompt.as_deref(), &messages);
+        let pending = sup.config.team.for_skill(COORDINATOR, &sup.folder).reset_window
+            .filter(|limit| *limit > 0)
+            .and_then(|_| auto_reset::read_marker(&reset_marker(&sup.folder, &session.id)));
+        let wake = pending_wake_prompt(wake, pending);
         match thread {
             Some(_) => wake,
             // Its first turn never got a thread (Codex failed before starting one): start over.
@@ -473,7 +493,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"abcd-1234"}' '{"type":"item
         let active = [Task::new("/w", 1, "active", TaskStatus::Working)];
         let blockers = auto_reset::safe_point_blockers("old-session", &active, &[]);
         let blocked = reset_transition(tokens, Some(80_000), None, !blockers.is_empty()).unwrap();
-        let marker = root.join("marker");
+        let marker = reset_marker(&sup.folder, "old-session");
         auto_reset::write_marker(&marker, blocked).unwrap();
         let notice = auto_reset::notice_text(tokens.unwrap(), 80_000, &blockers, "/bin/jg-team-dev");
         assert!(notice.contains("Do not start a new card"));
@@ -483,7 +503,21 @@ printf '%s\n' '{"type":"thread.started","thread_id":"abcd-1234"}' '{"type":"item
         let args = std::fs::read_to_string(root.join("turn-args")).unwrap();
         assert!(args.contains("exec\nresume\n"));
         assert!(args.contains("abcd-1234\n"));
-        let safe = reset_transition(tokens, Some(80_000), auto_reset::read_marker(&marker), false).unwrap();
+        // Recreate the supervisor as on reconnect; the pending state is in the project, not
+        // the sandbox runtime. A lower or unavailable measurement must not cancel the reset.
+        drop(sup);
+        let sup = Supervisor {
+            client: HubClient::default(), config: Config::default(), folder: root.clone(),
+            program: root.join("codex"), exe: PathBuf::from("/bin/jg-team-dev"), external_id: "old-session".into(),
+        };
+        let marker = reset_marker(&sup.folder, "old-session");
+        let previous = auto_reset::read_marker(&marker);
+        assert_eq!(previous, Some(auto_reset::Notice::Blocked));
+        assert_eq!(auto_reset::read_marker(&reset_marker(&sup.folder, "new-session")), None);
+        assert_eq!(reset_transition(Some(50_000), Some(80_000), previous, true), None);
+        let wake = pending_wake_prompt(wake_prompt(None, &[]), previous);
+        assert!(wake.contains("do not start a new card"));
+        let safe = reset_transition(None, Some(80_000), previous, false).unwrap();
         assert_eq!(safe, auto_reset::Notice::Safe);
         auto_reset::write_marker(&marker, safe).unwrap();
         assert_eq!(reset_transition(tokens, Some(80_000), auto_reset::read_marker(&marker), false), None);
