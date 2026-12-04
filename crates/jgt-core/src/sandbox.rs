@@ -22,7 +22,9 @@ pub const SANDBOX_MARKER: &str = "/.jgt-team-dev-sandbox";
 
 /// Host-owned sandbox hub endpoint for authenticated policy requests. It is mounted read-only
 /// at the root so the sandbox cannot replace it through a writable project or home mount.
-pub const SANDBOX_HUB_SOCKET: &str = "/.jgt-team-dev-sandbox-hub.sock";
+pub const SANDBOX_HUB_DIR: &str = "/.jgt-team-dev-sandbox-hub";
+pub const SANDBOX_HUB_SOCKET: &str = "/.jgt-team-dev-sandbox-hub/hub.sock";
+const SANDBOX_HUB_PROBE: &str = "/.jgt-team-dev-sandbox-socket-present";
 const SANDBOX_HUB_PLACEHOLDER: &str = "/usr/bin/true";
 
 const BWRAP_NAMESPACE_ARGS: [&str; 4] = [
@@ -45,10 +47,8 @@ pub struct SandboxSpec {
     /// Additional read-only paths, bound at the same path. Missing paths are skipped
     /// (`--ro-bind-try`). Empty by default.
     pub extra_read_only_mounts: Vec<PathBuf>,
-    /// Optional sandbox hub socket to expose read-write at its real path for normal hub traffic,
-    /// and read-only at [`SANDBOX_HUB_SOCKET`] for policy requests. Only the hub's second listener
-    /// belongs here: the host/default socket is never mounted into a sandbox. When provided, the
-    /// policy mount is required; without a hub, a read-only non-socket placeholder reserves it.
+    /// The host sandbox socket. Its dedicated parent directory is mounted read-only at
+    /// [`SANDBOX_HUB_DIR`], so replacing the socket on hub restart remains visible.
     pub hub_socket: Option<PathBuf>,
     /// The private source for this launch's read-only session credential.
     pub session_credential: Option<PathBuf>,
@@ -631,7 +631,7 @@ fn sandbox_env(program: &Path, exe: &Path, data_dir: &Path) -> Result<Vec<(OsStr
     }
     env.push((
         OsString::from("JGT_SOCKET"),
-        paths::sandbox_socket_path(data_dir).into_os_string(),
+        OsString::from(SANDBOX_HUB_SOCKET),
     ));
     Ok(env)
 }
@@ -789,6 +789,15 @@ pub fn validate_mounts(spec: &SandboxSpec) -> Result<(), String> {
         validate_hub_socket_target(target)?;
     }
     if let Some(socket) = &spec.hub_socket {
+        let parent = socket.parent().ok_or("sandbox hub socket has no parent")?;
+        validate_mount_source(parent, spec.real_home.as_deref())?;
+        if let Ok(metadata) = fs::symlink_metadata(parent) {
+            if !metadata.file_type().is_dir() {
+                return Err("sandbox hub directory must be a real directory".into());
+            }
+            let resolved = parent.canonicalize().map_err(|e| format!("resolving sandbox hub directory: {e}"))?;
+            validate_mount_source(&resolved, spec.real_home.as_deref())?;
+        }
         validate_marker_target(socket)?;
         validate_hub_socket_target(socket)?;
     }
@@ -808,7 +817,7 @@ pub fn validate_mounts(spec: &SandboxSpec) -> Result<(), String> {
 }
 
 fn validate_hub_socket_target(target: &Path) -> Result<(), String> {
-    let socket = Path::new(SANDBOX_HUB_SOCKET);
+    let socket = Path::new(SANDBOX_HUB_DIR);
     if socket.starts_with(target) || target.starts_with(socket) {
         return Err(format!(
             "sandbox mount target {} overlaps the reserved sandbox hub socket",
@@ -969,27 +978,13 @@ pub fn build_args(spec: &SandboxSpec) -> Vec<OsString> {
         );
     }
     if let Some(socket) = &spec.hub_socket {
-        push_mount(
-            &mut args,
-            "--bind-try",
-            socket.as_os_str(),
-            socket.as_os_str(),
-        );
-        push_mount(
-            &mut args,
-            "--ro-bind",
-            socket.as_os_str(),
-            SANDBOX_HUB_SOCKET,
-        );
+        let parent = socket.parent().unwrap_or_else(|| Path::new("/"));
+        push_mount(&mut args, "--ro-bind", parent.as_os_str(), SANDBOX_HUB_DIR);
+        // Require the socket to exist at launch without using this inode for communication.
+        push_mount(&mut args, "--ro-bind", socket.as_os_str(), SANDBOX_HUB_PROBE);
     } else {
-        // Keep the reserved endpoint occupied even without a hub. Otherwise code running in the
-        // sandbox could create a local socket there and impersonate the trusted host hub.
-        push_mount(
-            &mut args,
-            "--ro-bind",
-            SANDBOX_HUB_PLACEHOLDER,
-            SANDBOX_HUB_SOCKET,
-        );
+        // A read-only directory prevents a sandbox-local server from forging this endpoint.
+        push_mount(&mut args, "--ro-bind", "/usr/bin", SANDBOX_HUB_DIR);
     }
     if let Some(source) = &spec.session_credential {
         push_mount(&mut args, "--ro-bind", source.as_os_str(), OsStr::new(crate::sandbox_token::MOUNT));
@@ -1115,7 +1110,7 @@ mod tests {
             home: root.join("home"),
             command: vec!["sh".into(), "arg with spaces".into()],
             extra_read_only_mounts: vec![root.join("toolchain")],
-            hub_socket: Some(root.join("hub.sock")),
+            hub_socket: Some(root.join("sandbox-hub/hub.sock")),
             session_credential: None,
             git_credential: None,
             credential_files: vec![(
@@ -1285,12 +1280,12 @@ mod tests {
             "--ro-bind-try".into(),
             extra.clone(),
             extra,
-            "--bind-try".into(),
-            socket.clone(),
-            socket.clone(),
+            "--ro-bind".into(),
+            Path::new(&socket).parent().unwrap().as_os_str().to_os_string(),
+            SANDBOX_HUB_DIR.into(),
             "--ro-bind".into(),
             socket.clone(),
-            SANDBOX_HUB_SOCKET.into(),
+            SANDBOX_HUB_PROBE.into(),
             "--ro-bind-try".into(),
             credential,
             credential_target,
@@ -1462,19 +1457,29 @@ exit 4
         // Optional paths are absent, but the trusted policy mount stays required.
         assert!(has_mount(&wrapped.args, "--bind", state, state_target));
         assert!(has_mount(&wrapped.args, "--ro-bind-try", extra, extra));
-        assert!(has_mount(&wrapped.args, "--bind-try", socket, socket));
         assert!(has_mount(
             &wrapped.args,
             "--ro-bind",
-            socket,
-            Path::new(SANDBOX_HUB_SOCKET)
+            socket.parent().unwrap(),
+            Path::new(SANDBOX_HUB_DIR)
         ));
+        assert!(has_mount(&wrapped.args, "--ro-bind", socket, Path::new(SANDBOX_HUB_PROBE)));
         assert!(has_mount(
             &wrapped.args,
             "--ro-bind-try",
             credential,
             credential_target
         ));
+    }
+
+    #[test]
+    fn refuses_a_symlinked_hub_directory() {
+        let temp = TempDir::new();
+        let spec = spec(&temp.0);
+        let home = spec.real_home.as_ref().unwrap();
+        std::fs::create_dir_all(home).unwrap();
+        std::os::unix::fs::symlink(home, spec.hub_socket.as_ref().unwrap().parent().unwrap()).unwrap();
+        assert!(wrap(&launch(&temp.0), &spec).unwrap_err().contains("real directory"));
     }
 
     #[test]
@@ -1488,14 +1493,14 @@ exit 4
         assert!(has_mount(
             &args,
             "--ro-bind",
-            Path::new(SANDBOX_HUB_PLACEHOLDER),
-            Path::new(SANDBOX_HUB_SOCKET)
+            Path::new("/usr/bin"),
+            Path::new(SANDBOX_HUB_DIR)
         ));
         assert!(!has_mount(
             &args,
             "--ro-bind-try",
-            Path::new(SANDBOX_HUB_PLACEHOLDER),
-            Path::new(SANDBOX_HUB_SOCKET)
+            Path::new("/usr/bin"),
+            Path::new(SANDBOX_HUB_DIR)
         ));
     }
 
@@ -1651,7 +1656,7 @@ exit 4
     fn reserves_the_trusted_sandbox_hub_socket_from_other_mounts() {
         let temp = TempDir::new();
         let launch = launch(&temp.0);
-        for target in [SANDBOX_HUB_SOCKET, "/.jgt-team-dev-sandbox-hub.sock/child"] {
+        for target in [SANDBOX_HUB_DIR, SANDBOX_HUB_SOCKET, "/.jgt-team-dev-sandbox-hub/child"] {
             let mut project_spec = spec(&temp.0);
             project_spec.project = target.into();
             assert!(wrap(&launch, &project_spec).is_err(), "project: {target}");
@@ -1740,7 +1745,7 @@ exit 4
         }
         assert_eq!(
             value("JGT_SOCKET"),
-            Some(sandbox_socket.to_string_lossy().into_owned())
+            Some(SANDBOX_HUB_SOCKET.to_string())
         );
 
         // The launch's role values replace the placeholders; anything else stays dropped.
@@ -1761,7 +1766,7 @@ exit 4
         assert!(!wrapped.args.iter().any(|arg| arg == OsStr::new("SECRET_TOKEN")));
 
         // Only the hub's sandbox socket is mounted, never the host/default one.
-        assert!(has_mount(&wrapped.args, "--bind-try", &sandbox_socket, &sandbox_socket));
+        assert!(has_mount(&wrapped.args, "--ro-bind", sandbox_socket.parent().unwrap(), Path::new(SANDBOX_HUB_DIR)));
         let host_socket = paths::socket_path();
         assert_ne!(sandbox_socket, host_socket);
         assert!(

@@ -376,7 +376,7 @@ fn in_team_sandbox() -> bool {
         || std::env::var_os(jgt_core::sandbox_token::ENV).is_some()
         || std::env::var_os(core_sandbox::FORCED_PROJECT_ENV).is_some()
         || std::env::var_os("JGT_SOCKET").is_some_and(|socket| {
-            Path::new(&socket).ends_with(jgt_core::paths::sandbox_socket_path(Path::new("")))
+            Path::new(&socket) == Path::new(core_sandbox::SANDBOX_HUB_SOCKET)
         })
 }
 

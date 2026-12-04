@@ -10,7 +10,7 @@ mod tray;
 
 use anyhow::{Context, Result};
 use jgt_core::{config::Config, paths};
-use std::{future::IntoFuture, os::unix::fs::PermissionsExt};
+use std::{future::IntoFuture, os::unix::fs::{MetadataExt, PermissionsExt}};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -42,6 +42,12 @@ async fn main() -> Result<()> {
     let sandbox_socket = paths::sandbox_socket_path(&paths::data_dir());
     if let Some(dir) = sandbox_socket.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        let metadata = std::fs::symlink_metadata(dir)?;
+        let uid = std::fs::metadata("/proc/self")?.uid();
+        if !metadata.file_type().is_dir() || metadata.uid() != uid {
+            anyhow::bail!("sandbox hub directory must be a user-owned real directory");
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     if sandbox_socket.exists() {
         if tokio::net::UnixStream::connect(&sandbox_socket).await.is_ok() {

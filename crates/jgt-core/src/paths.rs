@@ -31,9 +31,9 @@ pub fn socket_path() -> PathBuf {
 
 /// The hub's socket for sandboxed processes, under the host data directory. The hub listens on it
 /// in addition to [`socket_path`]; every request there must carry a launch token. Sandboxes mount
-/// only this socket, never the host/default one.
+/// only its dedicated directory, never the host/default socket.
 pub fn sandbox_socket_path(data_dir: &std::path::Path) -> PathBuf {
-    data_dir.join("hub-sandbox.sock")
+    data_dir.join("sandbox-hub").join("hub.sock")
 }
 
 /// `~/.local/share/jg-team-dev`

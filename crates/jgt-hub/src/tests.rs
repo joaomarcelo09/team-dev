@@ -245,6 +245,7 @@ fn a_register_with_an_unknown_or_malformed_token_is_rejected() {
 
 /// Serves `router` on `socket` until the handle is aborted.
 async fn serve_hub(router: axum::Router, socket: &std::path::Path) -> tokio::task::JoinHandle<()> {
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
     let _ = std::fs::remove_file(socket);
     let listener = tokio::net::UnixListener::bind(socket).unwrap();
     tokio::spawn(async move {

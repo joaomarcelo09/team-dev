@@ -49,7 +49,7 @@ Use `--ro-bind-try` for optional paths that may not exist on the host (for examp
 | selected `/etc` files (resolver, TLS certs, passwd, group) | read-only | DNS, HTTPS, uid lookup |
 | `$PROJECT` (the team's folder, including its `.team` folder and git worktrees) | read-write | the only writable project path |
 | `<data dir>/state/<project>-<hash>/{claude/projects,opencode,antigravity-cli}` | read-write | harness session state for `--resume` (see below) |
-| `<data dir>/hub-sandbox.sock` | read-write | the Coordinator and workers reach the hub's sandbox listener, never the host/default socket (see below) |
+| `<data dir>/sandbox-hub/` | read-only | the dedicated hub socket directory; connections work and a restarted hub can replace its socket |
 | credential copies under the data dir | read-only | harness logins at the same path under the fake `$HOME` |
 | `/tmp`, `$HOME` | `tmpfs` (empty) | scratch, throw-away fake home; the state folders are mounted into it |
 | `/proc`, `/dev` | `--proc`, `--dev` | minimal |
@@ -95,10 +95,10 @@ sandboxed process could therefore register a session with a `cwd` inside another
 the host to reconnect it there. Lost register requests are closed off with a second listener and
 the origin is bound at launch:
 
-- The hub listens on a second socket, `<data dir>/hub-sandbox.sock`, in addition to the host/default
-  one. Only the sandbox socket is mounted into a sandbox, at the same path and as its
-  `JGT_SOCKET`; the host/default socket is never mounted. The desktop app, the CLI on the host and
-  default teams keep using the original socket unchanged.
+- The hub listens on a second socket, `<data dir>/sandbox-hub/hub.sock`, in addition to the host/default
+  one. Its dedicated directory is mounted read-only at `/.jgt-team-dev-sandbox-hub/`, so socket
+  replacements remain visible across hub restarts. `JGT_SOCKET` points to that mounted socket;
+  the host/default socket is never mounted. Host clients and default teams keep their original socket.
 - Every request on the sandbox socket must carry a valid launch token (`X-JGT-Sandbox-Token`).
   A request without one, or with an unknown, malformed or expired token, is rejected before it
   reaches any route. A register without a token in its body is rejected too, never stored as an

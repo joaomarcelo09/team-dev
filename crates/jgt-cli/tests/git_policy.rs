@@ -196,12 +196,7 @@ fn attacker_hub(socket: &Path, status: u16, body: String) -> thread::JoinHandle<
 #[ignore = "invoked from a real sandbox to test binding the reserved policy endpoint"]
 fn forged_policy_server_cannot_bind_the_reserved_endpoint() {
     let socket = PathBuf::from(std::env::var_os("JGT_POLICY_TEST_SOCKET").unwrap());
-    let metadata = fs::symlink_metadata(&socket)
-        .expect("the reserved policy endpoint must be occupied by its fail-closed placeholder");
-    assert!(
-        metadata.file_type().is_file(),
-        "the reserved policy endpoint must be a non-socket placeholder"
-    );
+    assert!(socket.parent().unwrap().is_dir(), "the protected socket directory must exist");
     assert!(
         UnixListener::bind(&socket).is_err(),
         "a sandbox-local server must not bind the reserved policy endpoint"
@@ -409,7 +404,7 @@ fn real_sandbox_requires_authentication_and_uses_the_scoped_hub() {
         return;
     }
     let fixture = Fixture::new();
-    let socket = fixture.root.join("policy.sock");
+    let socket = fixture.root.join("hub.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     let script = r#"exec /usr/bin/env -i "JGT_SOCKET=$5" "$1" git-policy"#;
@@ -515,7 +510,7 @@ fn real_sandbox_fails_closed_without_the_trusted_host_socket() {
         return;
     }
     let fixture = Fixture::new();
-    let missing_socket = fixture.root.join("missing-policy.sock");
+    let missing_socket = fixture.root.join("hub.sock");
     let marker = fixture.project.join("sandbox-started");
     let script = format!(
         "JGT_SANDBOX_TOKEN={TOKEN}; export JGT_SANDBOX_TOKEN; printf started > '{}'",
@@ -574,4 +569,48 @@ fn real_sandbox_cannot_forge_policy_when_no_hub_socket_is_supplied() {
     assert!(stderr.contains("could not contact the sandbox hub for git policy"));
     assert!(!stderr.contains(TOKEN));
     assert!(!stderr.contains("forged/{key}"));
+}
+
+#[test]
+fn real_sandbox_reconnects_after_hub_socket_is_replaced() {
+    if let Err(error) = sandbox::check() {
+        eprintln!("skipping bubblewrap integration test: {error}");
+        return;
+    }
+    let fixture = Fixture::new();
+    let directory = fixture.root.join("sandbox-hub");
+    fs::create_dir_all(&directory).unwrap();
+    let socket = directory.join("hub.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server_socket = socket.clone();
+    let server = thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        first.write_all(b"one").unwrap();
+        drop(first); drop(listener);
+        fs::remove_file(&server_socket).unwrap();
+        let listener = UnixListener::bind(&server_socket).unwrap();
+        let (mut second, _) = listener.accept().unwrap();
+        second.write_all(b"two").unwrap();
+    });
+    let script = r#"exec /usr/bin/python3 - "$6" <<'PY'
+import socket, sys, time
+path = sys.argv[1]
+for expected in (b'one', b'two'):
+    for attempt in range(100):
+        try:
+            conn = socket.socket(socket.AF_UNIX)
+            conn.connect(path)
+            data = conn.recv(3)
+            conn.close()
+            if data == expected:
+                break
+        except OSError:
+            pass
+        time.sleep(.05)
+    else:
+        raise SystemExit('hub socket did not reconnect')
+PY"#;
+    let output = fixture.sandbox_command(script, Some(&socket)).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    server.join().unwrap();
 }
