@@ -1538,9 +1538,15 @@ impl Board<'_> {
 
     pub(crate) fn review_boundary(&self, task_id: &str, cycle: i64, round: i64) -> rusqlite::Result<Option<jgt_core::ReviewBoundary>> {
         self.c.query_row("SELECT branch, commit_id FROM task_review_boundaries WHERE task_id = ?1 AND cycle = ?2 AND round = ?3",
-            params![task_id, cycle, round], |row| Ok(jgt_core::ReviewBoundary {
-                task_id: task_id.into(), cycle, round, branch: row.get(0)?, commit_id: row.get(1)?,
-            })).optional()
+            params![task_id, cycle, round], |row| {
+                let branch = row.get(0)?;
+                let stored: String = row.get(1)?;
+                let (commit_id, repositories) = if stored.starts_with('{') {
+                    let repositories = serde_json::from_str(&stored).map_err(|err| rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(err)))?;
+                    (String::new(), repositories)
+                } else { (stored, Default::default()) };
+                Ok(jgt_core::ReviewBoundary { task_id: task_id.into(), cycle, round, branch, commit_id, repositories })
+            }).optional()
     }
 
     pub(crate) fn review_at_round(&self, task_id: &str, round: i64) -> rusqlite::Result<Option<jgt_core::ReviewResult>> {

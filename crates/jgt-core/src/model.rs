@@ -611,7 +611,10 @@ pub struct ReviewBoundary {
     pub cycle: i64,
     pub round: i64,
     pub branch: String,
+    #[serde(default)]
     pub commit_id: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub repositories: std::collections::BTreeMap<String, String>,
 }
 
 /// A recorded pipeline failure for one task cycle.
@@ -1142,7 +1145,7 @@ mod tests {
 
     #[test]
     fn review_boundary_round_trips() {
-        let boundary = ReviewBoundary { task_id: "t1".into(), cycle: 1, round: 2, branch: "task/jgt-1".into(), commit_id: "a".repeat(40) };
+        let boundary = ReviewBoundary { task_id: "t1".into(), cycle: 1, round: 2, branch: "task/jgt-1".into(), commit_id: "a".repeat(40), repositories: Default::default() };
         assert_eq!(serde_json::from_str::<ReviewBoundary>(&serde_json::to_string(&boundary).unwrap()).unwrap(), boundary);
     }
 
