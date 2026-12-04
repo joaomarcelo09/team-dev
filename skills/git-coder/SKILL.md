@@ -52,6 +52,13 @@ Coders leave their work uncommitted in `.team/worktrees/<key>` on branch `jgt/<k
 `git symbolic-ref --short refs/remotes/origin/HEAD`), never assume `main`. Always quote the branch
 in every command (`"<branch>"`).
 
+Before choosing the plan path, call `jg-team-dev git-flow` with JSON on stdin containing
+`stage: "plan"`, `committed` (true, false, or null when unknown), and `verified` (true only
+when the committed chain verification succeeded). Follow `resolve_plan_state`, `plan_commits`,
+`verify_commits`, or `continue_after_commits` as directed. After `verify_commits`, stop on
+failure; on success call again with `verified: true`. These observations do not replace snapshot
+verification, review, policy or authorization gates.
+
 When the brief identifies a completed commit or a retry after commits were made, run
 `jg-team-dev snapshot --task JGT-n --worktree "<worktree>" --verify-commits` first. It verifies
 the complete committed round chain, each tree and parent, and the current worktree. Match its

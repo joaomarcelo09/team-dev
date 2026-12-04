@@ -171,6 +171,19 @@ check the actual live policy and tools.
        the worker must obtain a fresh passing or no-checks observation for the matching head just
        before merging. The Review-to-To-merge `git_steps` alone do not authorize merge.
        When a Git-coder returns `PR_LINK_REQUIRED` with a new PR URL, first validate the task and branch identity, record it with `task_update` `pr_url`, and read the card back before starting a Git-coder to continue the authorized CI gate and merge. Treat this structured handoff before generic blocked handling; do not ask for approval. Pass the completed steps, branch, reviewed boundary, recorded URL and merge policy to the resumed worker. Never query CI before the link is recorded. This handoff is not a reviewer round or a CI failure.
+       Use `jg-team-dev git-flow`, passing a JSON object on stdin, to decide each handoff and
+       completion action. For the handoff use `stage: "handoff"`, `independent`,
+       `link_required`, `identity_matches`, `url_present`, `recorded`, `read_back_matches`, and
+       `approved`. Set `read_back_matches` to null before reading the card, then to the actual
+       comparison result. Perform `register_pr` and `read_back_pr` in order and call again with
+       the resulting observations; only `continue_pipeline` permits dispatch of that gate.
+       A `block` result stops; `request_approval` follows the default-team approval policy.
+       For completion use `stage: "completion"`, `independent`, `merge_confirmed`, `cleanup`
+       (`complete`, `safe_deferred`, or `unsafe`), `hub_done` (null until the hub responds,
+       then its actual result), and `approved`. Perform `check_trusted_merge` by requesting Done
+       from the hub, and call again with its response. Report deferred cleanup only on
+       `done_report_deferred_cleanup`. These inputs are observations, not evidence: verify the
+       task, branch, merge and cleanup as instructed here and never invent a successful result.
        Preserve its structured
        check names, observed head and safe report path in the handoff. A timeout or pending
        result means waiting, not a CI failure or reviewer round; a Git-coder return and polling do

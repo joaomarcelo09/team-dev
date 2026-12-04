@@ -6,6 +6,7 @@ mod auto_reset;
 mod codex_coordinator;
 mod commands;
 mod hooks;
+mod git_flow;
 mod mcp;
 mod runs;
 mod scoped_git;
@@ -47,6 +48,8 @@ enum Command {
     /// Save what a verification checked as `refs/jgt/<key>/checked-<round>`, or print the diff
     /// since then (`--diff`), so the next round looks only at the fix.
     Snapshot(snapshot::SnapshotArgs),
+    #[command(hide = true)]
+    GitFlow,
     /// Runs a worker and relays its result (started by `worker`).
     #[command(hide = true)]
     WorkerRun(workers::WorkerRunArgs),
@@ -173,6 +176,7 @@ async fn main() {
         Command::GitToken { project } => scoped_git::install(project),
         Command::ScopedGitRun { host, repository, provider, command } => scoped_git::run(host, repository, provider, command),
         Command::Snapshot(args) => snapshot::run(args).await,
+        Command::GitFlow => git_flow::run(),
         Command::Run(cmd) => runs::command(cmd).await,
         Command::Task(args) => tasks::command(args).await,
         Command::Sandbox { project, command } => commands::sandbox(project, command),
