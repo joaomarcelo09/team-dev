@@ -13,7 +13,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LaunchPlan {
     pub program: PathBuf,
     pub args: Vec<String>,
@@ -28,6 +28,13 @@ pub struct LaunchPlan {
     pub env: Vec<(String, String)>,
     /// Environment variables removed for the agent (e.g. `ANTHROPIC_API_KEY` for `claude-ds`).
     pub env_remove: Vec<String>,
+}
+
+impl std::fmt::Debug for LaunchPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchPlan").field("program", &self.program)
+            .field("cwd", &self.cwd).field("wait", &self.wait).finish_non_exhaustive()
+    }
 }
 
 impl LaunchPlan {
@@ -192,7 +199,9 @@ fn plan_for_team(
         // A worker answers one message headless on its own harness, then exits again.
         let adapter = crate::harness::adapter(session.harness)
             .ok_or_else(|| format!("{} sessions cannot be restarted by jg-team-dev", session.harness.label()))?;
-        return adapter.resume(session, prompt.unwrap_or(DEFAULT_PROMPT), config);
+        let mut plan = adapter.resume(session, prompt.unwrap_or(DEFAULT_PROMPT), config)?;
+        if sandboxed { plan.env.push((crate::sandbox_token::RESUME_ENV.into(), session.external_id.clone())); }
+        return Ok(plan);
     }
     let cwd = session.cwd.as_deref().map(PathBuf::from).filter(|p| p.is_dir());
     let ext = session.external_id.clone();
@@ -207,7 +216,7 @@ fn plan_for_team(
     let path_prepend = program.parent().map(Path::to_path_buf);
     let prompt = prompt.map(str::to_owned);
 
-    match (session.harness, mode) {
+    let mut plan = match (session.harness, mode) {
         (Harness::ClaudeCode, ReconnectMode::Background) if sandboxed && session.is_coordinator() => {
             // Inside the sandbox the Coordinator runs in the foreground: `--bg` would hand it to a
             // daemon in bwrap's PID namespace, which dies with bwrap. `--resume` needs the session
@@ -250,6 +259,15 @@ fn plan_for_team(
             }
             agent_args.extend(["--resume".into(), ext]);
             agent_args.extend(prompt);
+            if sandboxed || session.is_coordinator() {
+                env.push((crate::sandbox_token::RESUME_ENV.into(), session.external_id.clone()));
+                if let Some(parent) = &session.parent_id {
+                    env.push((crate::team::PARENT_ENV.into(), parent.clone()));
+                }
+                if session.is_worker() {
+                    env.push((crate::team::ROLE_ENV.into(), session.role.clone().unwrap_or_default()));
+                }
+            }
             in_terminal(program, agent_args, cwd, path_prepend, env, config, tagged_project)
         }
         (Harness::Opencode, ReconnectMode::Background) => {
@@ -272,7 +290,11 @@ fn plan_for_team(
             in_terminal(program, agent_args, cwd, path_prepend, vec![], config, tagged_project)
         }
         (Harness::Antigravity | Harness::ClaudeDs | Harness::Custom, _) => unreachable!(),
+    }?;
+    if (sandboxed || session.is_coordinator()) && mode == ReconnectMode::Background {
+        plan.env.push((crate::sandbox_token::RESUME_ENV.into(), session.external_id.clone()));
     }
+    Ok(plan)
 }
 
 /// Starts the plan. For `wait` plans, returns the combined output.
@@ -280,6 +302,13 @@ pub fn spawn(plan: &LaunchPlan) -> Result<String, String> {
     use std::os::unix::process::CommandExt;
 
     let mut cmd = Command::new(&plan.program);
+    cmd.env_remove(crate::sandbox_token::HOST_ENV);
+    if plan.env.iter().any(|(k,v)| k == crate::team::ROLE_ENV && v == COORDINATOR) {
+        let folder = plan.cwd.as_deref().ok_or("Coordinator has no project")?;
+        let resume = plan.env.iter().find(|(k,_)| k == crate::sandbox_token::RESUME_ENV).map(|(_,v)| v.as_str());
+        let token = crate::sandbox_token::issue_host_coordinator(&crate::paths::data_dir(), folder, resume)?;
+        cmd.env(crate::sandbox_token::HOST_ENV, token);
+    }
     cmd.args(&plan.args).envs(plan.env.iter().map(|(k, v)| (k, v))).stdin(Stdio::null());
     for key in &plan.env_remove {
         cmd.env_remove(key);
@@ -693,7 +722,8 @@ mod tests {
         assert_eq!(plan.args.first().map(String::as_str), Some("-p"));
         assert!(plan.args.windows(2).any(|pair| pair[0] == "--resume" && pair[1] == "ext1"));
         assert!(plan.args.iter().any(|arg| arg.contains("settings-coordinator")));
-        assert_eq!(plan.env, vec![("JGT_ROLE".to_string(), "coordinator".to_string())]);
+        assert!(plan.env.contains(&("JGT_ROLE".into(), "coordinator".into())));
+        assert!(plan.env.contains(&(crate::sandbox_token::RESUME_ENV.into(), "ext1".into())));
         assert!(!plan.wait);
         assert!(
             plan.log.as_deref().is_some_and(|log| log.ends_with("logs/1.log")),

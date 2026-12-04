@@ -45,8 +45,14 @@ The messaging layer consists of a background hub daemon (`jg-team-dev-hub`), an 
   `git branch -d`), following `jg-team-dev git-policy`, each step only after a review, a test and
   your OK (or its auto-switch). Only the git-coder runs these git commands: the Coordinator and
   the other workers never commit, push, open pull requests or merge, and the team never commits,
-  merges or pushes on `main`; the worktree is removed once the pull request is merged. Claude Code
-  and OpenCode deny those commands (`git -C`/`-c`/`--no-pager` forms included) to the Coordinator
+  merges or pushes directly on the default branch; after the PR merge the local default branch
+  stays unchanged, and the worktree is removed once the pull request is merged.
+  Each review-fix or CI-fix round is one distinct task-branch commit with its round number and fix
+  description, after the applicable test, review and policy gates pass. Preserve those commits
+  unless the user's merge setting explicitly allows squash; `auto_merge_pr` alone is not squash
+  permission. Never combine rounds, rewrite published history, force-push, or write to the default
+  branch. If the existing gates or tools cannot produce a separate round commit, stop and report
+  the exact limitation. Claude Code and OpenCode deny those commands (`git -C`/`-c`/`--no-pager` forms included) to the Coordinator
   and every other worker; Antigravity denies the plain forms only (see its note below). The
   Coordinator starts it with `jg-team-dev worker git-coder --task-id JGT-n` for the steps the hub
   returns. Inspect the live policy at any time with `jg-team-dev git-policy`.
@@ -65,33 +71,47 @@ The messaging layer consists of a background hub daemon (`jg-team-dev-hub`), an 
   Coordinator takes over the folder and the old chat is archived, read-only.
 
 - **Kanban Board**: each workspace (a Coordinator's folder) has a Board of tasks in the hub
-  database, `JGT-1`, `JGT-2`, … per workspace (keys are never reused), in ten columns:
-  Backlog, On Queue, Working, Testing, Review, To commit, To push, To open PR, To merge, Done.
-  Between Review and Done sits the fixed git line (To commit → To push → To open PR → To merge →
-  Done), where each column represents the next git step awaiting the user's OK (To merge = merge
-  the pull request). When the Coordinator moves a card to `done` from Review or a git column, the
-  hub routes it to the first later column whose auto-switch is OFF, or to Done if all are ON. The hub
-  returns the ON steps passed along the way (`git_steps`: `commit`, `push`, `open_pr`, `merge_pr`) and
-  the task's branch name (`branch`), which the Coordinator hands to the git-coder. In a git
-  repository with no remote the card stops in To push, and without `gh` on PATH it stops in To open
-  PR, whatever the switches say; the task log says why. Dragging a card forward along the line counts
-  as the user's OK for every step it passes, and the hub notifies the Coordinator to run them. Leaving
-  a git column whose switch is OFF requires a reason quoting the user's OK. The team can never move a
-  card backward from a git column. Git columns do not count toward the WIP limit. Every move, edit,
+  database, `JGT-1`, `JGT-2`, … per workspace (keys are never reused). Default teams keep ten
+  columns: Backlog, On Queue, Working, Testing, Review, To commit, To push, To open PR, To merge,
+  Done. The fixed git line represents individual steps; each step waits for the user's OK unless
+  its existing `git-policy` switch is ON, and tests and review gates still apply.
+  Independent teams show seven columns: Backlog, On Queue, Working, Testing, Review, To merge,
+  Done. To merge is the visible state for the task PR and Git work, including its latest observed
+  pipeline status. Its card shows the PR URL and pipeline status (`Unknown`, `Pending`, `Passed` or
+  `Failed`). The Coordinator sets `task_update` display fields with `pr_url`, `clear_pr_url=true`
+  to clear the link, and `pipeline_status`; these are display metadata, not merge proof. Done is
+  allowed only after a trusted check confirms that the matching task PR is merged. Missing,
+  unavailable, stale or mismatched PR information cannot authorize Done. Existing independent-team
+  cards in hidden To commit, To push or To open PR columns stay there and are ignored: do not migrate
+  or delete them, and do not dispatch Git steps for them. The shorter layout does not bypass the
+  existing test, review or Git-policy gates. For default teams, when the Coordinator moves a card
+  to `done` from Review or a git column, the hub routes it to the first later column whose
+  auto-switch is OFF, or to Done if all are ON. The hub returns the ON steps passed along the way
+  (`git_steps`: `commit`, `push`, `open_pr`, `merge_pr`) and the task's branch name (`branch`),
+  which the Coordinator hands to the git-coder. In a git repository with no remote the card stops
+  in To push, and without `gh` on PATH it stops in To open PR, whatever the switches say; the task
+  log says why. Dragging a card forward along the default-team line counts as the user's OK for
+  every step it passes, and the hub notifies the Coordinator to run them. Leaving a git column
+  whose switch is OFF requires a reason quoting the user's OK. The team can never move a card
+  backward from a git column. Git columns do not count toward the WIP limit. Every move, edit,
   result and comment goes to the task's activity log with who made it. The hub enforces the gates:
   workers only read the Board; agents never edit the title, description or priority; the Coordinator
   creates tasks in Backlog and queues only subtasks of a task you queued; at most `wip_limit` tasks
   are in progress. The flow is: Coordinator writes the brief, plan and acceptance criteria into the task Details →
-  coder implements and tests (stays in Working until tests are green) → one reviewer pass checks only critical things
-  across the full diff. If clean, the card moves to Done and the hub routes it along the git line. If changes are requested,
-  the card stays in Review for the user; when the user moves it back to Working (or asks for a fix), a fresh coder fixes
-  the findings, runs tests, and a new full review runs. Medium and low findings no longer exist. You may move any task anywhere;
+  coder implements and tests (stays in Working until tests are green) → a reviewer pass checks only critical things
+  across the full diff. For default teams, a clean review routes the card through the git line. For independent
+  teams, Review routes to To merge; Done requires a trusted check that the matching PR is merged. If changes are
+  requested, the card stays in Review for the user; when the user moves it back to Working (or asks for a fix), a
+  fresh coder fixes the findings, runs tests, and another full review runs. Each review-fix or supported CI-fix round
+  gets a separate numbered commit from the git-coder after applicable gates pass; no CI retry automation is implied.
+  Medium and low findings no longer exist. You may move any task anywhere;
   a move that skips a gate is logged as "moved by you".
   `jg-team-dev task` (`list`, `show`, `create`, `edit`, `details`, `move`, `result`, `comment`,
   `delete`, `log`, `export`) drives it from a terminal or a session.
 
 - **Board view**: a Coordinator's chat header has two tabs, **Chat** (the default) and **Board**.
-  The Board shows the workspace's ten columns with their counts, scrolling sideways in a narrow
+  Default teams see ten columns; independent teams see seven. The Board shows the current team's
+  columns with their counts, scrolling sideways in a narrow
   window; Done shows the 20 newest tasks, with "Show all". "+" in Backlog and On Queue adds a task
   (a title is enough). A card shows its key, title, priority, the worker on it (`↳ reviewer`),
   the review decision and *Waiting for you* or *Waiting: usage limit*; move it with ← → or
@@ -209,11 +229,12 @@ makes the card wait in its column for your OK:
 2. `auto_push`: push that branch to the remote (a plain push).
 3. `auto_open_pr`: open a pull request for it with `gh`, against the repository's default branch.
 4. `auto_merge_pr`: merge the pull request once its checks pass (using `gh pr merge <n> --merge`
-   without `--delete-branch`, deleting the remote branch with `git push origin --delete`, removing
-   the worktree, and deleting the local branch with `git branch -d`), and fast-forward your local
-   default branch when the main worktree is clean and on it.
+   by default, without `--delete-branch`; use `--squash` only when the user's merge setting
+   explicitly allows it), delete the remote branch with `git push origin --delete`, remove the
+   worktree, and delete the local branch with `git branch -d`. The local default branch stays
+   unchanged.
 
-The team never commits, merges or pushes on `main`, and force-push is never allowed, under any
+The team never writes directly to the default branch, and force-push is never allowed, under any
 setting. Opening and merging pull requests needs a git remote and the GitHub CLI (`gh`), logged
 in. Inspect the live policy at any time with `jg-team-dev git-policy`: it prints the four
 switches, the branch pattern and the "never" line.
@@ -223,6 +244,8 @@ to GitHub) unless `auto_open_pr` is already set, and the old main-branch switch 
 next save writes only the new keys. On the Board, cards that were in the old To merge column (committed,
 not merged) move to To push. Cards that were already in To push had been merged into your local
 `main`: the team no longer pushes `main`, so push it yourself and move them to Done.
+This historical config migration is separate from independent-team layout: cards already in hidden
+To commit, To push or To open PR columns stay there and are ignored, not migrated.
 
 An Antigravity worker cannot ask for permission: a headless `agy` run denies every tool call
 that needs it (shell commands included), and `--mode auto` is not available on every account.

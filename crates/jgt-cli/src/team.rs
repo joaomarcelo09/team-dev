@@ -5,11 +5,15 @@
 use crate::settings;
 use anyhow::{Context, Result, bail};
 use jgt_core::{
-    Harness, HubClient, RETIRED, ReconnectMode, Session, SessionStatus, TeamAgents, procs, short_id,
-    api::{EndRequest, HealthResponse, PatchSessionRequest, ResetRequest, ResetResponse, SessionsResponse},
+    Harness, HubClient, RETIRED, ReconnectMode, Session, SessionStatus, TeamAgents,
+    api::{
+        EndRequest, HealthResponse, PatchSessionRequest, ResetRequest, ResetResponse,
+        SessionsResponse,
+    },
     config::Config,
-    launch,
-    paths,
+    launch, paths, procs,
+    repository_identity::{RepositoryIdentity, RepositoryIdentityStore},
+    short_id,
     team::{self, PLUGIN_NAME},
 };
 use serde_json::{Value, json};
@@ -25,6 +29,344 @@ pub const COORDINATOR_POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub const COORDINATOR_POLL_TIMEOUT: Duration = Duration::from_secs(20);
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, PartialEq, Eq)]
+enum RepositoryIdentityRegistration {
+    Registered,
+    Unchanged,
+    SkippedSandbox,
+    UntrustedHost,
+    HubUnavailable,
+    ActiveSandboxSession,
+    AmbiguousHubState,
+    MissingOrigin,
+    UnsupportedOrigin,
+    ConflictingBinding,
+    StoreUnavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProjectSessionState {
+    Clear,
+    ActiveSandbox,
+    Ambiguous,
+}
+
+fn session_can_still_write(session: &Session) -> bool {
+    session.status != SessionStatus::Ended
+        || session
+            .pid
+            .is_none_or(|pid| jgt_core::procs::is_alive(pid, session.pid_start))
+}
+
+fn project_session_state(sessions: &[Session], project: &Path) -> ProjectSessionState {
+    let project_text = project.to_string_lossy();
+    let project_root = team::project_folder(&project_text);
+
+    for session in sessions
+        .iter()
+        .filter(|session| session_can_still_write(session))
+    {
+        let cwd_matches = session.cwd.as_deref().map(|cwd| {
+            if team::project_folder(cwd) == project_root {
+                return Some(true);
+            }
+            match Path::new(cwd).canonicalize() {
+                Ok(cwd) => Some(cwd.starts_with(project)),
+                Err(_) if Path::new(cwd).starts_with(project) => Some(true),
+                Err(_) => None,
+            }
+        });
+
+        match session.sandbox_project.as_deref() {
+            Some(path) => match Path::new(path).canonicalize() {
+                Ok(path) if path == project => return ProjectSessionState::ActiveSandbox,
+                Ok(_) if cwd_matches == Some(Some(true)) => return ProjectSessionState::Ambiguous,
+                Ok(_) => {}
+                Err(_) => return ProjectSessionState::Ambiguous,
+            },
+            None => match cwd_matches.flatten() {
+                Some(false) => {}
+                Some(true) | None => return ProjectSessionState::Ambiguous,
+            },
+        }
+    }
+
+    ProjectSessionState::Clear
+}
+
+fn host_data_dir_matches(data_dir: &Path, health: &HealthResponse) -> bool {
+    let Ok(data_dir) = data_dir.canonicalize() else {
+        return false;
+    };
+    let Ok(db_path) = Path::new(&health.db_path).canonicalize() else {
+        return false;
+    };
+    db_path.parent() == Some(data_dir.as_path())
+}
+
+fn register_repository_identity_after_session_check(
+    data_dir: &Path,
+    project: &Path,
+    sessions: &[Session],
+    coordinator_found: bool,
+    origin: impl FnOnce() -> Option<String>,
+) -> RepositoryIdentityRegistration {
+    let store = RepositoryIdentityStore::new(data_dir);
+    let existing = match store.lookup(project) {
+        Ok(existing) => existing,
+        Err(_) => return RepositoryIdentityRegistration::StoreUnavailable,
+    };
+    let session_state = project_session_state(sessions, project);
+
+    // A pinned identity is immutable. In particular, do not consult a mutable origin while a
+    // sandbox session is running or when a Coordinator was found for this project.
+    if existing.is_some() {
+        return RepositoryIdentityRegistration::Unchanged;
+    }
+    if coordinator_found {
+        return match session_state {
+            ProjectSessionState::Ambiguous => RepositoryIdentityRegistration::AmbiguousHubState,
+            ProjectSessionState::Clear | ProjectSessionState::ActiveSandbox => {
+                RepositoryIdentityRegistration::ActiveSandboxSession
+            }
+        };
+    }
+    match session_state {
+        ProjectSessionState::Clear => {}
+        ProjectSessionState::ActiveSandbox => {
+            return RepositoryIdentityRegistration::ActiveSandboxSession;
+        }
+        ProjectSessionState::Ambiguous => return RepositoryIdentityRegistration::AmbiguousHubState,
+    }
+
+    let Some(origin) = origin() else {
+        return if block_existing_identity(&store, project, false) {
+            RepositoryIdentityRegistration::MissingOrigin
+        } else {
+            RepositoryIdentityRegistration::StoreUnavailable
+        };
+    };
+
+    let candidate = match RepositoryIdentity::from_origin(project, &origin) {
+        Ok(candidate) => candidate,
+        Err(_) => {
+            return if block_existing_identity(&store, project, false) {
+                RepositoryIdentityRegistration::UnsupportedOrigin
+            } else {
+                RepositoryIdentityRegistration::StoreUnavailable
+            };
+        }
+    };
+
+    match store.register(candidate.clone()) {
+        Ok(()) => RepositoryIdentityRegistration::Registered,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            match store.lookup(project) {
+                Ok(Some(current)) if current == candidate => {
+                    RepositoryIdentityRegistration::Unchanged
+                }
+                Ok(Some(_)) => {
+                    if block_existing_identity(&store, project, true) {
+                        RepositoryIdentityRegistration::ConflictingBinding
+                    } else {
+                        RepositoryIdentityRegistration::StoreUnavailable
+                    }
+                }
+                Ok(None) => RepositoryIdentityRegistration::ConflictingBinding,
+                Err(_) => RepositoryIdentityRegistration::StoreUnavailable,
+            }
+        }
+        Err(_) => RepositoryIdentityRegistration::StoreUnavailable,
+    }
+}
+
+fn block_existing_identity(store: &RepositoryIdentityStore, project: &Path, exists: bool) -> bool {
+    !exists || store.block(project).is_ok()
+}
+
+fn register_project_repository_identities(
+    data_dir: &Path,
+    project: &Path,
+    sessions: &[Session],
+    coordinator_found: bool,
+) -> RepositoryIdentityRegistration {
+    if crate::worktree::repo_root(project).is_some() {
+        return register_repository_identity_after_session_check(
+            data_dir,
+            project,
+            sessions,
+            coordinator_found,
+            || selected_origin(project),
+        );
+    }
+
+    match project_session_state(sessions, project) {
+        ProjectSessionState::Ambiguous => return RepositoryIdentityRegistration::AmbiguousHubState,
+        ProjectSessionState::ActiveSandbox => {
+            return RepositoryIdentityRegistration::ActiveSandboxSession;
+        }
+        ProjectSessionState::Clear if coordinator_found => {
+            return RepositoryIdentityRegistration::ActiveSandboxSession;
+        }
+        ProjectSessionState::Clear => {}
+    }
+
+    let children = crate::worktree::child_repos(project);
+    if children.is_empty() {
+        return RepositoryIdentityRegistration::MissingOrigin;
+    }
+    let store = RepositoryIdentityStore::new(data_dir);
+    let mut result = RepositoryIdentityRegistration::Unchanged;
+    for child in children {
+        let existing = match store.lookup(&child) {
+            Ok(existing) => existing,
+            Err(_) => return RepositoryIdentityRegistration::StoreUnavailable,
+        };
+        let origin = selected_origin(&child);
+        let candidate = origin
+            .as_deref()
+            .and_then(|origin| RepositoryIdentity::from_origin(&child, origin).ok());
+        let child_result = if let Some(existing) = existing {
+            if candidate.as_ref() == Some(&existing) {
+                RepositoryIdentityRegistration::Unchanged
+            } else if store.block(&child).is_err() {
+                RepositoryIdentityRegistration::StoreUnavailable
+            } else if origin.is_none() {
+                RepositoryIdentityRegistration::MissingOrigin
+            } else if candidate.is_none() {
+                RepositoryIdentityRegistration::UnsupportedOrigin
+            } else {
+                RepositoryIdentityRegistration::ConflictingBinding
+            }
+        } else {
+            register_repository_identity_after_session_check(data_dir, &child, &[], false, || {
+                origin
+            })
+        };
+        match child_result {
+            RepositoryIdentityRegistration::Registered
+            | RepositoryIdentityRegistration::Unchanged => {}
+            error => {
+                result = error;
+            }
+        }
+    }
+    result
+}
+
+fn selected_origin(project: &Path) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(project)
+        .args(["remote", "get-url", "origin"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let output = String::from_utf8(output.stdout).ok()?;
+    let origin = output.strip_suffix('\n').unwrap_or(&output);
+    let origin = origin.strip_suffix('\r').unwrap_or(origin);
+    (!origin.is_empty()).then(|| origin.to_string())
+}
+
+fn report_repository_identity_registration(result: RepositoryIdentityRegistration) {
+    let message = match result {
+        RepositoryIdentityRegistration::Registered | RepositoryIdentityRegistration::Unchanged => {
+            return;
+        }
+        RepositoryIdentityRegistration::SkippedSandbox => {
+            "trusted repository identity cannot be registered from a sandbox; run `jg-team-dev start` on the host"
+        }
+        RepositoryIdentityRegistration::UntrustedHost => {
+            "the host data directory could not be verified; repository identity registration was skipped"
+        }
+        RepositoryIdentityRegistration::HubUnavailable => {
+            "trusted Hub session state is unavailable; repository identity registration was skipped"
+        }
+        RepositoryIdentityRegistration::ActiveSandboxSession => {
+            "a sandboxed session can still write this project; repository identity was not read or registered"
+        }
+        RepositoryIdentityRegistration::AmbiguousHubState => {
+            "the Hub could not establish session provenance for this project; repository identity registration was skipped"
+        }
+        RepositoryIdentityRegistration::MissingOrigin => {
+            "no single origin was found for the owning project; configure an HTTPS or SSH origin on github.com or gitlab.com and run `jg-team-dev start` on the host"
+        }
+        RepositoryIdentityRegistration::UnsupportedOrigin => {
+            "the origin is unsupported, ambiguous or unsafe; use a plain HTTPS or SSH origin on public github.com or gitlab.com (self-hosted providers are not supported)"
+        }
+        RepositoryIdentityRegistration::ConflictingBinding => {
+            "the origin differs from the existing host identity; the binding was left unchanged, so ask the host operator to review the repository identity"
+        }
+        RepositoryIdentityRegistration::StoreUnavailable => {
+            "the host repository identity store is unavailable; check its host-side permissions before retrying"
+        }
+    };
+    eprintln!("jg-team-dev: merge verification remains closed: {message}.");
+}
+
+fn existing_coordinator_in(sessions: &[Session], folder: &Path) -> Option<Session> {
+    let folder_text = folder.to_string_lossy();
+    let folder = team::project_folder(&folder_text);
+    sessions
+        .iter()
+        .filter(|session| {
+            session.is_coordinator()
+                && session.status != SessionStatus::Ended
+                && session
+                    .cwd
+                    .as_deref()
+                    .is_some_and(|cwd| team::project_folder(cwd) == folder)
+        })
+        .max_by_key(|session| session.last_seen_at)
+        .cloned()
+}
+
+async fn repository_identity_preflight(
+    client: &HubClient,
+    data_dir: &Path,
+    project: &Path,
+    folder: &Path,
+    health: &HealthResponse,
+    sandbox_token_present: bool,
+) -> (Option<Session>, bool, RepositoryIdentityRegistration) {
+    if sandbox_token_present {
+        return (None, false, RepositoryIdentityRegistration::SkippedSandbox);
+    }
+    if !host_data_dir_matches(data_dir, health) {
+        return (None, false, RepositoryIdentityRegistration::UntrustedHost);
+    }
+
+    let store = RepositoryIdentityStore::new(data_dir);
+    let _registration_lock = match store.registration_lock() {
+        Ok(lock) => lock,
+        Err(_) => {
+            return (
+                None,
+                false,
+                RepositoryIdentityRegistration::StoreUnavailable,
+            );
+        }
+    };
+    let all: SessionsResponse = match client.get("/v1/sessions?archived=true").await {
+        Ok(all) => all,
+        Err(_) => return (None, false, RepositoryIdentityRegistration::HubUnavailable),
+    };
+    let coordinator = existing_coordinator_in(&all.sessions, folder);
+    let result = register_project_repository_identities(
+        data_dir,
+        project,
+        &all.sessions,
+        coordinator.is_some(),
+    );
+    (coordinator, true, result)
+}
 
 struct FileLock {
     file: std::fs::File,
@@ -70,18 +412,43 @@ fn write_atomic(path: &Path, content: &str) -> Result<()> {
 
 /// Skills bundled into the binary and written to the plugin folder at start.
 const SKILLS: &[(&str, &str)] = &[
-    ("coordinator", include_str!("../../../skills/coordinator/SKILL.md")),
+    (
+        "coordinator",
+        include_str!("../../../skills/coordinator/SKILL.md"),
+    ),
     ("coder", include_str!("../../../skills/coder/SKILL.md")),
-    ("reviewer", include_str!("../../../skills/reviewer/SKILL.md")),
-    ("git-coder", include_str!("../../../skills/git-coder/SKILL.md")),
+    (
+        "reviewer",
+        include_str!("../../../skills/reviewer/SKILL.md"),
+    ),
+    (
+        "git-coder",
+        include_str!("../../../skills/git-coder/SKILL.md"),
+    ),
 ];
 
 /// Files a skill reads on demand, written next to its `SKILL.md` at start.
 const SKILL_EXTRAS: &[(&str, &str, &str)] = &[
-    ("coordinator", "git.md", include_str!("../../../skills/coordinator/git.md")),
-    ("coordinator", "reset.md", include_str!("../../../skills/coordinator/reset.md")),
-    ("coordinator", "briefs.md", include_str!("../../../skills/coordinator/briefs.md")),
-    ("coordinator", "usage-limit.md", include_str!("../../../skills/coordinator/usage-limit.md")),
+    (
+        "coordinator",
+        "git.md",
+        include_str!("../../../skills/coordinator/git.md"),
+    ),
+    (
+        "coordinator",
+        "reset.md",
+        include_str!("../../../skills/coordinator/reset.md"),
+    ),
+    (
+        "coordinator",
+        "briefs.md",
+        include_str!("../../../skills/coordinator/briefs.md"),
+    ),
+    (
+        "coordinator",
+        "usage-limit.md",
+        include_str!("../../../skills/coordinator/usage-limit.md"),
+    ),
 ];
 
 /// Writes the plugin (manifest + skills) into `dir`, replacing what an older version wrote.
@@ -93,7 +460,10 @@ pub fn write_plugin(dir: &Path) -> Result<()> {
         "version": env!("CARGO_PKG_VERSION"),
         "description": "jg-team-dev team roles: the Coordinator and its workers",
     });
-    write_atomic(&manifest.join("plugin.json"), &serde_json::to_string_pretty(&meta)?)?;
+    write_atomic(
+        &manifest.join("plugin.json"),
+        &serde_json::to_string_pretty(&meta)?,
+    )?;
     for (name, text) in SKILLS {
         let skill = dir.join("skills").join(name);
         std::fs::create_dir_all(&skill)?;
@@ -115,7 +485,9 @@ pub fn write_plugin(dir: &Path) -> Result<()> {
         let skill = dir.join("skills").join(name);
         for entry in std::fs::read_dir(&skill)?.flatten() {
             let file_name = entry.file_name();
-            let Some(file) = file_name.to_str() else { continue };
+            let Some(file) = file_name.to_str() else {
+                continue;
+            };
             // Leave a concurrent writer's `write_atomic` temp file alone.
             if file.contains(".tmp-") {
                 continue;
@@ -142,9 +514,21 @@ fn prepare_files_in(files: &Path) -> Result<()> {
     let exe = std::env::current_exe().context("locating the jg-team-dev executable")?;
     let exe = exe.canonicalize().unwrap_or(exe);
     std::fs::create_dir_all(files)?;
-    write_atomic(&files.join("settings.json"), &serde_json::to_string_pretty(&settings::claude_settings(&exe))?)?;
-    write_atomic(&files.join("settings-coordinator.json"), &serde_json::to_string_pretty(&settings::claude_settings_for_role(&exe, Some(jgt_core::model::COORDINATOR)))?)?;
-    write_atomic(&files.join("mcp.json"), &serde_json::to_string_pretty(&settings::mcp_config(&exe))?)?;
+    write_atomic(
+        &files.join("settings.json"),
+        &serde_json::to_string_pretty(&settings::claude_settings(&exe))?,
+    )?;
+    write_atomic(
+        &files.join("settings-coordinator.json"),
+        &serde_json::to_string_pretty(&settings::claude_settings_for_role(
+            &exe,
+            Some(jgt_core::model::COORDINATOR),
+        ))?,
+    )?;
+    write_atomic(
+        &files.join("mcp.json"),
+        &serde_json::to_string_pretty(&settings::mcp_config(&exe))?,
+    )?;
     write_plugin(&files.join("plugin"))?;
     Ok(())
 }
@@ -159,8 +543,15 @@ pub fn prepare_worker_files(harness: Harness) -> Result<PathBuf> {
 
 fn prepare_worker_files_in(files: &Path, harness: Harness) -> Result<()> {
     prepare_files_in(files)?;
-    let adapter = jgt_core::harness::adapter(harness).with_context(|| format!("{} cannot run workers", harness.label()))?;
-    adapter.install(files).with_context(|| format!("writing the {} worker files in {}", harness.label(), files.display()))
+    let adapter = jgt_core::harness::adapter(harness)
+        .with_context(|| format!("{} cannot run workers", harness.label()))?;
+    adapter.install(files).with_context(|| {
+        format!(
+            "writing the {} worker files in {}",
+            harness.label(),
+            files.display()
+        )
+    })
 }
 
 /// Marks `folder` trusted in Claude Code's `~/.claude.json`, which `claude --bg` requires.
@@ -173,19 +564,26 @@ pub fn trust(claude_json: &Path, folder: &Path) -> Result<bool> {
     let _lock = FileLock::acquire(&lock_path)?;
 
     let mut root: Value = match std::fs::read_to_string(claude_json) {
-        Ok(text) => serde_json::from_str(&text).with_context(|| format!("{} is not valid JSON", claude_json.display()))?,
+        Ok(text) => serde_json::from_str(&text)
+            .with_context(|| format!("{} is not valid JSON", claude_json.display()))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
         Err(e) => return Err(e).with_context(|| format!("reading {}", claude_json.display())),
     };
     let key = folder.to_string_lossy().into_owned();
-    let root_obj = root.as_object_mut().context("~/.claude.json is not a JSON object")?;
+    let root_obj = root
+        .as_object_mut()
+        .context("~/.claude.json is not a JSON object")?;
     let projects = root_obj.entry("projects").or_insert_with(|| json!({}));
     let project = projects
         .as_object_mut()
         .context("`projects` in ~/.claude.json is not an object")?
         .entry(key)
         .or_insert_with(|| json!({}));
-    if project.get("hasTrustDialogAccepted").and_then(Value::as_bool) == Some(true) {
+    if project
+        .get("hasTrustDialogAccepted")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
         return Ok(false);
     }
     project
@@ -235,7 +633,10 @@ where
 
 /// All non-ended Coordinators of `folder`.
 pub async fn existing_coordinators(client: &HubClient, folder: &Path) -> Result<Vec<Session>> {
-    let all: SessionsResponse = client.get("/v1/sessions?archived=true").await.context("hub unreachable")?;
+    let all: SessionsResponse = client
+        .get("/v1/sessions?archived=true")
+        .await
+        .context("hub unreachable")?;
     let folder_str = folder.to_string_lossy();
     let folder_norm = team::project_folder(&folder_str);
     Ok(all
@@ -244,21 +645,29 @@ pub async fn existing_coordinators(client: &HubClient, folder: &Path) -> Result<
         .filter(|s| {
             s.is_coordinator()
                 && s.status != SessionStatus::Ended
-                && s.cwd.as_deref().is_some_and(|c| team::project_folder(c) == folder_norm)
+                && s.cwd
+                    .as_deref()
+                    .is_some_and(|c| team::project_folder(c) == folder_norm)
         })
         .collect())
 }
 
 /// The folder's Coordinator, if one was started before and its context still exists.
 async fn existing(client: &HubClient, folder: &Path) -> Result<Option<Session>> {
-    Ok(existing_coordinators(client, folder).await?.into_iter().max_by_key(|s| s.last_seen_at))
+    Ok(existing_coordinators(client, folder)
+        .await?
+        .into_iter()
+        .max_by_key(|s| s.last_seen_at))
 }
 
 async fn end_coordinator(client: &HubClient, id: &str) -> Result<()> {
     let _: Session = client
         .post(
             &format!("/v1/sessions/{id}/end"),
-            &EndRequest { reason: format!("{RETIRED}: duplicate Coordinator ended"), gone: true },
+            &EndRequest {
+                reason: format!("{RETIRED}: duplicate Coordinator ended"),
+                gone: true,
+            },
         )
         .await
         .context("hub unreachable")?;
@@ -309,7 +718,9 @@ where
         let fut = check();
         async move {
             let list = fut.await?;
-            Ok(list.into_iter().max_by_key(|s| (s.created_at, s.last_seen_at)))
+            Ok(list
+                .into_iter()
+                .max_by_key(|s| (s.created_at, s.last_seen_at)))
         }
     })
     .await?;
@@ -334,7 +745,9 @@ where
         let fut = check();
         async move {
             let list = fut.await?;
-            Ok(list.into_iter().max_by_key(|s| (s.created_at, s.last_seen_at)))
+            Ok(list
+                .into_iter()
+                .max_by_key(|s| (s.created_at, s.last_seen_at)))
         }
     })
     .await?;
@@ -348,12 +761,14 @@ where
 
 pub async fn start(folder: Option<PathBuf>) -> Result<()> {
     let folder = folder.map(Ok).unwrap_or_else(std::env::current_dir)?;
-    let folder = folder.canonicalize().with_context(|| format!("{} does not exist", folder.display()))?;
+    let folder = folder
+        .canonicalize()
+        .with_context(|| format!("{} does not exist", folder.display()))?;
     if !folder.is_dir() {
         bail!("{} is not a folder", folder.display());
     }
     let client = HubClient::default();
-    client
+    let health: HealthResponse = client
         .get::<HealthResponse>("/v1/health")
         .await
         .context("the hub must be running: systemctl --user enable --now jg-team-dev-hub")?;
@@ -362,15 +777,45 @@ pub async fn start(folder: Option<PathBuf>) -> Result<()> {
     // team is a default (unwrapped) team.
     let config = Config::load();
     if let Err(error) = config.team.register(&folder) {
-        eprintln!("jg-team-dev: could not record the team type for {}: {error}", folder.display());
+        eprintln!(
+            "jg-team-dev: could not record the team type for {}: {error}",
+            folder.display()
+        );
     }
     let sandboxed = jgt_core::sandbox::is_independent(&folder);
+    let preflight = if sandboxed {
+        let data_dir = paths::data_dir();
+        let project = jgt_core::registry::project_root(&data_dir, &folder);
+        let (coordinator, sessions_checked, result) = repository_identity_preflight(
+            &client,
+            &data_dir,
+            &project,
+            &folder,
+            &health,
+            jgt_core::sandbox_token::is_present(),
+        )
+        .await;
+        report_repository_identity_registration(result);
+        Some((coordinator, sessions_checked))
+    } else {
+        None
+    };
 
-    if let Some(session) = existing(&client, &folder).await? {
+    let existing_session = match preflight {
+        Some((session, true)) => session,
+        _ => existing(&client, &folder).await?,
+    };
+    if let Some(session) = existing_session {
         if session.status.is_connected() {
-            println!("The Coordinator for {} is already running ({}).", folder.display(), session.id);
+            println!(
+                "The Coordinator for {} is already running ({}).",
+                folder.display(),
+                session.id
+            );
         } else {
-            let output = launch::reconnect(&client, &session, ReconnectMode::Background).await.map_err(anyhow::Error::msg)?;
+            let output = launch::reconnect(&client, &session, ReconnectMode::Background)
+                .await
+                .map_err(anyhow::Error::msg)?;
             println!("Waking the Coordinator for {}: {output}", folder.display());
         }
         return Ok(());
@@ -383,10 +828,13 @@ pub async fn start(folder: Option<PathBuf>) -> Result<()> {
     let files = prepare_files()?;
 
     let agents = TeamAgents::resolve(&config.team, &folder);
-    agents.write(&folder).with_context(|| format!("writing .team/agents.json for {}", folder.display()))?;
+    agents
+        .write(&folder)
+        .with_context(|| format!("writing .team/agents.json for {}", folder.display()))?;
     println!("{}", agents.describe());
 
-    let claude = launch::find_program("claude", config.commands.claude.as_deref()).map_err(anyhow::Error::msg)?;
+    let claude = launch::find_program("claude", config.commands.claude.as_deref())
+        .map_err(anyhow::Error::msg)?;
     let plan = coordinator_plan(claude.clone(), &folder, &files, &config, None, sandboxed);
     let config_for_spawn = config.clone();
     let folder_for_spawn = folder.clone();
@@ -414,7 +862,8 @@ pub async fn start(folder: Option<PathBuf>) -> Result<()> {
         async move {
             trust(&claude_json, &folder)?;
             let plan = coordinator_plan(claude, &folder, &files, &config, None, sandboxed);
-            let out = tokio::task::spawn_blocking(move || launch::spawn_in_team(&plan, &config, &folder))
+            let out =
+                tokio::task::spawn_blocking(move || launch::spawn_in_team(&plan, &config, &folder))
                 .await?
                 .map_err(anyhow::Error::msg)?;
             *relaunch_output.lock().unwrap() = Some(out);
@@ -496,7 +945,8 @@ fn reset_route(token: Option<String>) -> ResetRoute {
 /// sandbox the hub starts the replacement on the host; outside, this process starts it itself.
 pub async fn reset(summary: Option<PathBuf>) -> Result<()> {
     let client = HubClient::default();
-    let pid = procs::harness_pid().context("run `jg-team-dev reset` from the Coordinator's session")?;
+    let pid =
+        procs::harness_pid().context("run `jg-team-dev reset` from the Coordinator's session")?;
     let old: Session = client
         .get(&format!("/v1/resolve?pid={pid}"))
         .await
@@ -518,7 +968,9 @@ fn summary_path(folder: &Path, summary: Option<PathBuf>) -> Result<Option<PathBu
     if !p.is_file() {
         bail!("summary {} does not exist; write it first", p.display());
     }
-    Ok(Some(p.strip_prefix(folder).map(Path::to_path_buf).unwrap_or(p)))
+    Ok(Some(
+        p.strip_prefix(folder).map(Path::to_path_buf).unwrap_or(p),
+    ))
 }
 
 /// A reset asked from inside bwrap: the hub (on the host) validates the launch token, takes the
@@ -560,7 +1012,10 @@ async fn request_sandbox_reset(
     client
         .post(
             &format!("/v1/sessions/{}/reset", old.id),
-            &ResetRequest { token: token.to_string(), summary },
+            &ResetRequest {
+                token: token.to_string(),
+                summary,
+            },
         )
         .await
         .context("could not ask the host to reset the Coordinator")
@@ -602,9 +1057,17 @@ async fn start_host_replacement(
 
     // Start the fresh Coordinator first: if that fails, the current one stays in charge.
     let sandboxed = tagged_project.is_some() || jgt_core::sandbox::is_independent(&folder);
-    let claude = launch::find_program("claude", config.commands.claude.as_deref()).map_err(anyhow::Error::msg)?;
+    let claude = launch::find_program("claude", config.commands.claude.as_deref())
+        .map_err(anyhow::Error::msg)?;
     let note = handover_note(summary.as_deref());
-    let plan = coordinator_plan(claude.clone(), &folder, files, config, Some(&note), sandboxed);
+    let plan = coordinator_plan(
+        claude.clone(),
+        &folder,
+        files,
+        config,
+        Some(&note),
+        sandboxed,
+    );
     let config_for_spawn = config.clone();
     let folder_for_spawn = folder.clone();
     let output = tokio::task::spawn_blocking(move || match tagged_project {
@@ -628,11 +1091,20 @@ async fn reset_on_host_with(
     let _: Session = client
         .post(
             &format!("/v1/sessions/{}/end", old.id),
-            &EndRequest { reason: format!("{RETIRED}: a fresh Coordinator took over"), gone: true },
+            &EndRequest {
+                reason: format!("{RETIRED}: a fresh Coordinator took over"),
+                gone: true,
+            },
         )
         .await?;
     let _: Session = client
-        .patch(&format!("/v1/sessions/{}", old.id), &PatchSessionRequest { archived: Some(true), ..Default::default() })
+        .patch(
+            &format!("/v1/sessions/{}", old.id),
+            &PatchSessionRequest {
+                archived: Some(true),
+                ..Default::default()
+            },
+        )
         .await?;
     stop_retired(&claude, &old.external_id)?;
 
@@ -649,7 +1121,10 @@ async fn reset_on_host_with(
 /// a retired Coordinator is never woken again.
 fn stop_retired(claude: &Path, external_id: &str) -> Result<()> {
     let mut stop = Command::new("sh");
-    stop.args(["-c", "sleep 15; \"$0\" stop \"$1\"; sleep 3; exec \"$0\" rm \"$1\""])
+    stop.args([
+        "-c",
+        "sleep 15; \"$0\" stop \"$1\"; sleep 3; exec \"$0\" rm \"$1\"",
+    ])
         .arg(claude)
         .arg(short_id(external_id))
         .stdin(Stdio::null())
@@ -669,12 +1144,22 @@ mod tests {
         let files = temp("oc-install");
         prepare_worker_files_in(&files, Harness::Opencode).unwrap();
         for skill in jgt_core::team::WORKER_SKILLS {
-            let agent = files.join("opencode/agents").join(format!("jgt-{skill}.md"));
-            let text = std::fs::read_to_string(&agent).unwrap_or_else(|e| panic!("{}: {e}", agent.display()));
-            assert!(text.starts_with(&format!("---\ndescription: jg-team-dev {skill} worker\n")), "{text}");
+            let agent = files
+                .join("opencode/agents")
+                .join(format!("jgt-{skill}.md"));
+            let text = std::fs::read_to_string(&agent)
+                .unwrap_or_else(|e| panic!("{}: {e}", agent.display()));
+            assert!(
+                text.starts_with(&format!("---\ndescription: jg-team-dev {skill} worker\n")),
+                "{text}"
+            );
         }
         // Workers load them through `OPENCODE_CONFIG_DIR`, our folder; `~/.config/opencode` is untouched.
-        assert!(std::fs::read_dir(files.join("opencode")).unwrap().all(|e| e.unwrap().file_name() == "agents"));
+        assert!(
+            std::fs::read_dir(files.join("opencode"))
+                .unwrap()
+                .all(|e| e.unwrap().file_name() == "agents")
+        );
         let _ = std::fs::remove_dir_all(&files);
     }
 
@@ -683,6 +1168,457 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn identity_project(root: &Path) -> PathBuf {
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        project.canonicalize().unwrap()
+    }
+
+    fn identity_child(project: &Path, name: &str, origin: Option<&str>) -> PathBuf {
+        let child = project.join(name);
+        std::fs::create_dir_all(&child).unwrap();
+        assert!(
+            Command::new("git")
+                .arg("init")
+                .arg("-q")
+                .arg(&child)
+                .status()
+                .unwrap()
+                .success()
+        );
+        if let Some(origin) = origin {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&child)
+                    .args(["remote", "add", "origin", origin])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        child.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn multi_repo_registers_each_child_and_blocks_changed_origins() {
+        let root = temp("identity-multi-children");
+        let project = identity_project(&root);
+        let data_dir = root.join("host-data");
+        let first = identity_child(&project, "first", Some("https://github.com/acme/first.git"));
+        let second = identity_child(&project, "second", Some("git@gitlab.com:acme/second.git"));
+        let store = RepositoryIdentityStore::new(&data_dir);
+        assert_eq!(
+            register_project_repository_identities(&data_dir, &project, &[], false),
+            RepositoryIdentityRegistration::Unchanged
+        );
+        assert_eq!(
+            store.lookup(&first).unwrap().unwrap().repository(),
+            "acme/first"
+        );
+        assert_eq!(
+            store.lookup(&second).unwrap().unwrap().repository(),
+            "acme/second"
+        );
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&first)
+                .args([
+                    "remote",
+                    "set-url",
+                    "origin",
+                    "https://github.com/acme/other.git"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            register_project_repository_identities(&data_dir, &project, &[], false),
+            RepositoryIdentityRegistration::ConflictingBinding
+        );
+        assert!(store.lookup(&first).unwrap().is_none());
+        assert!(store.lookup(&second).unwrap().is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn multi_repo_missing_and_unsupported_origins_fail_closed() {
+        let root = temp("identity-multi-invalid");
+        let project = identity_project(&root);
+        let data_dir = root.join("host-data");
+        let missing = identity_child(&project, "missing", None);
+        let unsupported = identity_child(
+            &project,
+            "unsupported",
+            Some("https://example.test/acme/repo.git"),
+        );
+        let store = RepositoryIdentityStore::new(&data_dir);
+        assert_eq!(
+            register_project_repository_identities(&data_dir, &project, &[], false),
+            RepositoryIdentityRegistration::UnsupportedOrigin
+        );
+        assert!(store.lookup(&missing).unwrap().is_none());
+        assert!(store.lookup(&unsupported).unwrap().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn multi_repo_checks_owning_project_sessions_before_children() {
+        let root = temp("identity-multi-session");
+        let project = identity_project(&root);
+        let data_dir = root.join("host-data");
+        let child = identity_child(&project, "child", Some("https://github.com/acme/child.git"));
+        let session = identity_session(&project, Some("coder"), true);
+        assert_eq!(
+            register_project_repository_identities(&data_dir, &project, &[session], false),
+            RepositoryIdentityRegistration::ActiveSandboxSession
+        );
+        assert!(
+            RepositoryIdentityStore::new(&data_dir)
+                .lookup(&child)
+                .unwrap()
+                .is_none()
+        );
+        let ambiguous = identity_session(&project, Some("coder"), false);
+        assert_eq!(
+            register_project_repository_identities(&data_dir, &project, &[ambiguous], false),
+            RepositoryIdentityRegistration::AmbiguousHubState
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn single_repo_project_registration_remains_pinned() {
+        let root = temp("identity-single-git");
+        let project = identity_child(
+            &root,
+            "project",
+            Some("https://github.com/acme/project.git"),
+        );
+        let data_dir = root.join("host-data");
+        assert_eq!(
+            register_project_repository_identities(&data_dir, &project, &[], false),
+            RepositoryIdentityRegistration::Registered
+        );
+        assert_eq!(
+            register_project_repository_identities(&data_dir, &project, &[], false),
+            RepositoryIdentityRegistration::Unchanged
+        );
+        assert!(
+            RepositoryIdentityStore::new(&data_dir)
+                .lookup(&project)
+                .unwrap()
+                .is_some()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn identity_session(project: &Path, role: Option<&str>, sandboxed: bool) -> Session {
+        Session {
+            id: "session".into(),
+            harness: Harness::ClaudeCode,
+            external_id: "external".into(),
+            title: None,
+            cwd: Some(project.to_string_lossy().into_owned()),
+            transcript_path: None,
+            pid: None,
+            pid_start: None,
+            status: SessionStatus::Idle,
+            status_text: None,
+            listen: false,
+            mirror: false,
+            archived: false,
+            awaiting_reply: false,
+            ended_reason: None,
+            created_at: 1,
+            updated_at: 1,
+            last_seen_at: 1,
+            unread: 0,
+            queued: 0,
+            last_message: None,
+            last_message_at: None,
+            role: role.map(str::to_owned),
+            parent_id: None,
+            sandbox_project: sandboxed.then(|| project.to_string_lossy().into_owned()),
+            cost_usd: None,
+            run_secs: None,
+            model: None,
+            effort: None,
+            tokens_in: None,
+            tokens_out: None,
+        }
+    }
+
+    #[test]
+    fn a_new_host_launch_registers_a_fake_origin_when_hub_state_is_clear() {
+        let root = temp("repository-identity-first-launch");
+        let project = identity_project(&root);
+        let data_dir = root.join("host-data");
+        let origin = "https://github.com/acme/project.git";
+        let store = RepositoryIdentityStore::new(&data_dir);
+
+        assert_eq!(
+            register_repository_identity_after_session_check(
+                &data_dir,
+                &project,
+                &[],
+                false,
+                || Some(origin.into()),
+            ),
+            RepositoryIdentityRegistration::Registered
+        );
+        assert_eq!(
+            register_repository_identity_after_session_check(
+                &data_dir,
+                &project,
+                &[],
+                false,
+                || panic!("an existing binding must not reread the mutable origin"),
+            ),
+            RepositoryIdentityRegistration::Unchanged
+        );
+        assert_eq!(
+            store.lookup(&project).unwrap(),
+            Some(RepositoryIdentity::from_origin(&project, origin).unwrap())
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_running_coordinator_or_worker_prevents_first_registration() {
+        for (name, role, coordinator) in [
+            ("coordinator", Some(jgt_core::COORDINATOR), true),
+            ("worker", Some("coder"), false),
+        ] {
+            let root = temp(&format!("repository-identity-running-{name}"));
+            let project = identity_project(&root);
+            let data_dir = root.join("host-data");
+            let session = identity_session(&project, role, true);
+
+            assert_eq!(
+                register_repository_identity_after_session_check(
+                    &data_dir,
+                    &project,
+                    &[session],
+                    coordinator,
+                    || panic!("a running sandbox must be checked before reading the origin"),
+                ),
+                RepositoryIdentityRegistration::ActiveSandboxSession
+            );
+            assert_eq!(
+                RepositoryIdentityStore::new(&data_dir)
+                    .lookup(&project)
+                    .unwrap(),
+                None
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_ended_session_with_a_live_process_still_blocks_first_registration() {
+        let root = temp("repository-identity-ended-live-session");
+        let project = identity_project(&root);
+        let data_dir = root.join("host-data");
+        let mut session = identity_session(&project, Some(jgt_core::COORDINATOR), true);
+        session.status = SessionStatus::Ended;
+        session.pid = Some(i64::from(std::process::id()));
+        session.pid_start = jgt_core::procs::start_time(session.pid.unwrap());
+
+        assert_eq!(
+            register_repository_identity_after_session_check(
+                &data_dir,
+                &project,
+                &[session],
+                false,
+                || panic!("an ended but live sandbox must not read the origin"),
+            ),
+            RepositoryIdentityRegistration::ActiveSandboxSession
+        );
+        assert_eq!(
+            RepositoryIdentityStore::new(&data_dir)
+                .lookup(&project)
+                .unwrap(),
+            None
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_existing_binding_is_retained_without_rereading_origin_during_a_worker() {
+        let root = temp("repository-identity-existing-binding");
+        let project = identity_project(&root);
+        let data_dir = root.join("host-data");
+        let store = RepositoryIdentityStore::new(&data_dir);
+        let original =
+            RepositoryIdentity::from_origin(&project, "https://github.com/acme/project.git")
+                .unwrap();
+        store.register(original.clone()).unwrap();
+        let worker = identity_session(&project, Some("coder"), true);
+
+        assert_eq!(
+            register_repository_identity_after_session_check(
+                &data_dir,
+                &project,
+                &[worker],
+                false,
+                || panic!("a pinned identity must not reread a mutable origin"),
+            ),
+            RepositoryIdentityRegistration::Unchanged
+        );
+        assert_eq!(store.lookup(&project).unwrap(), Some(original));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_session_provenance_fails_closed_before_origin_read() {
+        let root = temp("repository-identity-ambiguous-session");
+        let project = identity_project(&root);
+        let data_dir = root.join("host-data");
+        let untagged = identity_session(&project, Some(jgt_core::COORDINATOR), false);
+
+        assert_eq!(
+            register_repository_identity_after_session_check(
+                &data_dir,
+                &project,
+                &[untagged],
+                true,
+                || panic!("ambiguous session provenance must not read the origin"),
+            ),
+            RepositoryIdentityRegistration::AmbiguousHubState
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_and_unsafe_origins_still_close_identity_lookup() {
+        let root = temp("repository-identity-fail-closed");
+        let project = identity_project(&root);
+        let data_dir = root.join("host-data");
+        let store = RepositoryIdentityStore::new(&data_dir);
+
+        assert_eq!(
+            register_repository_identity_after_session_check(
+                &data_dir,
+                &project,
+                &[],
+                false,
+                || None,
+            ),
+            RepositoryIdentityRegistration::MissingOrigin
+        );
+        for origin in [
+            "https://github.example.test/acme/project.git",
+            "https://user:placeholder@github.com/acme/project.git",
+        ] {
+            assert_eq!(
+                register_repository_identity_after_session_check(
+                    &data_dir,
+                    &project,
+                    &[],
+                    false,
+                    || Some(origin.into()),
+                ),
+                RepositoryIdentityRegistration::UnsupportedOrigin
+            );
+        }
+        assert_eq!(store.lookup(&project).unwrap(), None);
+
+        let stale_project_path = root.join("stale-project");
+        std::fs::create_dir_all(&stale_project_path).unwrap();
+        let stale_project = stale_project_path.canonicalize().unwrap();
+        let stale_identity =
+            RepositoryIdentity::from_origin(&stale_project, "https://github.com/acme/stale.git")
+                .unwrap();
+        store.register(stale_identity).unwrap();
+        assert_eq!(
+            register_repository_identity_after_session_check(
+                &data_dir,
+                &stale_project,
+                &[],
+                false,
+                || panic!("an existing identity is retained without rereading origin"),
+            ),
+            RepositoryIdentityRegistration::Unchanged
+        );
+        assert!(store.lookup(&stale_project).unwrap().is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_hub_skips_identity_registration() {
+        let root = temp("repository-identity-hub-unavailable");
+        let project = identity_project(&root);
+        let data_dir = root.join("host-data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let db_path = data_dir.join("jg-team-dev.db");
+        std::fs::write(&db_path, b"test-only").unwrap();
+        let health = HealthResponse {
+            ok: true,
+            version: "test".into(),
+            db_path: db_path.to_string_lossy().into_owned(),
+            sessions: 0,
+            connected: 0,
+            ui_connected: false,
+        };
+        let client = HubClient::new(root.join("unreachable.sock"));
+
+        let (_, checked, result) =
+            repository_identity_preflight(&client, &data_dir, &project, &project, &health, false)
+                .await;
+        assert!(!checked);
+        assert_eq!(result, RepositoryIdentityRegistration::HubUnavailable);
+        assert_eq!(
+            RepositoryIdentityStore::new(&data_dir)
+                .lookup(&project)
+                .unwrap(),
+            None
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cleared_sandbox_token_does_not_prove_host_provenance() {
+        let root = temp("repository-identity-cleared-sandbox-env");
+        let project = identity_project(&root);
+        let sandbox_data = root.join("sandbox-data");
+        let host_data = root.join("host-data");
+        std::fs::create_dir_all(&sandbox_data).unwrap();
+        std::fs::create_dir_all(&host_data).unwrap();
+        let db_path = host_data.join("jg-team-dev.db");
+        std::fs::write(&db_path, b"test-only").unwrap();
+        let health = HealthResponse {
+            ok: true,
+            version: "test".into(),
+            db_path: db_path.to_string_lossy().into_owned(),
+            sessions: 0,
+            connected: 0,
+            ui_connected: false,
+        };
+        let client = HubClient::new(root.join("unused.sock"));
+
+        let (_, checked, result) = repository_identity_preflight(
+            &client,
+            &sandbox_data,
+            &project,
+            &project,
+            &health,
+            false,
+        )
+        .await;
+        assert!(!checked);
+        assert_eq!(result, RepositoryIdentityRegistration::UntrustedHost);
+        assert_eq!(
+            RepositoryIdentityStore::new(&sandbox_data)
+                .lookup(&project)
+                .unwrap(),
+            None
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -695,9 +1631,7 @@ mod tests {
         for i in 0..20 {
             let file = file.clone();
             let proj = dir.join(format!("proj{i}"));
-            handles.push(std::thread::spawn(move || {
-                trust(&file, &proj).unwrap()
-            }));
+            handles.push(std::thread::spawn(move || trust(&file, &proj).unwrap()));
         }
 
         for h in handles {
@@ -708,7 +1642,10 @@ mod tests {
         let p = v.get("projects").unwrap().as_object().unwrap();
         for i in 0..20 {
             let proj = dir.join(format!("proj{i}"));
-            assert!(p.contains_key(&proj.to_string_lossy().into_owned()), "proj{i} missing from ~/.claude.json");
+            assert!(
+                p.contains_key(&proj.to_string_lossy().into_owned()),
+                "proj{i} missing from ~/.claude.json"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -731,7 +1668,8 @@ mod tests {
         assert!(serde_json::from_str::<Value>(&settings).is_ok());
         let mcp = std::fs::read_to_string(dir.join("mcp.json")).unwrap();
         assert!(serde_json::from_str::<Value>(&mcp).is_ok());
-        let plugin = std::fs::read_to_string(dir.join("plugin/.claude-plugin/plugin.json")).unwrap();
+        let plugin =
+            std::fs::read_to_string(dir.join("plugin/.claude-plugin/plugin.json")).unwrap();
         assert!(serde_json::from_str::<Value>(&plugin).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -746,7 +1684,10 @@ mod tests {
         assert_eq!(v["projects"]["/work/app"]["hasTrustDialogAccepted"], true);
         assert_eq!(v["projects"]["/other"]["x"], 1);
         assert_eq!(v["numStartups"], 7);
-        assert!(!trust(&file, Path::new("/work/app")).unwrap(), "second call changes nothing");
+        assert!(
+            !trust(&file, Path::new("/work/app")).unwrap(),
+            "second call changes nothing"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -764,8 +1705,10 @@ mod tests {
     fn plugin_holds_the_manifest_and_skills() {
         let dir = temp("plugin");
         write_plugin(&dir).unwrap();
-        let meta: Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join(".claude-plugin/plugin.json")).unwrap()).unwrap();
+        let meta: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(".claude-plugin/plugin.json")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(meta["name"], PLUGIN_NAME);
         let skill = std::fs::read_to_string(dir.join("skills/coordinator/SKILL.md")).unwrap();
         assert!(skill.starts_with("---\nname: coordinator\n"));
@@ -773,7 +1716,8 @@ mod tests {
         // reads, and OpenCode's agent files come from these.
         for skill in jgt_core::team::WORKER_SKILLS {
             let path = dir.join("skills").join(*skill).join("SKILL.md");
-            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             assert!(text.starts_with(&format!("---\nname: {skill}\n")), "{text}");
         }
         // Every file a skill reads on demand is written next to its SKILL.md.
@@ -797,7 +1741,14 @@ mod tests {
         assert!(note.contains("`.team/tasks/task-1-css.md`"));
         assert!(note.contains("Earlier task summaries are in `.team/tasks/`"));
         let config = Config::default();
-        let plan = coordinator_plan(PathBuf::from("claude"), Path::new("/w"), Path::new("/d"), &config, Some("Hi."), false);
+        let plan = coordinator_plan(
+            PathBuf::from("claude"),
+            Path::new("/w"),
+            Path::new("/d"),
+            &config,
+            Some("Hi."),
+            false,
+        );
         assert_eq!(plan.args[1], "/jg-team-dev:coordinator Hi.");
     }
 
@@ -805,7 +1756,10 @@ mod tests {
     fn handover_leaves_the_board_to_task_list() {
         let note = handover_note(None);
         assert!(note.contains("read the Board with `task_list`"), "{note}");
-        assert!(!note.contains("Backlog:") && !note.contains("On Queue:"), "{note}");
+        assert!(
+            !note.contains("Backlog:") && !note.contains("On Queue:"),
+            "{note}"
+        );
     }
 
     #[test]
@@ -831,7 +1785,10 @@ mod tests {
         assert!(args.ends_with("--disallowedTools Skill"));
         assert!(!args.contains("EnterWorktree"));
         assert_eq!(plan.cwd.as_deref(), Some(Path::new("/work/app")));
-        assert_eq!(plan.env, vec![("JGT_ROLE".to_string(), "coordinator".to_string())]);
+        assert_eq!(
+            plan.env,
+            vec![("JGT_ROLE".to_string(), "coordinator".to_string())]
+        );
     }
 
     #[test]
@@ -861,7 +1818,10 @@ mod tests {
             "{:?}",
             plan.log
         );
-        assert_eq!(plan.env, vec![("JGT_ROLE".to_string(), "coordinator".to_string())]);
+        assert_eq!(
+            plan.env,
+            vec![("JGT_ROLE".to_string(), "coordinator".to_string())]
+        );
     }
 
     fn dummy_session(id: &str, created_at: i64) -> Session {
@@ -886,10 +1846,7 @@ mod tests {
     #[tokio::test]
     async fn poll_coordinator_appears_on_third_poll() {
         let mut count = 0;
-        let result = poll_coordinator(
-            Duration::from_millis(2),
-            Duration::from_millis(100),
-            || {
+        let result = poll_coordinator(Duration::from_millis(2), Duration::from_millis(100), || {
                 count += 1;
                 let c = count;
                 async move {
@@ -899,8 +1856,7 @@ mod tests {
                         Ok(None)
                     }
                 }
-            },
-        )
+        })
         .await;
         assert!(result.unwrap().is_some());
         assert_eq!(count, 3);
@@ -909,14 +1865,10 @@ mod tests {
     #[tokio::test]
     async fn poll_coordinator_never_appears_timeout() {
         let mut count = 0;
-        let result = poll_coordinator(
-            Duration::from_millis(2),
-            Duration::from_millis(10),
-            || {
+        let result = poll_coordinator(Duration::from_millis(2), Duration::from_millis(10), || {
                 count += 1;
                 async { Ok(None) }
-            },
-        )
+        })
         .await;
         assert!(result.unwrap().is_none());
         assert!(count > 0);
@@ -925,14 +1877,10 @@ mod tests {
     #[tokio::test]
     async fn poll_coordinator_stops_on_hub_error() {
         let mut count = 0;
-        let result = poll_coordinator(
-            Duration::from_millis(2),
-            Duration::from_millis(100),
-            || {
+        let result = poll_coordinator(Duration::from_millis(2), Duration::from_millis(100), || {
                 count += 1;
                 async move { Err(anyhow::anyhow!("hub unreachable: connection refused")) }
-            },
-        )
+        })
         .await;
         assert!(result.is_err());
         assert_eq!(count, 1);
@@ -959,11 +1907,7 @@ mod tests {
                 async move {
                     // Calls 1 & 2 are during first poll (timeout = 10ms, interval = 5ms).
                     // Call 3 is the non-waiting check right before relaunch.
-                    if c >= 3 {
-                        Ok(vec![s])
-                    } else {
-                        Ok(vec![])
-                    }
+                    if c >= 3 { Ok(vec![s]) } else { Ok(vec![]) }
                 }
             },
             |_| async { Ok(()) },
@@ -1020,8 +1964,15 @@ mod tests {
 
         let session = result.expect("should find coordinator");
         assert_eq!(session.id, "c2", "newest coordinator should be kept");
-        assert_eq!(spawn_count, 1, "spawn should have been called once on retry");
-        assert_eq!(*ended.lock().unwrap(), vec!["c1"], "older duplicate coordinator should be ended");
+        assert_eq!(
+            spawn_count, 1,
+            "spawn should have been called once on retry"
+        );
+        assert_eq!(
+            *ended.lock().unwrap(),
+            vec!["c1"],
+            "older duplicate coordinator should be ended"
+        );
     }
 
     #[tokio::test]
@@ -1090,7 +2041,9 @@ mod tests {
             async { Ok(()) }
         };
 
-        let kept = deduplicate_coordinators(vec![c2, c1, c3], &mut end).await.unwrap();
+        let kept = deduplicate_coordinators(vec![c2, c1, c3], &mut end)
+            .await
+            .unwrap();
         assert_eq!(kept.id, "c3");
         assert_eq!(ended, vec!["c1", "c2"]);
     }
@@ -1102,17 +2055,26 @@ mod tests {
         std::fs::create_dir(&dest).unwrap();
         let res = write_atomic(&dest, "test data");
         assert!(res.is_err());
-        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("target_dir")]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_reset_inside_a_sandbox_is_routed_to_the_hub() {
-        assert_eq!(reset_route(None), ResetRoute::Host, "host and default teams keep the old flow");
+        assert_eq!(
+            reset_route(None),
+            ResetRoute::Host,
+            "host and default teams keep the old flow"
+        );
         assert_eq!(
             reset_route(Some("token".into())),
-            ResetRoute::Sandbox { token: "token".into() },
+            ResetRoute::Sandbox {
+                token: "token".into()
+            },
             "a launch token means the replacement must be started by the host"
         );
     }
@@ -1143,12 +2105,22 @@ mod tests {
         assert_eq!(answer.project, project.display().to_string());
 
         let requests = hub.await.unwrap();
-        assert_eq!(requests.len(), 1, "one request, and no agent started in this process");
+        assert_eq!(
+            requests.len(),
+            1,
+            "one request, and no agent started in this process"
+        );
         let request = &requests[0];
-        assert!(request.starts_with("POST /v1/sessions/c1/reset "), "{request}");
+        assert!(
+            request.starts_with("POST /v1/sessions/c1/reset "),
+            "{request}"
+        );
         assert!(request.contains("\"token\":\"the-token\""), "{request}");
         assert!(request.contains(".team/tasks/task-1.md"), "{request}");
-        assert!(!request.contains(&dir.to_string_lossy().into_owned()), "the summary is project-relative");
+        assert!(
+            !request.contains(&dir.to_string_lossy().into_owned()),
+            "the summary is project-relative"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1174,13 +2146,22 @@ mod tests {
         let mut old = dummy_session("c1", 0);
         old.cwd = Some(project.to_string_lossy().into_owned());
         old.sandbox_project = None;
-        let (started, folder, output) = start_host_replacement(&old, None, &files, &config).await.unwrap();
+        let (started, folder, output) = start_host_replacement(&old, None, &files, &config)
+            .await
+            .unwrap();
         assert_eq!(folder, project);
         assert_eq!(started, claude);
         assert_eq!(output.trim(), "");
-        let args = std::fs::read_to_string(&marker).expect("the host path starts the replacement itself");
-        assert!(args.contains("-jg-team-dev:coordinator") || args.contains("/jg-team-dev:coordinator"), "{args}");
-        assert!(!args.contains("bwrap"), "a default team is still not wrapped: {args}");
+        let args =
+            std::fs::read_to_string(&marker).expect("the host path starts the replacement itself");
+        assert!(
+            args.contains("-jg-team-dev:coordinator") || args.contains("/jg-team-dev:coordinator"),
+            "{args}"
+        );
+        assert!(
+            !args.contains("bwrap"),
+            "a default team is still not wrapped: {args}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1263,20 +2244,34 @@ mod tests {
 
         let (settings, _) = modified.team.for_skill_checked("coder", &dir);
         // Still the saved gemini-3.8-flash-medium / medium on Antigravity:
-        assert_eq!(settings.describe("coder"), "coder · Antigravity · gemini-3.8-flash-medium · medium");
+        assert_eq!(
+            settings.describe("coder"),
+            "coder · Antigravity · gemini-3.8-flash-medium · medium"
+        );
 
         // CLI flags --model and --effort still override (when Antigravity is installed):
-        if let Ok((settings, _)) = crate::workers::worker_settings(&modified, "coder", &dir, Some("custom-model"), Some("low"))
-            && settings.harness == Harness::Antigravity
+        if let Ok((settings, _)) = crate::workers::worker_settings(
+            &modified,
+            "coder",
+            &dir,
+            Some("custom-model"),
+            Some("low"),
+        ) && settings.harness == Harness::Antigravity
         {
-            assert_eq!(settings.describe("coder"), "coder · Antigravity · custom-model · low");
+            assert_eq!(
+                settings.describe("coder"),
+                "coder · Antigravity · custom-model · low"
+            );
         }
 
         // Starting a new team (rewriting the file with modified config) updates it:
         let new_agents = TeamAgents::resolve(&modified.team, &dir);
         new_agents.write(&dir).unwrap();
         let (settings, _) = modified.team.for_skill_checked("coder", &dir);
-        assert_eq!(settings.describe("coder"), "coder · Claude Code · sonnet · low");
+        assert_eq!(
+            settings.describe("coder"),
+            "coder · Claude Code · sonnet · low"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

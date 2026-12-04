@@ -112,7 +112,7 @@ impl Hook {
             source: source.map(str::to_owned),
             role: self.resolve_role(),
             parent: std::env::var(PARENT_ENV).ok().filter(|p| !p.is_empty()),
-            token: jgt_core::sandbox_token::from_env(),
+            token: jgt_core::sandbox_token::coordinator_credential(),
         };
         Ok(self.client.post("/v1/sessions/register", &req).await?)
     }
@@ -163,7 +163,15 @@ impl Hook {
     async fn handle(&self, event: HookEvent) -> anyhow::Result<Option<Value>> {
         match event {
             HookEvent::SessionStart => {
-                let session = self.register(self.str("source")).await?;
+                // Compaction can send another SessionStart for the same running reviewer.
+                // Its launch was already consumed, so resolve the authenticated session.
+                let session = match self.register(self.str("source")).await {
+                    Ok(session) => session,
+                    Err(error) if self.resolve_role().as_deref() == Some("reviewer") => {
+                        self.known().await?.filter(|s| s.status.is_connected()).ok_or(error)?
+                    }
+                    Err(error) => return Err(error),
+                };
                 let mut note = CONNECTED_NOTE.to_string();
                 if session.is_coordinator()
                     && let Ok(exe) = std::env::current_exe()

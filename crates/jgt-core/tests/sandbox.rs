@@ -44,6 +44,10 @@ fn sandbox_writes_only_to_the_project() {
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(&host_only_file, "host-only").unwrap();
 
+    let data = temp.0.join("data");
+    let (token, _) =
+        jgt_core::sandbox_token::issue_launch(&data, &project, None, None, None, false).unwrap();
+    let credential = jgt_core::sandbox_token::mount_source(&data, &token).unwrap();
     let write_probe = format!(
         "/usr/.jgt-sandbox-write-test-{}-{}",
         std::process::id(),
@@ -64,8 +68,11 @@ fn sandbox_writes_only_to_the_project() {
             exit 1
         fi
         test -z "${JGT_SANDBOX_TEST_INHERITED+x}"
+        test -s /run/jgt-session
+        test ! -w /run/jgt-session
     "#;
     let spec = SandboxSpec {
+        session_credential: Some(credential),
         project: project.clone(),
         home,
         command: vec![
@@ -79,9 +86,15 @@ fn sandbox_writes_only_to_the_project() {
         allowed_env: vec![("PATH".into(), "/usr/bin:/bin".into())],
         ..SandboxSpec::default()
     };
+    let args = sandbox::build_args(&spec);
+    assert!(
+        !args
+            .iter()
+            .any(|arg| arg.to_string_lossy().contains(&token))
+    );
     let status = Command::new("bwrap")
         .env("JGT_SANDBOX_TEST_INHERITED", "not-allowed")
-        .args(sandbox::build_args(&spec))
+        .args(args)
         .status()
         .unwrap();
 

@@ -1,0 +1,229 @@
+//! Host-issued launches and their one-time association with registered sessions.
+use super::{Board, Registration, SESSION_COLUMNS, session_from_row};
+use crate::state::{HubError, HubResult};
+use jgt_core::{Session, SessionStatus, now_ms, sandbox_token::Launch};
+use rusqlite::{OptionalExtension, params};
+
+pub(super) const LAUNCH_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS sandbox_launches (
+    id TEXT PRIMARY KEY,
+    external_id TEXT NOT NULL,
+    session_id TEXT,
+    task_id TEXT,
+    review_round INTEGER,
+    retired INTEGER NOT NULL DEFAULT 0,
+    reported INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS current_launch_external ON sandbox_launches(external_id) WHERE retired = 0;
+CREATE UNIQUE INDEX IF NOT EXISTS current_launch_session ON sandbox_launches(session_id) WHERE retired = 0;
+CREATE TABLE IF NOT EXISTS launch_requests (
+    launch_id TEXT NOT NULL, request_id TEXT NOT NULL, issued_at INTEGER NOT NULL,
+    PRIMARY KEY(launch_id, request_id)
+);
+CREATE INDEX IF NOT EXISTS launch_request_expiry ON launch_requests(issued_at);
+CREATE TRIGGER IF NOT EXISTS prevent_closed_launch_revival BEFORE UPDATE OF status ON sessions
+WHEN NEW.status IN ('idle','active','listening') AND
+    (OLD.status='ended' OR (OLD.status='disconnected' AND OLD.role='reviewer'))
+    AND EXISTS(SELECT 1 FROM sandbox_launches WHERE session_id=OLD.id AND retired=0)
+BEGIN SELECT RAISE(ABORT,'session launch has closed'); END;
+CREATE TRIGGER IF NOT EXISTS invalidate_prior_reviews AFTER UPDATE OF status ON tasks
+WHEN NEW.status = 'review' AND OLD.status != 'review'
+BEGIN UPDATE sandbox_launches SET retired = 1 WHERE task_id = NEW.id; END;
+";
+
+impl Board<'_> {
+    pub(super) fn authorize_registration(
+        &self,
+        r: &Registration,
+        launch: Option<&Launch>,
+        previous: Option<&Session>,
+    ) -> HubResult<()> {
+        let denied = || HubError::Forbidden("registration does not match an active launch".into());
+        let reserved: Option<(String, Option<String>)> = self
+            .c
+            .query_row(
+                "SELECT id, session_id FROM sandbox_launches WHERE external_id=?1 AND retired=0",
+                [r.external_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some(launch) = launch else {
+            if reserved.is_some() || previous.is_some_and(|s| s.sandbox_project.is_some()) {
+                return Err(denied());
+            }
+            return Ok(());
+        };
+        if launch.harness.is_some_and(|h| h != r.harness)
+            || (r.role == Some("reviewer") && launch.harness.is_none())
+            || launch.role.as_deref() != r.role
+            || launch.parent.as_deref() != r.parent_id
+            || launch
+                .external_id
+                .as_deref()
+                .is_some_and(|id| id != r.external_id)
+        {
+            return Err(denied());
+        }
+        if let Some((id, owner)) = &reserved
+            && id == &launch.id
+        {
+            if r.role == Some("reviewer") {
+                let valid: bool = self.c.query_row("SELECT EXISTS(SELECT 1 FROM sandbox_launches l
+                    JOIN tasks t ON t.id=l.task_id WHERE l.id=?1 AND l.session_id IS NULL AND t.status='review' AND t.review_result IS NULL
+                    AND t.workspace=?2 AND t.review_rounds+1=l.review_round AND t.archived=0)",
+                    params![id, r.sandbox_project], |row| row.get(0))?;
+                if !valid {
+                    return Err(denied());
+                }
+            }
+            if owner.as_deref() != previous.map(|s| s.id.as_str())
+                || previous.is_some_and(|s| s.status == SessionStatus::Ended)
+            {
+                return Err(denied());
+            }
+        } else {
+            if r.role == Some("reviewer") {
+                return Err(denied());
+            }
+            let used: bool = self.c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sandbox_launches WHERE id=?1)",
+                [&launch.id],
+                |row| row.get(0),
+            )?;
+            if used {
+                return Err(denied());
+            }
+            if launch.resume {
+                let session = previous.ok_or_else(denied)?;
+                if launch.external_id.as_deref() != Some(r.external_id)
+                    || session.status == SessionStatus::Ended
+                    || session.role.as_deref() != r.role
+                    || session.parent_id.as_deref() != r.parent_id
+                    || session.sandbox_project.as_deref() != r.sandbox_project
+                {
+                    return Err(denied());
+                }
+                self.c.execute(
+                    "UPDATE sandbox_launches SET retired=1 WHERE session_id=?1",
+                    [&session.id],
+                )?;
+            } else if reserved.is_some() || previous.is_some() {
+                return Err(denied());
+            }
+            self.c.execute(
+                "INSERT INTO sandbox_launches(id, external_id) VALUES(?1,?2)",
+                params![launch.id, r.external_id],
+            )?;
+        }
+        if r.role == Some("reviewer") && !self.current_parent(r.parent_id, r.sandbox_project)? {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
+    pub fn current_parent(
+        &self,
+        parent: Option<&str>,
+        project: Option<&str>,
+    ) -> rusqlite::Result<bool> {
+        self.c.query_row(
+            "SELECT COALESCE((SELECT id FROM sessions WHERE role='coordinator'
+            AND cwd=?2 AND status!='ended' ORDER BY created_at DESC, id DESC LIMIT 1)=?1,0)",
+            params![parent, project],
+            |r| r.get(0),
+        )
+    }
+
+    pub fn reserve_worker(
+        &self,
+        launch: &Launch,
+        task_id: Option<&str>,
+        round: Option<i64>,
+    ) -> HubResult<()> {
+        let project = launch.project.to_str();
+        if !self.current_parent(launch.parent.as_deref(), project)? {
+            return Err(HubError::Forbidden(
+                "Coordinator is no longer current".into(),
+            ));
+        }
+        if launch.role.as_deref() == Some("reviewer") {
+            let valid: bool = self.c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND workspace=?2
+                AND status='review' AND archived=0 AND review_result IS NULL AND review_rounds+1=?3)",
+                params![task_id, project, round],
+                |r| r.get(0),
+            )?;
+            if !valid {
+                return Err(HubError::Conflict(
+                    "review launch requires the current task and review round".into(),
+                ));
+            }
+        }
+        let count = self.c.execute(
+            "INSERT INTO sandbox_launches(id,external_id,task_id,review_round)
+            SELECT ?1,?2,?3,?4 WHERE NOT EXISTS(SELECT 1 FROM sessions WHERE external_id=?2)
+            AND NOT EXISTS(SELECT 1 FROM sandbox_launches WHERE external_id=?2)",
+            params![launch.id, launch.external_id, task_id, round],
+        )?;
+        if count != 1 {
+            return Err(HubError::Conflict("worker launch already used".into()));
+        }
+        Ok(())
+    }
+
+    pub fn record_review_launch(&self, task: &jgt_core::Task, worker: &Session) -> HubResult<()> {
+        if task.archived
+            || task.review_result.is_some()
+            || !self.current_parent(worker.parent_id.as_deref(), Some(&task.workspace))?
+        {
+            return Err(HubError::Conflict(
+                "review round closed or Coordinator replaced".into(),
+            ));
+        }
+        let recorded = self.c.execute(
+            "UPDATE sandbox_launches SET reported=1
+            WHERE session_id=?1 AND task_id=?2 AND review_round=?3 AND retired=0 AND reported=0",
+            params![worker.id, task.id, task.review_rounds + 1],
+        )?;
+        if recorded != 1 {
+            return Err(HubError::Forbidden(
+                "review requires an unused launch for this task and round".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn accept_request(&self, launch: &str, request: &str) -> HubResult<()> {
+        let denied = || HubError::Forbidden("expired or duplicate launch request".into());
+        let (time, nonce) = request.split_once('.').ok_or_else(denied)?;
+        let issued: i64 = time.parse().map_err(|_| denied())?;
+        let now = now_ms();
+        if now.abs_diff(issued) > 60_000
+            || nonce.len() != 64
+            || !nonce.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(denied());
+        }
+        self.c.execute(
+            "DELETE FROM launch_requests WHERE issued_at < ?1",
+            [now - 60_000],
+        )?;
+        let count = self.c.execute(
+            "INSERT OR IGNORE INTO launch_requests VALUES(?1,?2,?3)",
+            params![launch, nonce, issued],
+        )?;
+        if count != 1 {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
+    pub fn launch_session(&self, launch: &str) -> rusqlite::Result<Option<Session>> {
+        self.c.query_row(&format!("SELECT {SESSION_COLUMNS} FROM sessions s JOIN sandbox_launches l
+            ON l.session_id=s.id WHERE l.id=?1 AND l.retired=0 AND s.status!='ended'
+            AND (l.task_id IS NULL OR EXISTS(SELECT 1 FROM tasks t WHERE t.id=l.task_id AND t.status='review'
+                AND t.archived=0 AND t.review_rounds+1=l.review_round
+                AND s.parent_id=(SELECT id FROM sessions WHERE cwd=t.workspace AND role='coordinator'
+                    AND status!='ended' ORDER BY created_at DESC, id DESC LIMIT 1)))"), [launch], session_from_row).optional()
+    }
+}
