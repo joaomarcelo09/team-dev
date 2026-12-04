@@ -229,6 +229,36 @@ pub fn coordinator_turn_args(
     args
 }
 
+/// Convert a prepared Codex worker turn into a continuation of its existing conversation.
+/// The worker's current directory, role, settings, MCP identity and sandbox flags are retained.
+pub fn resume_worker_plan(mut plan: crate::launch::LaunchPlan, thread: &str) -> Result<crate::launch::LaunchPlan, String> {
+    if thread.is_empty() || thread.len() > 64 || !thread.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err("invalid Codex worker conversation ID".into());
+    }
+    if plan.args.first().map(String::as_str) != Some("exec") {
+        return Err("invalid Codex worker launch".into());
+    }
+    let cwd = plan.args.iter().position(|arg| arg == "-C").ok_or("Codex worker launch has no working directory")?;
+    if cwd + 1 >= plan.args.len() { return Err("invalid Codex worker working directory".into()); }
+    plan.args.drain(cwd..=cwd + 1);
+    // `exec resume` accepts configuration overrides but not `-s` or `--add-dir`.
+    // Preserve the original sandbox mode and any explicitly granted writable directory.
+    if let Some(pos) = plan.args.iter().position(|arg| arg == "-s") {
+        if pos + 1 >= plan.args.len() { return Err("invalid Codex sandbox mode".into()); }
+        let mode = plan.args[pos + 1].clone();
+        plan.args.splice(pos..=pos + 1, ["-c".into(), format!("sandbox_mode={}", toml_string(&mode))]);
+    }
+    if let Some(pos) = plan.args.iter().position(|arg| arg == "--add-dir") {
+        if pos + 1 >= plan.args.len() { return Err("invalid Codex writable directory".into()); }
+        let dir = plan.args[pos + 1].clone();
+        plan.args.splice(pos..=pos + 1, ["-c".into(), format!("sandbox_workspace_write.writable_roots=[{}]", toml_string(&dir))]);
+    }
+    plan.args.insert(1, "resume".into());
+    let prompt = plan.args.iter().rposition(|arg| arg == "--").ok_or("Codex worker launch has no prompt")?;
+    plan.args.insert(prompt + 1, thread.into());
+    Ok(plan)
+}
+
 impl HarnessAdapter for Codex {
     fn harness(&self) -> Harness {
         Harness::Codex
@@ -388,6 +418,21 @@ impl HarnessAdapter for Codex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resumed_worker_keeps_its_context_and_uses_the_existing_thread() {
+        let plan = crate::launch::LaunchPlan {
+            program: "/usr/bin/codex".into(),
+            args: vec!["exec".into(), "--json".into(), "-C".into(), "/task".into(), "-m".into(), "model".into(), "--".into(), "continue".into()],
+            cwd: Some("/task".into()), path_prepend: None, wait: true, log: None,
+            env: vec![("JGT_SESSION".into(), "worker-id".into())], env_remove: vec![],
+        };
+        let resumed = resume_worker_plan(plan.clone(), "abc-123").unwrap();
+        assert_eq!(resumed.args, ["exec", "resume", "--json", "-m", "model", "--", "abc-123", "continue"]);
+        assert_eq!(resumed.cwd, plan.cwd);
+        assert_eq!(resumed.env, plan.env);
+        assert!(resume_worker_plan(plan, "../other").is_err());
+    }
 
     const CATALOG: &str = r#"{"models":[
 {"slug":"gpt-5.5","visibility":"list","supported_reasoning_levels":[{"effort":"xhigh"},{"effort":"low"},{"effort":"medium"},{"effort":"high"}]},

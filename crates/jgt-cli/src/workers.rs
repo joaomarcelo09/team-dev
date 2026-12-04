@@ -95,6 +95,9 @@ pub struct WorkerRunArgs {
     pub model: Option<String>,
     #[arg(long)]
     pub effort: Option<String>,
+    /// Host-validated Codex conversation for continuing the same worker.
+    #[arg(long, hide = true)]
+    pub resume_thread: Option<String>,
 }
 
 /// The settings a worker runs with: the role's from the config, moved to the role's fallback
@@ -1067,6 +1070,10 @@ fn start_worker(config: &Config, args: &WorkerRunArgs, title: &str) -> Result<St
             env,
         })
         .map_err(anyhow::Error::msg)?;
+    if let Some(thread) = &args.resume_thread {
+        anyhow::ensure!(args.skill == "coder" && settings.harness == Harness::Codex, "only Codex coder continuations are supported");
+        plan = jgt_core::harness::codex::resume_worker_plan(plan, thread).map_err(anyhow::Error::msg)?;
+    }
     let forced = forced_project();
     if (forced.is_some() || sandbox::is_independent(&args.cwd)) && !plan.env.iter().any(|(k,_)| k == team::SESSION_ENV) {
         plan.env.push((team::SESSION_ENV.into(), args.session_id.clone()));
@@ -1257,6 +1264,27 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
             .await
             .ok(),
     };
+    if args.skill == "coder" && settings.harness == Harness::Codex {
+        if let (Some(task_id), Some(thread)) = (&args.task_id, outcome.conversation.as_deref().or(args.resume_thread.as_deref())) {
+            let saved = async {
+                let task: Task = client.get(&format!("/v1/tasks/{task_id}")).await?;
+                let project = PathBuf::from(&task.workspace).canonicalize()?;
+                let worktree = args.cwd.canonicalize()?;
+                let run = args.run_dir.canonicalize()?;
+                let result_json = final_json(&result);
+                let completed = result_json.as_ref().and_then(|v| v.get("status")).and_then(Value::as_str) == Some("completed")
+                    && result_json.as_ref().and_then(|v| v.pointer("/tests/status")).and_then(Value::as_str) == Some("pass");
+                let record = jgt_core::coder_resume::CoderResume {
+                    worker: args.session_id.clone(), coordinator: args.parent.clone(), task: task.id.clone(),
+                    project, worktree, run, round: task.snapshot_round(), thread: thread.to_string(),
+                    model: settings.model.clone(), effort: settings.effort.clone(), resumable: !completed,
+                };
+                jgt_core::coder_resume::save(&paths::data_dir(), &record)?;
+                Ok::<(), anyhow::Error>(())
+            }.await;
+            if let Err(error) = saved { eprintln!("jg-team-dev: could not save coder continuation: {error:#}"); }
+        }
+    }
     if scoped_reviewer && worker.is_none() {
         anyhow::bail!("reviewer did not register for the authorized task and round");
     }
@@ -1693,6 +1721,7 @@ mod tests {
             task_id: Some("t1".into()),
             model: None,
             effort: Some("hihg".into()),
+            resume_thread: None,
         };
         // Fails before it writes any file: a bad `--effort`, or no `claude` here.
         let err = match start_worker(&Config::default(), &args, "tester · check") {

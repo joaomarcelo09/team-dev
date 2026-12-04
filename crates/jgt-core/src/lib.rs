@@ -5,6 +5,7 @@ pub mod api;
 pub mod board;
 pub mod client;
 pub mod commit_plan;
+pub mod coder_resume;
 pub mod config;
 pub mod confined;
 pub mod git_credentials;
