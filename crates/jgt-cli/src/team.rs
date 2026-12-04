@@ -1774,6 +1774,9 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             assert!(text.starts_with(&format!("---\nname: {skill}\n")), "{text}");
         }
+        let coder = std::fs::read_to_string(dir.join("skills/coder/SKILL.md")).unwrap();
+        assert_eq!(coder, include_str!("../../../skills/coder/SKILL.md"));
+        assert!(coder.contains("Do not add comments to code."));
         // Every file a skill reads on demand is written next to its SKILL.md.
         for (skill, file, _) in SKILL_EXTRAS {
             let path = dir.join("skills").join(*skill).join(*file);

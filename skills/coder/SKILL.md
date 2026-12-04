@@ -25,6 +25,7 @@ description: jg-team-dev coder worker. Implements exactly the scope in its brief
 
 ## Write code other developers read
 
+- Do not add comments to code.
 - Follow the patterns already in the code: copy the neighbouring style, naming and structure
   instead of introducing your own.
 - Keep functions small and named for what they do; no cleverness. Never nest ternaries or chain
