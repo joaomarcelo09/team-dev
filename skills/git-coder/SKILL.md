@@ -57,13 +57,14 @@ When the brief identifies a completed commit or a retry after commits were made,
 the complete committed round chain, each tree and parent, and the current worktree. Match its
 output to the task branch, review boundaries and brief. If every planned commit is verified, treat
 the commit step as complete and run only later authorized steps; do not run `--plan` again after
-the commits. If verification fails, stop with `blocked`; do not make duplicate commits. For a fresh
+the commits. Skip the pre-commit planning and commit procedure below and continue with the later
+authorized push, PR, pipeline or merge steps. If verification fails, stop with `blocked`; do not make duplicate commits. For a fresh
 uncommitted plan, run `--plan` instead. If the brief cannot establish which state applies, stop and
 resolve the state from the task boundary and branch history; never interpret failed verification as
 permission to commit.
 
-For a task with snapshot boundaries, only you create its separate numbered commits. After the
-Coordinator confirms the review and Git-policy gates, and the local test gate in team mode, or provides the boundary
+For an uncommitted plan with snapshot boundaries, only you create its separate numbered commits.
+After the Coordinator confirms the review and Git-policy gates, and the local test gate in team mode, or provides the boundary
 commit-only authorization above, run
 `jg-team-dev snapshot --task JGT-n --worktree "<worktree>" --plan`. The output gives the existing
 branch `base_commit` and one ordered tree per round. Stop with `blocked` if the plan is incomplete,
@@ -85,7 +86,7 @@ repository, with the commit step creating all its planned round commits. Use the
 `<worktree>` in every Git command and run `gh` from that child; never run Git in the container.
 Apply the branch, default-branch, hook, secret and tree checks below independently to each child.
 
-Before the first commit, confirm the worktree is on the task branch and `HEAD` equals the plan's
+For an uncommitted plan, before the first commit, confirm the worktree is on the task branch and `HEAD` equals the plan's
 `base_commit`; that commit may already have task history and remains the parent. Record the full
 task branch ref and the expected parent, initially `base_commit`. For each plan row, create a fresh
 temporary detached worktree at the expected parent and materialize the row's full tree there.

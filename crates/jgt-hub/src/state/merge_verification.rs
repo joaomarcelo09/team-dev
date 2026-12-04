@@ -283,13 +283,14 @@ enum ProviderCommandError {
     SpawnFailed,
     TimedOut,
     NonZeroExit,
+    TransientFailure,
     OutputTooLarge,
     InvalidOutput,
 }
 
 fn pipeline_command_error(error: ProviderCommandError) -> MergeVerificationError {
     match error {
-        ProviderCommandError::TimedOut => MergeVerificationError::Unavailable,
+        ProviderCommandError::TimedOut | ProviderCommandError::TransientFailure => MergeVerificationError::Unavailable,
         _ => MergeVerificationError::ProviderError,
     }
 }
@@ -312,7 +313,7 @@ impl ProviderCommandRunner for HostCliRunner {
             .args(&command.argv)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GH_PROMPT_DISABLED", "1")
             .env("GLAB_PROMPT_DISABLED", "1")
@@ -343,6 +344,15 @@ impl ProviderCommandRunner for HostCliRunner {
             let _ = child.wait();
             return Err(ProviderCommandError::SpawnFailed);
         };
+        let Some(stderr) = child.stderr.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ProviderCommandError::SpawnFailed);
+        };
+        let (error_tx, error_rx) = sync_channel(1);
+        let error_reader = thread::spawn(move || {
+            let _ = error_tx.send(read_bounded_output(stderr));
+        });
         let (output_tx, output_rx) = sync_channel(1);
         let reader = match thread::Builder::new()
             .name("merge-verifier-output".into())
@@ -366,9 +376,14 @@ impl ProviderCommandRunner for HostCliRunner {
                         .recv_timeout(remaining)
                         .map_err(|_| ProviderCommandError::TimedOut)?
                         .map_err(|_| ProviderCommandError::InvalidOutput)?;
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let stderr = error_rx.recv_timeout(remaining)
+                        .map_err(|_| ProviderCommandError::TimedOut)?
+                        .map_err(|_| ProviderCommandError::InvalidOutput)?;
                     drop(reader);
+                    drop(error_reader);
                     if !status.success() {
-                        return Err(ProviderCommandError::NonZeroExit);
+                        return Err(classify_provider_failure(&stderr));
                     }
                     if output.len() > MAX_PROVIDER_RESPONSE_BYTES {
                         return Err(ProviderCommandError::OutputTooLarge);
@@ -392,6 +407,34 @@ impl ProviderCommandRunner for HostCliRunner {
             }
         }
     }
+}
+
+fn classify_provider_failure(stderr: &[u8]) -> ProviderCommandError {
+    if stderr.len() > MAX_PROVIDER_RESPONSE_BYTES {
+        return ProviderCommandError::OutputTooLarge;
+    }
+    let Ok(message) = std::str::from_utf8(stderr) else {
+        return ProviderCommandError::InvalidOutput;
+    };
+    let message = message.to_ascii_lowercase();
+    if ["authentication", "unauthorized", "forbidden", "http 401", "http 403", "invalid token", "login required"]
+        .iter().any(|term| message.contains(term)) {
+        return ProviderCommandError::NonZeroExit;
+    }
+    if ["connection refused", "connection reset", "connection timed out", "i/o timeout", "no such host", "temporary failure in name resolution", "could not resolve host", "network is unreachable", "tls handshake timeout"]
+        .iter().any(|term| message.contains(term)) {
+        return ProviderCommandError::TransientFailure;
+    }
+    for prefix in ["http ", "status code: ", "status: "] {
+        if let Some(status) = message.split_once(prefix).map(|(_, suffix)| suffix) {
+            let bytes = status.as_bytes();
+            if bytes.len() >= 3 && bytes[0] == b'5' && bytes[1].is_ascii_digit()
+                && bytes[2].is_ascii_digit() && bytes.get(3).is_none_or(|b| !b.is_ascii_digit()) {
+                return ProviderCommandError::TransientFailure;
+            }
+        }
+    }
+    ProviderCommandError::NonZeroExit
 }
 
 const MAX_PROVIDER_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -1911,6 +1954,37 @@ mod adapter_tests {
     }
 
     #[test]
+    fn provider_failures_only_retry_recognized_transient_diagnostics() {
+        use super::{classify_provider_failure, pipeline_command_error, MergeVerificationError};
+        for message in [
+            "error connecting to api: connection reset by peer",
+            "dial tcp: lookup example.test: no such host",
+            "HTTP 500: internal server error",
+            "HTTP 502: bad gateway",
+            "HTTP 503: service unavailable",
+            "HTTP 504: gateway timeout",
+        ] {
+            let error = classify_provider_failure(message.as_bytes());
+            assert_eq!(error, ProviderCommandError::TransientFailure);
+            assert_eq!(pipeline_command_error(error), MergeVerificationError::Unavailable);
+        }
+        for message in [
+            "HTTP 401: authentication required",
+            "HTTP 403: forbidden",
+            "authentication failed: HTTP 503",
+            "HTTP 404: not found",
+            "unexpected provider error",
+            "",
+        ] {
+            let error = classify_provider_failure(message.as_bytes());
+            assert_eq!(error, ProviderCommandError::NonZeroExit);
+            assert_eq!(pipeline_command_error(error), MergeVerificationError::ProviderError);
+        }
+        assert_eq!(classify_provider_failure(&[0xff]), ProviderCommandError::InvalidOutput);
+        assert_eq!(classify_provider_failure(&vec![b'x'; super::MAX_PROVIDER_RESPONSE_BYTES + 1]), ProviderCommandError::OutputTooLarge);
+    }
+
+    #[test]
     fn github_pipeline_reads_both_sources_and_fails_closed() {
         use jgt_core::pipeline::{PipelineIdentity, PipelineObservation, PipelineOutcome, aggregate};
         use std::collections::VecDeque;
@@ -2022,6 +2096,7 @@ mod adapter_tests {
         }
         for (response, expected_observation) in [
             (Err(ProviderCommandError::TimedOut), PipelineObservation::Unavailable),
+            (Err(ProviderCommandError::TransientFailure), PipelineObservation::Unavailable),
             (Err(ProviderCommandError::NonZeroExit), PipelineObservation::Invalid),
             (Ok(pr.replace(&head, &"b".repeat(40))), PipelineObservation::Invalid),
         ] {

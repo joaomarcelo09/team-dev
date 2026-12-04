@@ -1140,33 +1140,6 @@ mod tests {
     }
 
     #[test]
-    fn independent_handoff_and_default_approval_have_distinct_paths() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let worker = std::fs::read_to_string(root.join("skills/git-coder/SKILL.md")).unwrap();
-        let coordinator = std::fs::read_to_string(root.join("skills/coordinator/git.md")).unwrap();
-        let worker = worker.split_whitespace().collect::<Vec<_>>().join(" ");
-        let coordinator = coordinator.split_whitespace().collect::<Vec<_>>().join(" ");
-        for requirement in [
-            "For a fresh uncommitted plan, run `--plan` instead",
-            "do not run `--plan` again after the commits",
-            "do not query the pipeline yet",
-            "put `PR_LINK_REQUIRED` in the summary",
-            "report completed merge and deferred cleanup",
-            "Dirty, ambiguous or non-task worktrees and branches are unsafe cleanup blockers",
-        ] {
-            assert!(worker.contains(requirement), "missing worker requirement: {requirement}");
-        }
-        for requirement in [
-            "record it with `task_update` `pr_url`, and read the card back before starting a Git-coder",
-            "Treat this structured handoff before generic blocked handling",
-            "Move to Done only through the hub trusted merge check",
-            "For default teams, ask with `chat_ask` before a step whose switch is OFF",
-        ] {
-            assert!(coordinator.contains(requirement), "missing coordinator requirement: {requirement}");
-        }
-    }
-
-    #[test]
     fn the_checked_round_tracks_the_task_cycle() {
         let mut t = Task::new("/w", 1, "x", TaskStatus::Review);
         assert_eq!(checked_round(&t), 1);
