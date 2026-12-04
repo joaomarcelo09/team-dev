@@ -7,6 +7,7 @@
 use crate::tasks::Board;
 use anyhow::{Context, Result, bail};
 use jgt_core::Task;
+use jgt_core::api::ReviewBoundaryResponse;
 #[cfg(test)]
 use jgt_core::TaskStatus;
 use jgt_core::commit_plan::{
@@ -463,15 +464,24 @@ fn review_repository(workspace: &Path, task_dir: &Path, dir: &Path) -> Result<Pa
             bail!("review worktree belongs to a different repository");
         }
     }
-    let name = task_dir
-        .file_name()
-        .context("task worktree name")?
-        .to_string_lossy();
-    let branch = git(&dir, None, &["branch", "--show-current"])?;
-    if branch != format!("{}{name}", crate::worktree::BRANCH_PREFIX) {
-        bail!("review worktree is not on the expected task branch");
-    }
     Ok(dir)
+}
+
+fn repository_boundary<'a>(boundary: &'a jgt_core::ReviewBoundary, repos: &[PathBuf], repo: &Path, single: bool) -> Result<&'a str> {
+    if boundary.repositories.is_empty() {
+        if repos.len() != 1 { bail!("legacy review boundary cannot identify a multi-repository commit"); }
+        return Ok(&boundary.commit_id);
+    }
+    let name = |path: &Path| -> Result<String> {
+        if single { Ok(".".into()) } else { Ok(path.file_name().context("repository name")?.to_string_lossy().into_owned()) }
+    };
+    if !boundary.commit_id.is_empty() || boundary.repositories.len() != repos.len() {
+        bail!("review boundary repository mapping is incomplete or ambiguous");
+    }
+    for path in repos {
+        if !boundary.repositories.contains_key(&name(path)?) { bail!("review boundary repository mapping is incomplete"); }
+    }
+    Ok(boundary.repositories.get(&name(repo)?).context("review boundary has no commit for this repository")?)
 }
 
 /// The task cycle used to correlate an immutable boundary with the Board.
@@ -557,8 +567,30 @@ pub async fn run(args: SnapshotArgs) -> Result<()> {
         bail!("{} does not exist; pass --worktree", dir.display());
     }
     if let Some(base) = &args.base_commit {
-        let task_dir = task_worktree(Path::new(&board.workspace), task.as_ref(), &key);
+        let task = task.as_ref().context("a Board task is required for a review boundary")?;
+        let round = task.review_history.last().context("the task has no completed review")?.round;
+        let path = format!("{}&round={round}", board.path(&task.id, "/review-boundary"));
+        let response: ReviewBoundaryResponse = board.client.get(&path).await.context("reading the review boundary")?;
+        let boundary = response.boundary.context("the latest review has no recorded commit boundary")?;
+        if response.task_id != task.id || boundary.task_id != task.id || boundary.cycle != response.cycle
+            || boundary.round != round
+        {
+            bail!("review boundary does not match the latest task review and commit");
+        }
+        let task_dir = task_worktree(Path::new(&board.workspace), Some(task), &key);
         let repo = review_repository(Path::new(&board.workspace), &task_dir, &dir)?;
+        let workspace = Path::new(&board.workspace);
+        let repos = repositories(workspace, &task_dir)?;
+        let single = crate::worktree::repo_root(workspace).is_some();
+        let expected = repository_boundary(&boundary, &repos, &repo, single)?;
+        if expected != base { bail!("review boundary commit does not match this repository"); }
+        let source = if crate::worktree::repo_root(workspace).is_some() { workspace.to_path_buf() } else { workspace.join(repo.file_name().context("repository name")?) };
+        let name = task_dir.file_name().context("task worktree name")?.to_string_lossy();
+        let legacy = format!("jgt/{name}");
+        let branch = jgt_core::task_branch::resolve(workspace, &source, &repo, &name, &task.id, Some(&legacy)).map_err(anyhow::Error::msg)?;
+        if branch != boundary.branch {
+            bail!("review boundary does not match the task worktree branch");
+        }
         let text = commit_diff(&repo, base, args.stat)?;
         println!(
             "{}",
@@ -714,7 +746,7 @@ mod tests {
         let commit_id = git(&dir, None, &["rev-parse", "HEAD"]).unwrap();
         boundary = Some(jgt_core::ReviewBoundary {
             task_id: "task-id".into(), cycle: 1, round: 1,
-            branch: "task".into(), commit_id,
+            branch: "task".into(), commit_id, repositories: Default::default(),
         });
         let recorded = serde_json::to_string(&boundary).unwrap();
         let restored: Option<jgt_core::ReviewBoundary> = serde_json::from_str(&recorded).unwrap();
@@ -759,6 +791,22 @@ mod tests {
     }
 
     #[test]
+    fn repository_boundaries_select_matching_commits() {
+        let repos = vec![PathBuf::from("/task/api"), PathBuf::from("/task/web")];
+        let mut boundary = jgt_core::ReviewBoundary { task_id: "task".into(), cycle: 1, round: 1, branch: "branch".into(), commit_id: String::new(), repositories: [("api".into(), "a".repeat(40)), ("web".into(), "b".repeat(40))].into_iter().collect() };
+        assert_eq!(repository_boundary(&boundary, &repos, &repos[0], false).unwrap(), "a".repeat(40));
+        assert_eq!(repository_boundary(&boundary, &repos, &repos[1], false).unwrap(), "b".repeat(40));
+        boundary.repositories.insert("web".into(), "a".repeat(40));
+        assert_eq!(repository_boundary(&boundary, &repos, &repos[1], false).unwrap(), "a".repeat(40));
+        boundary.repositories.remove("web");
+        assert!(repository_boundary(&boundary, &repos, &repos[0], false).is_err());
+        boundary.repositories.clear();
+        boundary.commit_id = "a".repeat(40);
+        assert!(repository_boundary(&boundary, &repos, &repos[0], false).is_err());
+        assert_eq!(repository_boundary(&boundary, &repos[..1], &repos[0], false).unwrap(), boundary.commit_id);
+    }
+
+    #[test]
     fn review_repository_requires_matching_task_and_repository() {
         let workspace = repo("review-workspace");
         std::fs::write(workspace.join("file"), "base").unwrap();
@@ -768,7 +816,7 @@ mod tests {
         assert!(review_repository(&workspace, &task, &task).is_ok());
         assert!(review_repository(&workspace, &task, &other).is_err());
         sh(&task, &["checkout", "-qb", "wrong"]);
-        assert!(review_repository(&workspace, &task, &task).is_err());
+        assert!(jgt_core::task_branch::resolve(&workspace, &workspace, &task, "jgt-7", "t7", Some("jgt/jgt-7")).is_err());
         let _ = std::fs::remove_dir_all(workspace);
     }
 
