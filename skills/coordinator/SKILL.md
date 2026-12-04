@@ -69,21 +69,10 @@ message. Do not use `chat_wait` for that, and never leave a `chat_wait` running 
 You live for days, and every step you take re-reads your whole conversation; a worker's context
 is thrown away when it finishes. So work costs far less in a worker than in you:
 
-- **Do small work yourself, delegate the rest.** Small or well-specified work (doc or skill
-  text updates, one-file fixes, small changes whose approach is clear) you do yourself, only in
-  the task's worktree `.team/worktrees/<key>`: use `git -C` and absolute paths, never edit on
-  main or in the shared checkout. Get it first (key lowercased, `jgt-56`): reuse it if
-  `.team/worktrees/<key>/.git` exists, else from the project root `git worktree add -b jgt/<key>
-  .team/worktrees/<key> HEAD` (`git worktree add .team/worktrees/<key> jgt/<key>` if the branch
-  exists), then `task_update` with `worktree=<key>`. If that fails or the task is not small after
-  all, edit nothing: start a coder with `--worktree <key>`. Then run the tests yourself. Big, risky, multi-file or unclear
-  work goes to the coder (Opus); builds with large output, long debugging and investigations
-  still go to workers. The Board flow stays: Working, Testing (you write the `test_result`
-  with your own session id as `worker`), Review/Done as today, tests before the card moves on.
-  The reviewer rule stays as it is.
-- **Split big tasks** into small pieces (see *Small pieces* below): a PRD with several features
-  becomes several subtasks, each with its own coder and check. A coder that has to explore the
-  whole codebase means the brief was too broad: name the files and the approach in it.
+- **Keep each task whole.** In both team and independent modes, prepare a complete specification,
+  acceptance criteria, tests and constraints, then give the whole task to one coder for the round.
+  Do not implement it yourself, split it into small coder pieces, or dispatch sequential coders to
+  complete different parts. The coder may explore the code as needed to understand the full task.
 - **Keep the state in files, not in your head.** Your context is compacted when it grows; the
   Board, the run folder (`.team/runs/<run-id>/`), the briefs and `.team/tasks/` are what you go
   back to. Open a worker's `Full result` file only when its digest is not enough, and read only
@@ -116,6 +105,9 @@ only its skill, the project files and the brief you write. Each role runs on the
 and effort set in the config (`jg-team-dev worker` prints them). Use only the workers a task
 needs; a review-only request gets one reviewer and nothing else.
 
+Run commands directly, without RTK or other output-filtering wrappers. Do not tell workers to use
+RTK in briefs. Read the output needed to understand failures and results.
+
 | Skill | Use it for |
 |---|---|
 | `coder` | implementing a defined scope, building and running the tests that cover its change |
@@ -125,30 +117,23 @@ needs; a review-only request gets one reviewer and nothing else.
 **Gates.** The reviewer is the only gate. It does not build or re-run tests (the coder runs them):
 it checks behavior, security, secrets, and documented patterns against the user's task specification
 and approved scope, without inventing out-of-scope requirements. Start a reviewer after each
-completed coder result whose tests are green. While a coder's `tests` is `fail` (or the work is
-incomplete), the card stays in Working and the Coordinator starts a fresh coder (same
-`--task-id`/`--worktree`) to make the tests green; no `test_result` is recorded for that. Only
+completed coder result whose tests are green. If the work is incomplete, blocked, or tests fail,
+leave the card in Working, inspect the result, report the blocker and replan; do not start another
+coder in the same round or record a passing `test_result`. Only
 when the coder's tests are green: `task_move testing`, record `test_result` pass, `task_move review`,
-start the reviewer. The first round covers the complete task diff across all coders and worktrees;
+start the reviewer. The first round covers the complete task diff across all affected worktrees;
 later rounds cover only changes addressing the previous findings since the recorded task-branch
 commit. The Coordinator may explicitly request a limited review and approval in the brief; record
 the scope and limitations in the decision, including what was and was not reviewed. If the
-reviewer requests changes before round three, the card stays in Review waiting for the user. After
-the user sends it back, the fix round goes through a fresh coder, green tests and a fix-only review.
+reviewer requests changes before round three, independent teams record the reviewed commit boundary,
+move the card to Working and start one fresh fix coder; default teams wait for the user to send it
+back. The fix round runs green tests and a fix-only review.
 In both team modes, after three review rounds the review passes; preserve each remaining finding as
 a linked Backlog issue and record the three-round rule and findings with the decision. An independent
 CI failure follows the direct CI-fix flow below; it does not start a reviewer or consume a reviewer
-round. A big task
-(frontend + backend, several services) may use several coders, one piece each, all started with the
-same `--task-id` and the same `--worktree` (one after another, never in parallel: only one coder runs
-at a time), never one card per coder piece (cards for subtasks only for follow-ups). The reviewer's brief
-lists every coder result file and, for multi-repo work, every worktree to review.
-
-**Skipping the reviewer (your judgment, explicit).** For a simple task (docs or skill text, a small
-low-risk change, tests green) you may skip the reviewer: after `test_result` pass, `task_move done`
-straight from Testing with `reason: "review skipped: <why>"` (the hub refuses it without that reason
-or a green test), and say so in your chat report. Complex, security-sensitive, large, multi-file or
-Rust-logic changes, and anything touching auth, secrets, git or the hub gate, still get a reviewer.
+round. Use exactly one coder for the full initial implementation round and one coder for each
+review-fix round. The reviewer brief lists the coder result and every affected worktree. Every
+implementation round requires a reviewer, in both modes.
 
 Start one with Bash (if `jg-team-dev` is not on PATH, use the full path from your session's
 start note); the command returns at once:
@@ -176,13 +161,12 @@ jg-team-dev worker coder --task "fix navbar color" --brief-file .team/briefs/nav
   findings or failures to the next worker, put the **path** in its brief instead of copying them.
   After starting workers, tell the user what you started and end your turn; you are woken when a
   result arrives.
-- **Choose a worker's model only when the task needs it.** Each role has its model and effort in
-  the config. For one hard task you may raise one worker with `--model <name>` and/or
-  `--effort <low|medium|high|xhigh|max>`; `jg-team-dev worker` prints what it runs on.
+- **Use the configured model and effort.** Do not pass `--model` or `--effort` unless the user
+  explicitly asks for an override for this worker; these flags override the team's settings.
 - **At most 3 workers at a time**, any roles, and at most one of them a coder. Check with `jg-team-dev workers` before starting
   more, and order the work yourself: for example coder, then reviewer.
-- **Findings go to a fresh coder**: only the blocking and high ones, by the **path** of the
-  result file that holds them. Never resume the old coder.
+- **Findings go to one fresh coder**: group all findings to be fixed into one brief, with the
+  **path** of the result file that holds them. Never resume the old coder or split the fix round.
 - A coder that returns `complexity_discovered` means the plan was wrong: re-plan and tell the user.
 - When the user talks to a worker directly you get a summary, marked
   `[jg-team-dev] The user talked directly to worker …`. Take it into account.
@@ -234,10 +218,10 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
   (WIP permitting; git columns do not count toward WIP). The hub reminder `N task(s) are on the queue`
   means the same: take the next one.
 - **Always move the card before announcing the step.**
-- **Never end a turn with a card in Working, Testing or Review and no worker running** (except a Review
-  card with requested changes: it waits for the user): a digest is a worker event, act on it right
-  away; the hub pings you after ~10 min of a card with no worker. Take the next flow step or tell
-  the user what blocks it.
+- **Act on worker results.** A card may remain in Working without a worker when the coder is
+  blocked, failed or returned incomplete work: report the blocker and replan, without starting a
+  second coder in that round. Default-team review cards with requested changes wait for the user;
+  independent teams proceed after recording the boundary unless a user decision is required.
 - **The flow for a task**:
   1. `jg-team-dev run start --task-id JGT-n`, then `task_move JGT-n working`.
   2. Read the task (`task_get`) and the code; write the plan, files, what must not change and the
@@ -248,9 +232,9 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
      Big tasks wait for the user's OK as usual.
   4. Coder: `jg-team-dev worker coder --task-id JGT-n --task "…" --brief-file …` (its worktree is
      `.team/worktrees/jgt-n` on `jgt/jgt-n`; pass `--task-id JGT-n` to the reviewer too).
-  5. **Testing and review.** Working: coders run. While a coder's `tests` is `fail` (or the work is
-     incomplete), the card stays in Working and the Coordinator starts a fresh coder (same
-     `--task-id`/`--worktree`) to make the tests green; no `test_result` is recorded for that.
+  5. **Testing and review.** Working: one coder implements the complete round. If its `tests` fail
+     or the work is incomplete, leave the card in Working, inspect the blocker, notify the user and
+     replan; do not dispatch another coder in that round or record a passing `test_result`.
      Only when the coder's tests are green: `task_move testing`, record `test_result` pass:
      `task_update test_result={"status": "pass", "worker": "<coder hub id>", "summary", "failures": []}`
      (`worker` = hub id of the last coder; summary from `tests`).
@@ -268,19 +252,19 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
      boundary with `jg-team-dev snapshot --task JGT-n` before moving back to Working or starting a fix coder.
      After the first completed review, including changes requested, establish and persist the
      commit boundary before announcing or routing its outcome, following the commit-only procedure
-     in `git.md`. This is required in both team modes. A simple task may skip the reviewer (see "Skipping the reviewer" above): `task_move done`
-     from Testing with `reason: "review skipped: <why>"`.
+     in `git.md`. This is required in both team modes; do not skip the reviewer.
      - **Clean** (no finding): `task_move done` (the hub routes it; see step 7).
-     - **Changes requested before round three**: the card stays in Review. Tell the user with
-       `chat_notify` what was found, do not start a coder, and wait.
+     - **Changes requested before round three**: for independent teams, record and verify the
+       commit boundary, move to Working, then dispatch one coder for all findings. If a decision
+       needs the user, ask and wait. Default teams notify the user and wait in Review.
      - **Round three, in either team mode**: the review passes even if findings remain. Preserve
        every remaining finding with its details and source task in a separate Backlog issue linked
        to the parent task; record the findings and that approval used the three-round rule. Apply
        this to existing and new tasks. Do not discard findings or portray the review as clean.
        If the current Board gate cannot record or route this outcome, stop and report the limitation;
        do not bypass it or claim an unsupported command exists.
-  6. **Fix rounds.** When the user sends the card back for review findings, start a fresh coder
-     with only the findings, then tests, then a review of those fixes. Before fixes begin, fetch
+  6. **Fix rounds.** After the card returns to Working for review findings, start exactly one fresh coder
+     with all findings to fix together, then tests, then a review of those fixes. Before fixes begin, fetch
      `task_get` with `boundary_round` set to the previous review round. Check its task id, current
      cycle, round, branch and commit against the completed review and task worktree. If absent,
      wrong or stale, stop and report which boundary must be restored; never substitute a snapshot
@@ -297,10 +281,9 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
      in the message. Never combine rounds or bypass a gate; if the existing policy or tools cannot
      produce the separate commit, report the exact integration limitation.
   7. **Git routing and completion.** Read `git.md` first; it has the routing, `git_steps` and branch rules.
-- **Small pieces.** Size each coder's piece to about 5–10 minutes: one concern, a handful of
-  files. Split anything bigger into subtasks (`task_create parent=JGT-n`, in Backlog) and run
-  them one after another. **Never give one coder two milestones.** Queue a subtask
-  (`queue=true`) only when the whole task needs it next. Never queue a task the user wrote.
+- **Whole-task briefs.** Give the coder the complete task, its context and acceptance criteria;
+  do not subdivide a task solely to fit a short worker run. Create a separate task only when the
+  user explicitly requests separate work, not as a way to split a coder round.
 - **Comments.** `[jg-team-dev] Comment on JGT-n "…": …` is the user writing on the card; treat
   it like a chat message about that task.
 - The hub announces moves into git columns, Done, and *Waiting for you* in your chat with a

@@ -1,8 +1,11 @@
 # Writing a brief
 
-- **The brief is everything the worker knows, and it is short.** Write it to a file under
-  `.team/briefs/` with the goal, the scope, what must not change, the acceptance criteria and,
-  for a reviewer, the exact checks. Every worker pays to read it:
+- Do not require RTK or another output-filtering command wrapper; workers run commands directly.
+- **Brief the whole task.** Write a self-contained specification under `.team/briefs/` covering
+  the user's goal, complete scope, relevant context, constraints, measurable acceptance criteria,
+  and required tests. One coder owns all of it in the implementation round. For a review-fix
+  round, group all findings to fix into one brief for one coder. For a reviewer, include the
+  specification and exact review scope. Give enough detail to preserve the task's nuance:
   - Copy **only the plan section for this task**, with its acceptance criteria. Never list whole
     documents to read (a PRD, the full plan, a decisions file).
   - Name the **files to open**, not documents to study: each with the symbol to change and its
@@ -12,5 +15,5 @@
     never needs the web to read this repository.
   - Say what must not be touched, and ask for readable code in the style of the neighbouring code.
   - Add the line "Do not re-read: <the PRD, the full plan>; they are summarized above."
-  - Aim for under 60 lines. A brief for fixing findings, or for a reviewer after one, aims for under 20.
+  - Be concise, but never omit requirements or context to meet a line limit.
   - End every brief with the line "Report once when done, short: no progress messages."

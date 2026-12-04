@@ -3384,7 +3384,7 @@ mod board {
         conflict(t.mv(&task, Done));
         assert!(conflict(t.mv(&task, Working)).contains("no automatic fix round"));
         let back = t.user_move(&task, Working);
-        assert_eq!(back.review_rounds, 1, "user move starts fix round");
+        assert_eq!(back.review_rounds, 0, "retesting does not create a review round");
         assert_eq!(
             back.test_result.map(|r| r.status),
             Some(TestStatus::Fail),
@@ -4437,6 +4437,35 @@ mod board {
             drop(t);
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn independent_review_fix_requires_boundary_and_stops_at_three_reviews() {
+        let dir = temp_project("independent-auto-fix");
+        let hub = hub_with(Db::open(&dir.join("hub.db")).unwrap(), Config::default());
+        let t = team_for_hub(hub, dir.to_str().unwrap());
+        set_team_type(&t, TeamType::Independent);
+        let task = t.working("automatic review fixes");
+        for round in 1..=3 {
+            let reviewed = t.pass(&task, ReviewDecision::Changes, vec![high()]);
+            assert_eq!(reviewed.completed_review_rounds, round);
+            if round < 3 {
+                assert!(conflict(t.mv(&task, Working)).contains("commit boundary"));
+                let boundary = jgt_core::ReviewBoundary {
+                    task_id: task.id.clone(), cycle: 1, round,
+                    branch: t.hub.config().git.branch_name(&task.key, &task.title),
+                    commit_id: format!("{:040x}", round),
+                };
+                t.hub.record_review_boundary(&task.id, None, &t.coordinator(), &boundary).unwrap();
+                let fixed = t.mv(&task, Working).unwrap();
+                assert_eq!(fixed.review_rounds, round);
+                assert!(fixed.test_result.is_none());
+            } else {
+                assert!(conflict(t.mv(&task, Working)).contains("no automatic fix round"));
+            }
+        }
+        drop(t);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -875,6 +875,7 @@ impl Hub {
         wip_limit: u8,
         reason: Option<&str>,
         git: &jgt_core::config::Git,
+        team_type: TeamType,
     ) -> HubResult<Result<(), String>> {
         use TaskStatus::*;
         let from = task.status;
@@ -937,7 +938,10 @@ impl Hub {
                 }
             }
             (Review, Working) => {
-                let Some(_review) = task
+                if let Some(waiting) = &task.waiting {
+                    return refused(format!("{} waits for the user: {}", task.key, waiting.reason));
+                }
+                let Some(review) = task
                     .review_result
                     .as_ref()
                     .filter(|r| r.decision == ReviewDecision::Changes)
@@ -946,11 +950,15 @@ impl Hub {
                         "back to Working needs a review of this pass that requests changes".into(),
                     );
                 };
-                if !task.fix_round_left() {
+                if team_type != TeamType::Independent || task.completed_review_rounds >= 3 {
                     return refused(
                         "no automatic fix round: the card stays where it is and the user decides"
                             .into(),
                     );
+                }
+                let cycle = b.review_cycle(&task.id)?;
+                if b.review_boundary(&task.id, cycle, review.round)?.is_none() {
+                    return refused("record the completed review's commit boundary before the fix round".into());
                 }
             }
             (Review | Testing, to) if to.is_git_stage() || to == Done => {
@@ -1273,7 +1281,7 @@ impl Hub {
             let gate = if independent_ci_fix_return {
                 Ok(Self::review_passed(&task, to))
             } else {
-                self.check_team_move(b, &task, to, wip_limit, reason, &gate_git)
+                self.check_team_move(b, &task, to, wip_limit, reason, &gate_git, team_type)
             }?;
             if independent_done_route && let Err(why) = &gate {
                 return Err(HubError::Conflict(why.clone()));
@@ -1686,12 +1694,11 @@ impl Hub {
             task.waiting = None;
             task.done_at = None;
         }
-        if matches!(from, Review | Testing) && to == Working {
-            // A fix round.
+        if from == Review && to == Working {
+            // Only a completed review starts another review-fix round. Retesting an
+            // unfinished implementation remains in its existing snapshot round.
             task.review_rounds += 1;
-            if from == Review {
-                task.test_result = None;
-            }
+            task.test_result = None;
         }
         match to {
             // A new pass starts: no green test or approved review may outlive it (a user move
