@@ -238,14 +238,12 @@ logs, briefs or chat.
 - A token the harness refreshes inside the sandbox stays inside the tmpfs `$HOME` and does not reach
   the host. Writing the read-only mounted copy itself fails, so a refresh that replaces that file
   must happen outside the sandbox; otherwise the next session starts from the host copy again.
-- **Git and provider CLI:** the user manually provisions a token restricted by the provider to the
-  registered repository. After starting the team once to register its origin, pipe the token to
-  `jg-team-dev git-token --project /absolute/project/path` on the host. Never place the token in a
-  command argument, task brief, project file, or chat. The host stores it in a private directory;
-  only an independent `git-coder` gets a read-only token mount. Missing or invalid credentials
-  block that worker. The provider must enforce the token's repository scope; JG Team cannot prove
-  that a token the user supplied is actually restricted. The worker can read and exfiltrate the
-  token, so use a dedicated token with the minimum contents and pull-request permissions.
+- **Git and provider CLI:** each independent `git-coder` uses the host's existing `gh` or `glab`
+  login for the registered repository. JG Team obtains the current credential from the provider
+  CLI and keeps a private copy for the worker's read-only mount. Missing authentication blocks the
+  worker; log in on the host with `gh auth login` or `glab auth login`. The worker can read and
+  exfiltrate this credential and receives all permissions granted to that login, which can extend
+  beyond the registered repository. The provider enforces its actual scope.
 - A Git worker currently requires a single registered GitHub.com or GitLab.com repository with
   an unchanged `origin`. Other workers do not receive this token. Missing model credentials are
   still skipped; the corresponding harness reports that it is not logged in.
@@ -253,8 +251,8 @@ logs, briefs or chat.
 ## Network
 
 `--share-net`: the sandbox needs the model API, GitHub and package registries. `bwrap` cannot filter
-by host, so this is all or nothing. The scoped token limits what an agent can
-exfiltrate from a repository; today the mounted model-login copies are readable and can be sent out
+by host, so this is all or nothing. The Git worker can exfiltrate its host CLI credential;
+the mounted model-login copies are also readable and can be sent out
 (see [Credentials](#credentials)). A host allowlist (a local proxy) is a possible later step and out
 of scope.
 
@@ -318,7 +316,7 @@ exists, later edits cannot change it, and the first reconnect issues a token tha
 from then on.
 
 Does not protect against: network exfiltration of what is inside the project or of the mounted
-credential copies (see [Credentials](#credentials)), abuse of the scoped token within its repository
+credential copies (see [Credentials](#credentials)), abuse of the host CLI credential
 (once it exists), kernel or `bwrap` vulnerabilities, a malicious change inside the project itself
 (that is the job of the reviewer and the pipeline gate).
 

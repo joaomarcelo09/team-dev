@@ -53,7 +53,7 @@ enum Command {
     /// Runs a Coordinator on Codex, one turn at a time (started by `start` and reconnect).
     #[command(hide = true)]
     CodexCoordinator(codex_coordinator::CodexCoordinatorArgs),
-    /// Store a repository-scoped Git token read from standard input (host only).
+    /// Legacy token storage; Git workers use the host's gh or glab login.
     GitToken {
         /// Registered team project; defaults to the current directory.
         #[arg(long)]

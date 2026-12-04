@@ -581,7 +581,7 @@ fn wrap_plan_in_mode(
             || spec.extra_read_only_mounts.iter().any(|p| target.starts_with(p))
         { return Err("sandbox mounts overlap the reserved Git credential path".into()); }
         let (source, identity) = crate::git_credentials::source(data_dir, &spec.project)
-            .map_err(|e| format!("independent Git worker requires a valid repository-scoped token: {e}"))?;
+            .map_err(|e| format!("independent Git worker requires host gh or glab authentication: {e}"))?;
         spec.git_credential = Some(source);
         let provider = match identity.provider() {
             crate::repository_identity::RepositoryProvider::GitHub => "github",
