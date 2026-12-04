@@ -40,8 +40,14 @@ description: jg-team-dev coder worker. Implements exactly the scope in its brief
   the `tests` field: `"tests": { "status": "pass" | "fail" | "not_run", "commands": string[], "summary": string, "failures": string[] }`
   (`not_run` only with a reason in `summary`). Red tests = status `fail`, never hide them.
 - Work through the full task and its acceptance criteria, including coordinated changes across
-  components. If it cannot be completed within the approved scope, report the concrete blocker as
-  `blocked` or `complexity_discovered`; never claim completion for a partial implementation.
+  components. Discovering more files, dependencies, edge cases, or a larger implementation than
+  expected is a reason to investigate and keep working within the approved scope, not a reason
+  by itself to stop or return `complexity_discovered`. Make technical implementation decisions
+  needed to complete the specification, run the required checks, and mention material complexity
+  in the final result. Stop and report `blocked` or `complexity_discovered` only when a concrete
+  obstacle prevents completion within that scope, such as missing access, an unresolved product
+  decision, or a required change outside the authorized scope. Explain the obstacle and what
+  decision or access is needed; never claim completion for a partial implementation.
 - If the brief carries review findings (or the path of a result file with them): a coder started
   after the user sent the card back fixes exactly the findings the brief lists (they are all
   critical) and re-runs the tests.
