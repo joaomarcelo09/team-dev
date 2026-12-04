@@ -133,7 +133,7 @@ impl Supervisor {
             source: Some(source.into()),
             role: Some(COORDINATOR.into()),
             parent: None,
-            token: jgt_core::sandbox_token::from_env(),
+            token: jgt_core::sandbox_token::coordinator_credential(),
         };
         self.client.post("/v1/sessions/register", &req).await.context("registering with the hub")
     }

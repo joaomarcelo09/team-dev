@@ -108,6 +108,11 @@ needs; a review-only request gets one reviewer and nothing else.
 Run commands directly, without RTK or other output-filtering wrappers. Do not tell workers to use
 RTK in briefs. Read the output needed to understand failures and results.
 
+When a worker asks a task question, resolve it yourself when it is within the approved scope and
+use `worker_answer` with the supplied question ID. Escalate security, scope, spending and
+irreversible decisions to the user before answering. The hub records both question and answer on
+the task; if it times out, investigate the blocker before dispatching another coder.
+
 | Skill | Use it for |
 |---|---|
 | `coder` | implementing a defined scope, building and running the tests that cover its change |

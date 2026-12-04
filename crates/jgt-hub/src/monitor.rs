@@ -72,7 +72,7 @@ fn sandboxed_transcript(session: &jgt_core::Session) -> bool {
 /// Wakes a sleeping Coordinator after a usage-limit reset or a stalled card. The one place the hub starts an
 /// agent: no app or CLI is there to do it at the reset time. It runs the same reconnect plan the
 /// app would, in the background; the queued message reaches the Coordinator either way.
-fn wake(session: jgt_core::Session) {
+pub(crate) fn wake(session: jgt_core::Session) {
     if !(session.is_coordinator() && session.status == SessionStatus::Disconnected) {
         return;
     }

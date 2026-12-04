@@ -79,12 +79,15 @@ fn shared_routes(hub: SharedHub) -> Router {
         .route("/v1/sessions/{id}/ack", post(ack))
         .route("/v1/sessions/{id}/read", post(read))
         .route("/v1/sessions/{id}/questions", post(ask))
+        .route("/v1/sessions/{id}/worker-question", post(worker_question))
         .route("/v1/sessions/{id}/reconnect", post(reconnect))
         .route("/v1/sessions/{id}/reset", post(reset))
         .route("/v1/workers/start", post(start_worker))
         .route("/v1/questions/{id}", get(get_question))
         .route("/v1/questions/{id}/wait", get(wait_question))
         .route("/v1/questions/{id}/answer", post(answer))
+        .route("/v1/worker-questions/{id}/wait", get(wait_worker_question))
+        .route("/v1/worker-questions/{id}/answer", post(answer_worker_question))
         .route("/v1/pids/{pid}/pending", get(pending))
         .route("/v1/tasks", get(list_tasks).post(create_task))
         .route("/v1/tasks/{id}", get(get_task).patch(patch_task).delete(delete_task))
@@ -366,6 +369,30 @@ async fn ask(
     Ok(Json(hub.ask(&id, &req)?))
 }
 
+async fn worker_question(
+    State(hub): State<SharedHub>, session: RequestSession, Path(id): Path<String>,
+    Json(req): Json<WorkerQuestionRequest>,
+) -> ApiResult<jgt_core::Question> {
+    let Some(Extension(worker)) = session else { return Err(denied()); };
+    if worker.id != id { return Err(denied()); }
+    Ok(Json(hub.ask_coordinator(&worker, &req)?))
+}
+
+async fn wait_worker_question(
+    State(hub): State<SharedHub>, session: RequestSession, Path(id): Path<String>, Query(q): Query<WaitQuery>,
+) -> ApiResult<jgt_core::Question> {
+    let Some(Extension(worker)) = session else { return Err(denied()); };
+    hub.worker_question_for(&worker, &id)?;
+    Ok(Json(hub.wait_answer(&id, q.duration(900)).await?))
+}
+
+async fn answer_worker_question(
+    State(hub): State<SharedHub>, session: RequestSession, Path(id): Path<String>, Json(req): Json<AnswerRequest>,
+) -> ApiResult<jgt_core::Question> {
+    let Some(Extension(coordinator)) = session else { return Err(denied()); };
+    Ok(Json(hub.answer_worker_question(&coordinator, &id, &req.answer)?))
+}
+
 async fn reconnect(
     State(hub): State<SharedHub>,
     Path(id): Path<String>,
@@ -401,6 +428,7 @@ async fn start_worker(
 }
 
 async fn get_question(State(hub): State<SharedHub>, Path(id): Path<String>) -> ApiResult<jgt_core::Question> {
+    if hub.is_worker_question(&id)? { return Err(denied()); }
     hub.db.question(&id)?.map(Json).ok_or(HubError::NotFound("question"))
 }
 
@@ -409,6 +437,7 @@ async fn wait_question(
     Path(id): Path<String>,
     Query(q): Query<WaitQuery>,
 ) -> ApiResult<jgt_core::Question> {
+    if hub.is_worker_question(&id)? { return Err(denied()); }
     Ok(Json(hub.wait_answer(&id, q.duration(300)).await?))
 }
 
@@ -417,6 +446,7 @@ async fn answer(
     Path(id): Path<String>,
     Json(req): Json<AnswerRequest>,
 ) -> ApiResult<jgt_core::Question> {
+    if hub.is_worker_question(&id)? { return Err(denied()); }
     Ok(Json(hub.answer(&id, &req.answer)?))
 }
 

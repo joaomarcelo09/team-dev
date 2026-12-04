@@ -76,6 +76,15 @@ pub struct AnswerRequest {
     pub answer: String,
 }
 
+/// A task-bound worker question, answered by its own coordinator rather than the user.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerQuestionRequest {
+    pub task: String,
+    pub question: String,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingSession {
     pub id: String,

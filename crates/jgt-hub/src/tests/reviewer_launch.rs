@@ -86,6 +86,83 @@ fn requester(socket: &Path, token: &str) -> HubClient {
     HubClient::new(socket.into()).with_token(Some(token.into()))
 }
 
+#[tokio::test]
+async fn worker_question_is_task_bound_and_only_its_coordinator_can_answer() {
+    let fixture = Fixture::new();
+    let hub = fixture.open();
+    let host_socket = fixture.data.join("host-question.sock");
+    let sandbox_socket = fixture.data.join("sandbox-question.sock");
+    let host_server = serve_hub(routes::router(hub.clone()), &host_socket).await;
+    let sandbox_server = serve_hub(routes::sandbox_router(hub.clone()), &sandbox_socket).await;
+    let parent_token = sandbox_token::issue_host_coordinator(&fixture.data, &fixture.project, None, Harness::ClaudeCode).unwrap();
+    let parent_client = requester(&host_socket, &parent_token);
+    let parent_req = register_req("question-parent", &fixture.project, Some("coordinator"), Some(parent_token));
+    let parent: Session = parent_client.post("/v1/sessions/register", &parent_req).await.unwrap();
+    let task = fixture.task(&hub);
+    let worker_token = sandbox_token::issue_launch(&fixture.data, &fixture.project, Some("coder"), Some(&parent.id), Some("question-worker"), false).unwrap().0;
+    let worker_client = requester(&sandbox_socket, &worker_token);
+    let mut worker_req = register_req("question-worker", &fixture.project, Some("coder"), Some(worker_token));
+    worker_req.parent = Some(parent.id.clone());
+    let worker: Session = worker_client.post("/v1/sessions/register", &worker_req).await.unwrap();
+    let ask = WorkerQuestionRequest { task: task.key.clone(), question: "Which behavior should I use?".into(), timeout_secs: Some(30) };
+    let ask_url = format!("/v1/sessions/{}/worker-question", worker.id);
+    assert!(worker_client.post::<_, jgt_core::Question>(&ask_url, &ask).await.is_err());
+    hub.add_task_event(&task.id, None, &TaskEventRequest { actor: as_session_for_test(&parent), kind: jgt_core::TaskEventKind::WorkerStarted, body: "coder started".into(), meta: serde_json::json!({"worker":worker.external_id,"skill":"coder"}) }).unwrap();
+    let question: jgt_core::Question = worker_client.post(&ask_url, &ask).await.unwrap();
+    let restarted = fixture.open();
+    assert_eq!(restarted.worker_question_for(&worker, &question.id).unwrap().id, question.id);
+    drop(restarted);
+    let queued = hub.take(&parent.id).unwrap();
+    assert!(queued.iter().any(|m| m.body.contains(&question.id) && m.body.contains("Which behavior")));
+    let answer_url = format!("/v1/worker-questions/{}/answer", question.id);
+    let answer = AnswerRequest { answer: "Use the existing behavior.".into() };
+    assert!(worker_client.post::<_, jgt_core::Question>(&answer_url, &answer).await.is_err());
+    assert!(HubClient::new(host_socket.clone()).post::<_, jgt_core::Question>(&format!("/v1/questions/{}/answer", question.id), &answer).await.is_err());
+    let _: jgt_core::Question = parent_client.post(&answer_url, &answer).await.unwrap();
+    assert!(parent_client.post::<_, jgt_core::Question>(&answer_url, &answer).await.is_err());
+    let answered: jgt_core::Question = worker_client.get(&format!("/v1/worker-questions/{}/wait?timeout=1", question.id)).await.unwrap();
+    assert_eq!(answered.answer.as_deref(), Some("Use the existing behavior."));
+    let events = hub.task_events(&task.id, None).unwrap();
+    assert!(events.iter().any(|e| e.kind == jgt_core::TaskEventKind::Question && e.body == ask.question));
+    assert!(events.iter().any(|e| e.kind == jgt_core::TaskEventKind::Answer && e.body == answer.answer));
+    // Agent-supplied metadata on an ordinary question cannot forge a worker question.
+    let forged_req = QuestionRequest { kind: jgt_core::MessageKind::Question, prompt: "forged".into(), options: vec![], meta: serde_json::json!({"worker_question":true,"task_id":task.id,"coordinator_id":parent.id}), timeout_secs: Some(30) };
+    let forged: jgt_core::Question = worker_client.post(&format!("/v1/sessions/{}/questions", worker.id), &forged_req).await.unwrap();
+    assert!(parent_client.post::<_, jgt_core::Question>(&format!("/v1/worker-questions/{}/answer", forged.id), &answer).await.is_err());
+    let expired: jgt_core::Question = worker_client.post(&ask_url, &ask).await.unwrap();
+    hub.db.board::<_, rusqlite::Error>(|b| b.c.execute("UPDATE questions SET expires_at=0 WHERE id=?1", [&expired.id])).unwrap();
+    assert!(parent_client.post::<_, jgt_core::Question>(&format!("/v1/worker-questions/{}/answer", expired.id), &answer).await.is_err());
+    let timed_out: jgt_core::Question = worker_client.get(&format!("/v1/worker-questions/{}/wait?timeout=1", expired.id)).await.unwrap();
+    assert_eq!(timed_out.status, jgt_core::QuestionStatus::Expired);
+    host_server.abort(); sandbox_server.abort();
+}
+
+fn as_session_for_test(session: &Session) -> ActorRequest {
+    ActorRequest::Session { session: session.id.clone() }
+}
+
+#[tokio::test]
+async fn codex_coordinator_registers_and_reconnects_on_both_listeners() {
+    for host in [true, false] {
+        let fixture = Fixture::new();
+        let hub = fixture.open();
+        let socket = fixture.data.join("coord.sock");
+        let server = serve_hub(if host { routes::router(hub.clone()) } else { routes::sandbox_router(hub.clone()) }, &socket).await;
+        for resume in [false, true] {
+            let token = if host {
+                sandbox_token::issue_host_coordinator(&fixture.data, &fixture.project, resume.then_some("codex-parent"), Harness::Codex).unwrap()
+            } else {
+                sandbox_token::issue_launch_for_harness(&fixture.data, &fixture.project, Some("coordinator"), None, resume.then_some("codex-parent"), resume, Harness::Codex).unwrap().0
+            };
+            let mut req = register_req("codex-parent", &fixture.project, Some("coordinator"), Some(token.clone()));
+            req.harness = Harness::Codex;
+            let _: Session = requester(&socket, &token).post("/v1/sessions/register", &req).await.unwrap();
+        }
+        server.abort();
+    }
+}
+
+
 async fn state_status(socket: &Path, path: &str, token: &str, request: &str) -> u16 {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let mut connection = tokio::net::UnixStream::connect(socket).await.unwrap();
@@ -114,7 +191,7 @@ async fn launch_flow(host: bool) {
     let host_server = serve_hub(routes::router(hub.clone()), &host_socket).await;
     let sandbox_server = serve_hub(routes::sandbox_router(hub.clone()), &sandbox_socket).await;
     let coord_token = if host {
-        sandbox_token::issue_host_coordinator(&fixture.data, &fixture.project, None).unwrap()
+        sandbox_token::issue_host_coordinator(&fixture.data, &fixture.project, None, Harness::ClaudeCode).unwrap()
     } else {
         coordinator_token(&fixture.data, &fixture.project)
     };

@@ -485,13 +485,14 @@ fn wrap_plan_in_mode(
             return Err("reviewer requires a fresh authorized launch".into());
         }
         let resume = setting(crate::sandbox_token::RESUME_ENV);
-        crate::sandbox_token::issue_launch(
+        crate::sandbox_token::issue_launch_for_harness(
             data_dir,
             &spec.project,
             role,
             setting(crate::team::PARENT_ENV),
             resume.or(setting(crate::team::SESSION_ENV)),
             resume.is_some(),
+            setting(crate::team::HARNESS_ENV).and_then(|v| v.parse().ok()).unwrap_or(crate::Harness::ClaudeCode),
         )?
         .0
     };

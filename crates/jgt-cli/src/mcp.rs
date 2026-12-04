@@ -12,7 +12,7 @@ use jgt_core::{
     api::{
         ActorRequest, AgentMessageRequest, CreateTaskRequest, MessagesResponse, MoveResponse,
         MoveTaskRequest, PatchSessionRequest, PatchTaskRequest, QuestionRequest, ResultRequest,
-        ReviewBoundaryRequest, ReviewBoundaryResponse,
+        ReviewBoundaryRequest, ReviewBoundaryResponse, WorkerQuestionRequest, AnswerRequest,
         TaskEventRequest, TaskEventsResponse, TasksResponse, WaitingInput,
     },
     client::encode_query,
@@ -69,6 +69,16 @@ pub struct AskArgs {
     #[serde(default)]
     pub timeout_secs: Option<u64>,
     #[schemars(description = "Internal: filled in automatically by the client. Leave empty.")]
+    #[serde(default)]
+    pub jgt_session: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct WorkerAnswerArgs {
+    /// The worker question ID from its message.
+    pub question_id: String,
+    /// The coordinator's answer.
+    pub answer: String,
     #[serde(default)]
     pub jgt_session: Option<String>,
 }
@@ -557,6 +567,41 @@ impl JgtMcp {
             )),
             Ok(_) => ok(format!("The user did not answer within {timeout} seconds.")),
             Err(e) => tool_error(describe(&e)),
+        }
+    }
+
+    #[tool(description = "For an independent-team worker: ask your coordinator a task question and wait for the answer. Use chat_ask only for decisions requiring the user.")]
+    async fn worker_ask(&self, Parameters(args): Parameters<AskArgs>) -> Result<CallToolResult, McpError> {
+        let session = match self.session(args.jgt_session.as_deref()).await { Ok(s) => s, Err(e) => return tool_error(e) };
+        let task = match std::env::var(TASK_ENV) { Ok(t) if !t.trim().is_empty() => t, _ => return tool_error("worker_ask requires a task-bound worker") };
+        let timeout = args.timeout_secs.unwrap_or(900).clamp(10, 3600);
+        let request = WorkerQuestionRequest { task, question: args.question, timeout_secs: Some(timeout) };
+        // A worker can start before its coordinator finishes recording the launch event.
+        let mut attempts = 0;
+        let q = loop {
+            match self.client.post::<_, jgt_core::Question>(&format!("/v1/sessions/{}/worker-question", session.id), &request).await {
+                Ok(q) => break q,
+                Err(e) if describe(&e).contains("worker is not recorded on this task") && attempts < 10 => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(e) => return tool_error(describe(&e)),
+            }
+        };
+        match self.client.get_long::<jgt_core::Question>(&format!("/v1/worker-questions/{}/wait?timeout={}", q.id, timeout + 2), Duration::from_secs(timeout + 30)).await {
+            Ok(q) if q.status == QuestionStatus::Answered => ok(format!("Coordinator answered: {}", q.answer.unwrap_or_default())),
+            Ok(_) => ok(format!("Coordinator did not answer within {timeout} seconds; stop and report the blocker.")),
+            Err(e) => tool_error(describe(&e)),
+        }
+    }
+
+    #[tool(description = "Answer a question from one of your task workers using its question ID.")]
+    async fn worker_answer(&self, Parameters(args): Parameters<WorkerAnswerArgs>) -> Result<CallToolResult, McpError> {
+        let session = match self.session(args.jgt_session.as_deref()).await { Ok(s) => s, Err(e) => return tool_error(e) };
+        if !session.is_coordinator() { return tool_error("only the coordinator can answer a worker question"); }
+        let req = AnswerRequest { answer: args.answer };
+        match self.client.post::<_, jgt_core::Question>(&format!("/v1/worker-questions/{}/answer", encode_query(&args.question_id)), &req).await {
+            Ok(_) => ok("Answer sent to the worker."), Err(e) => tool_error(describe(&e)),
         }
     }
 
@@ -1109,6 +1154,8 @@ mod tests {
             "task_move",
             "task_create",
             "task_log",
+            "worker_ask",
+            "worker_answer",
         ] {
             assert!(names.iter().any(|n| n == tool), "{tool} in {names:?}");
         }

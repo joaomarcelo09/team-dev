@@ -405,3 +405,11 @@ JGT-121 (git steps always allowed), JGT-124 (team type switch).
 
 Still open: the team-scoped git/gh token (separate follow-up); model logins are the user's copied
 credential files, not a separate team login.
+# Worker questions
+
+Independent-team workers can call `worker_ask` with a task question and wait up to an hour
+(15 minutes by default). The hub sends it only to the worker's current coordinator and records
+the question and answer in the task activity. The coordinator answers with `worker_answer`;
+the worker continues with that answer, or reports a blocker on timeout. Only the bound worker
+can wait for its answer, and only its current coordinator can answer it. Decisions about scope,
+security, spending, or irreversible actions still require the coordinator to ask the user.

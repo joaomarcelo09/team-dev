@@ -197,6 +197,8 @@ async fn authorize_launch(
             ("POST", ["", "v1", "sessions", id, "relay"]) => {
                 session.parent_id.as_deref() == Some(*id)
             }
+            ("POST", ["", "v1", "sessions", id, "worker-question"]) => *id == session.id && session.is_worker(),
+            ("POST", ["", "v1", "worker-questions", _, "answer"]) => session.is_coordinator(),
             (
                 "POST",
                 [

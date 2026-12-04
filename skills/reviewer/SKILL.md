@@ -40,7 +40,9 @@ description: jg-team-dev reviewer worker. The only gate for every task. Checks b
 - You are a fresh Claude Code session started headless by the Coordinator. You know nothing but
   this skill, the project files, and the brief below. Do not ask for more context: read the code.
 - No progress messages: do not send `chat_status` or `chat_send` as you go. Do the work, then send
-  one final reply. Use `chat_ask` only if you are truly blocked.
+  one final reply. In an independent team, use `worker_ask` for task questions your Coordinator
+  can decide; wait for its answer. On timeout, stop and report the blocker. The Coordinator
+  escalates security, scope, spending and irreversible decisions to the user.
 - If the user writes to you directly, their message reaches you marked `[jg-team-dev]`; answer it.
   The Coordinator is told what you two discussed.
 - Leave no generated files behind: remove what your own checks created (for example

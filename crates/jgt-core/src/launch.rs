@@ -131,7 +131,7 @@ pub fn codex_coordinator_plan(exe: PathBuf, folder: &Path, external_id: Option<&
         // It runs for as long as the Coordinator listens; the hub sees it register.
         wait: false,
         log: Some(crate::paths::data_dir().join("logs").join(format!("coordinator-{}.log", crate::sandbox::team_key(folder)))),
-        env: vec![(crate::team::ROLE_ENV.into(), COORDINATOR.into())],
+        env: vec![(crate::team::ROLE_ENV.into(), COORDINATOR.into()), (crate::team::HARNESS_ENV.into(), Harness::Codex.as_str().into())],
         env_remove: vec![],
     }
 }
@@ -271,7 +271,9 @@ fn plan_for_team(
             return Err("a Codex Coordinator runs in the background only; write to it in its chat".into());
         }
         let folder = cwd.ok_or_else(|| "the Coordinator's folder no longer exists".to_string())?;
-        return Ok(codex_coordinator_plan(cli_exe()?, &folder, Some(&ext), prompt));
+        let mut plan = codex_coordinator_plan(cli_exe()?, &folder, Some(&ext), prompt);
+        plan.env.push((crate::sandbox_token::RESUME_ENV.into(), ext));
+        return Ok(plan);
     }
     let (program, mut agent_args) = match session.harness {
         Harness::ClaudeCode => (find_program("claude", config.commands.claude.as_deref())?, vec![]),
@@ -375,7 +377,8 @@ pub fn spawn(plan: &LaunchPlan) -> Result<String, String> {
     if plan.env.iter().any(|(k,v)| k == crate::team::ROLE_ENV && v == COORDINATOR) {
         let folder = plan.cwd.as_deref().ok_or("Coordinator has no project")?;
         let resume = plan.env.iter().find(|(k,_)| k == crate::sandbox_token::RESUME_ENV).map(|(_,v)| v.as_str());
-        let token = crate::sandbox_token::issue_host_coordinator(&crate::paths::data_dir(), folder, resume)?;
+        let harness = plan.env.iter().find(|(k,_)| k == crate::team::HARNESS_ENV).and_then(|(_,v)| v.parse().ok()).unwrap_or(Harness::ClaudeCode);
+        let token = crate::sandbox_token::issue_host_coordinator(&crate::paths::data_dir(), folder, resume, harness)?;
         cmd.env(crate::sandbox_token::HOST_ENV, token);
     }
     cmd.args(&plan.args).envs(plan.env.iter().map(|(k, v)| (k, v))).stdin(Stdio::null());
@@ -800,6 +803,16 @@ mod tests {
         let p_term = plan(&session, ReconnectMode::Terminal, None, &config).unwrap();
         // Terminal plan preserves JGT_ROLE in env
         assert!(p_term.env.contains(&(crate::team::ROLE_ENV.into(), crate::model::COORDINATOR.into())));
+    }
+
+    #[test]
+    fn codex_coordinator_reconnect_binds_token_to_existing_session() {
+        let mut session = reconnecting_session(Some("/tmp"));
+        session.harness = Harness::Codex;
+        session.role = Some(crate::model::COORDINATOR.into());
+        let plan = plan_for_team(&session, ReconnectMode::Background, None, &Config::default(), true, None).unwrap();
+        assert!(plan.env.contains(&(crate::team::HARNESS_ENV.into(), "codex".into())));
+        assert!(plan.env.contains(&(crate::sandbox_token::RESUME_ENV.into(), session.external_id)));
     }
 
     #[test]

@@ -88,6 +88,13 @@ pub fn issue_launch(
     external_id: Option<&str>,
     resume: bool,
 ) -> Result<(String, Launch), String> {
+    issue_launch_for_harness(data_dir, project, role, parent, external_id, resume, crate::Harness::ClaudeCode)
+}
+
+pub fn issue_launch_for_harness(
+    data_dir: &Path, project: &Path, role: Option<&str>, parent: Option<&str>,
+    external_id: Option<&str>, resume: bool, harness: crate::Harness,
+) -> Result<(String, Launch), String> {
     let launch = Launch {
         id: random_token()?,
         project: project
@@ -98,7 +105,7 @@ pub fn issue_launch(
         external_id: external_id.map(str::to_owned),
         resume,
         host: false,
-        harness: (role == Some(crate::COORDINATOR)).then_some(crate::Harness::ClaudeCode),
+        harness: (role == Some(crate::COORDINATOR)).then_some(harness),
     };
     store_launch(data_dir, launch)
 }
@@ -107,6 +114,7 @@ pub fn issue_host_coordinator(
     data_dir: &Path,
     project: &Path,
     resume: Option<&str>,
+    harness: crate::Harness,
 ) -> Result<String, String> {
     let launch = Launch {
         id: random_token()?,
@@ -118,7 +126,7 @@ pub fn issue_host_coordinator(
         external_id: resume.map(str::to_owned),
         resume: resume.is_some(),
         host: true,
-        harness: Some(crate::Harness::ClaudeCode),
+        harness: Some(harness),
     };
     Ok(store_launch(data_dir, launch)?.0)
 }
