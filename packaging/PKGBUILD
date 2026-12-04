@@ -5,7 +5,7 @@
 
 pkgname=jg-team-dev
 pkgver=0.1.0
-pkgrel=39
+pkgrel=40
 pkgdesc="Chat with a Claude Code Coordinator that runs a team of worker sessions"
 arch=('x86_64')
 license=('MIT')
@@ -32,7 +32,12 @@ build() {
 check() {
   cd "$(_root)"
   export CARGO_TARGET_DIR="$(_root)/target"
-  cargo test --release --locked --workspace
+  export JGT_DATA_DIR="$srcdir/jgt-test-data"
+  export JGT_CONFIG_DIR="$srcdir/jgt-test-config"
+  export XDG_DATA_HOME="$srcdir/xdg-data"
+  export XDG_CONFIG_HOME="$srcdir/xdg-config"
+  mkdir -p "$JGT_DATA_DIR" "$JGT_CONFIG_DIR" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
+  cargo test --release --locked --workspace -- --test-threads=1
 }
 
 package() {

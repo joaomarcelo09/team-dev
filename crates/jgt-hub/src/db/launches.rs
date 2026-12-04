@@ -95,11 +95,18 @@ impl Board<'_> {
             }
             if launch.resume {
                 let session = previous.ok_or_else(denied)?;
+                // A host coordinator can be moved into the sandbox for its own project when
+                // the team is switched to independent mode. Its host-issued resume grant pins
+                // the external ID and project; never move it to another project's sandbox.
+                let entering_own_sandbox = session.sandbox_project.is_none()
+                    && r.role == Some("coordinator") && !launch.host
+                    && r.sandbox_project.is_some()
+                    && session.cwd.as_deref().map(jgt_core::team::project_folder) == r.sandbox_project;
                 if launch.external_id.as_deref() != Some(r.external_id)
                     || session.status == SessionStatus::Ended
                     || session.role.as_deref() != r.role
                     || session.parent_id.as_deref() != r.parent_id
-                    || session.sandbox_project.as_deref() != r.sandbox_project
+                    || (session.sandbox_project.as_deref() != r.sandbox_project && !entering_own_sandbox)
                 {
                     return Err(denied());
                 }

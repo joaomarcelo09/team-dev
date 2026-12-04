@@ -36,6 +36,15 @@ fn canonical(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
+fn validate_project_path(path: &Path) -> io::Result<()> {
+    if path.as_os_str().is_empty() || !path.is_absolute()
+        || path.components().any(|part| matches!(part, std::path::Component::ParentDir | std::path::Component::CurDir))
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "team registry project path must be an absolute, nonempty path"));
+    }
+    Ok(())
+}
+
 fn try_load(data_dir: &Path) -> io::Result<BTreeMap<PathBuf, TeamType>> {
     let path = file(data_dir);
     let metadata = match fs::symlink_metadata(&path) {
@@ -54,6 +63,7 @@ fn try_load(data_dir: &Path) -> io::Result<BTreeMap<PathBuf, TeamType>> {
     }
     let text = fs::read_to_string(&path)?;
     let registry: Registry = toml::from_str(&text).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    for project in registry.teams.keys() { validate_project_path(Path::new(project))?; }
     Ok(registry.teams.into_iter().map(|(project, team_type)| (PathBuf::from(project), team_type)).collect())
 }
 
@@ -198,6 +208,7 @@ pub fn registered_team_type(data_dir: &Path, path: &Path) -> io::Result<Option<T
 
 /// Records `project`'s type in the registry. The key is the canonical project path.
 pub fn set_team_type(data_dir: &Path, project: &Path, team_type: TeamType) -> io::Result<()> {
+    validate_project_path(project)?;
     let _lock = RegistryLock::acquire(data_dir)?;
     let project = canonical(project);
     let mut teams = load_for_update(data_dir)?;
@@ -209,6 +220,7 @@ pub fn set_team_type(data_dir: &Path, project: &Path, team_type: TeamType) -> io
 /// Records a project's initial type if it has no registry entry and returns the stored type.
 /// The lock makes the missing-entry check and insertion one transaction with other updates.
 pub fn register_team_type(data_dir: &Path, project: &Path, team_type: TeamType) -> io::Result<TeamType> {
+    validate_project_path(project)?;
     let _lock = RegistryLock::acquire(data_dir)?;
     let project = canonical(project);
     let mut teams = load_for_update(data_dir)?;
@@ -233,6 +245,7 @@ pub fn register_team_type_for_path<F>(
 where
     F: Fn(&Path) -> TeamType,
 {
+    validate_project_path(path)?;
     let _lock = RegistryLock::acquire(data_dir)?;
     let path = canonical(path);
     let mut teams = load_for_update(data_dir)?;
@@ -256,6 +269,7 @@ pub fn resolve_team_type_for_path<F>(
 where
     F: Fn(&Path) -> TeamType,
 {
+    validate_project_path(path)?;
     let _lock = RegistryLock::acquire(data_dir)?;
     let path = canonical(path);
     let mut teams = load_for_update(data_dir)?;
@@ -281,6 +295,7 @@ pub fn set_team_type_for_path<F>(
 where
     F: Fn(&Path) -> TeamType,
 {
+    validate_project_path(path)?;
     let _lock = RegistryLock::acquire(data_dir)?;
     let path = canonical(path);
     let mut teams = load_for_update(data_dir)?;
@@ -342,6 +357,19 @@ mod tests {
         process::{Child, Command, Stdio},
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn empty_project_cannot_claim_every_workspace() {
+        let data = std::env::temp_dir().join(format!("jgt-invalid-registry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data);
+        fs::create_dir_all(&data).unwrap();
+        assert!(set_team_type(&data, Path::new(""), TeamType::Independent).is_err());
+        assert!(set_team_type_for_path(&data, Path::new(""), TeamType::Independent, |_| TeamType::Default).is_err());
+        fs::write(file(&data), "[teams]\n\"\" = 'independent'\n").unwrap();
+        assert!(registered_team_type(&data, Path::new("/some/project")).is_err());
+        assert!(set_team_type(&data, Path::new("/some/project"), TeamType::Default).is_err());
+        let _ = fs::remove_dir_all(data);
+    }
 
     struct TempDir(PathBuf);
 

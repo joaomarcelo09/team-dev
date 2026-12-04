@@ -87,6 +87,36 @@ fn requester(socket: &Path, token: &str) -> HubClient {
 }
 
 #[tokio::test]
+async fn host_coordinator_can_resume_in_its_own_newly_independent_sandbox() {
+    let fixture = Fixture::new();
+    Config::default().team.set_team_type_in(&fixture.data, &fixture.project, TeamType::Default).unwrap();
+    let hub = fixture.open();
+    let host_socket = fixture.data.join("host-switch.sock");
+    let sandbox_socket = fixture.data.join("sandbox-switch.sock");
+    let host_server = serve_hub(routes::router(hub.clone()), &host_socket).await;
+    let sandbox_server = serve_hub(routes::sandbox_router(hub.clone()), &sandbox_socket).await;
+    let host_token = sandbox_token::issue_host_coordinator(&fixture.data, &fixture.project, None, Harness::Codex).unwrap();
+    let mut first = register_req("switch-coordinator", &fixture.project, Some("coordinator"), Some(host_token.clone()));
+    first.harness = Harness::Codex;
+    let original: Session = requester(&host_socket, &host_token).post("/v1/sessions/register", &first).await.unwrap();
+    assert!(original.sandbox_project.is_none());
+    Config::default().team.set_team_type_in(&fixture.data, &fixture.project, TeamType::Independent).unwrap();
+    let other_project = fixture.data.join("other-project");
+    fs::create_dir_all(&other_project).unwrap();
+    let wrong_token = sandbox_token::issue_launch_for_harness(&fixture.data, &other_project, Some("coordinator"), None, Some("switch-coordinator"), true, Harness::Codex).unwrap().0;
+    let mut wrong = register_req("switch-coordinator", &other_project, Some("coordinator"), Some(wrong_token.clone()));
+    wrong.harness = Harness::Codex;
+    assert!(requester(&sandbox_socket, &wrong_token).post::<_, Session>("/v1/sessions/register", &wrong).await.is_err());
+    let new_token = sandbox_token::issue_launch_for_harness(&fixture.data, &fixture.project, Some("coordinator"), None, Some("switch-coordinator"), true, Harness::Codex).unwrap().0;
+    let mut resumed = register_req("switch-coordinator", &fixture.project, Some("coordinator"), Some(new_token.clone()));
+    resumed.harness = Harness::Codex;
+    let migrated: Session = requester(&sandbox_socket, &new_token).post("/v1/sessions/register", &resumed).await.unwrap();
+    assert_eq!(migrated.id, original.id);
+    assert_eq!(migrated.sandbox_project.as_deref(), fixture.project.to_str());
+    host_server.abort(); sandbox_server.abort();
+}
+
+#[tokio::test]
 async fn worker_question_is_task_bound_and_only_its_coordinator_can_answer() {
     let fixture = Fixture::new();
     let hub = fixture.open();
