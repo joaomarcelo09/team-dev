@@ -184,9 +184,12 @@ impl Board<'_> {
         let lookup = |id: &str| self.c.query_row(&format!("SELECT {SESSION_COLUMNS} FROM sessions s WHERE s.id=?1"), [id], session_from_row).optional();
         let worker = lookup(worker_id)?.ok_or_else(denied)?;
         let parent = lookup(&record.coordinator)?.ok_or_else(denied)?;
-        let task = self.task(&record.task)?.ok_or_else(denied)?;
+        let task = match &record.task {
+            Some(id) => Some(self.task(id)?.ok_or_else(denied)?),
+            None => None,
+        };
         if !parent.status.is_connected() || !self.current_parent(Some(&parent.id), launch.project.to_str())?
-            || !record.matches(&parent, &worker, &task, &launch.project, &record.worktree, &record.run)
+            || !record.matches(&parent, &worker, task.as_ref(), &launch.project, &record.worktree, &record.run)
             || launch.external_id.as_deref() != Some(worker.external_id.as_str())
             || launch.role.as_deref() != worker.role.as_deref() {
             return Err(denied());

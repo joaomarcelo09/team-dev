@@ -29,9 +29,9 @@ use std::{
 
 #[derive(clap::Args)]
 pub struct WorkerArgs {
-    /// coder, reviewer or git-coder.
+    /// coder, reviewer, git-coder or spec-builder.
     pub skill: String,
-    /// Continue the same Codex coder or Git-coder conversation within the task round.
+    /// Continue the same Codex worker conversation within its task round or planning run.
     #[arg(long)]
     pub resume: Option<String>,
     /// Short task title, shown as the worker's chat title (`<skill> · <task>`).
@@ -305,9 +305,18 @@ pub async fn start(args: WorkerArgs) -> Result<()> {
             WORKER_SKILLS.join(", ")
         );
     }
+    let planning = args.skill == team::SPEC_BUILDER;
+    if planning {
+        anyhow::ensure!(args.task_id.is_none() && args.cwd.is_none() && args.worktree.is_none() && !args.main_worktree,
+            "spec-builder plans in the Coordinator's project before a task exists");
+    }
     if args.resume.is_some() {
-        anyhow::ensure!(matches!(args.skill.as_str(), "coder" | "git-coder") && args.task_id.is_some(), "--resume requires a coder or git-coder and --task-id");
-        anyhow::ensure!(args.cwd.is_none() && args.worktree.is_none() && !args.main_worktree && args.run.is_none() && args.model.is_none() && args.effort.is_none(), "a resumed coder keeps its original worktree, run, model and effort");
+        anyhow::ensure!(team::supports_worker_resume(&args.skill)
+            && if planning { args.run.is_some() } else { args.task_id.is_some() },
+            "--resume requires the spec-builder's original --run or a coder/git-coder --task-id");
+        anyhow::ensure!(args.cwd.is_none() && args.worktree.is_none() && !args.main_worktree
+            && (planning || args.run.is_none()) && args.model.is_none() && args.effort.is_none(),
+            "resumed workers keep their original folder, run, model and effort");
     }
     let brief = read_brief(&args)?;
     if let Some(e) = args
@@ -382,10 +391,15 @@ async fn prepare_worker_start(
             );
         }
     }
+    let planning = args.skill == team::SPEC_BUILDER;
     let worktree_name = task_worktree(args, task.as_ref());
-    let cwd = match &args.cwd {
-        Some(dir) => dir.clone(),
-        None => std::env::current_dir()?,
+    let cwd = if planning {
+        sandbox_project(parent)?
+    } else {
+        match &args.cwd {
+            Some(dir) => dir.clone(),
+            None => std::env::current_dir()?,
+        }
     };
     let cwd = cwd
         .canonicalize()
@@ -466,6 +480,7 @@ async fn prepare_worker_start(
             }
             run
         }
+        None if planning => runs::create_planning(&project, &args.task, brief, &parent.id)?,
         None => match runs::current(&project, &parent.id) {
             Some(run) => run,
             None => runs::create(
@@ -476,6 +491,11 @@ async fn prepare_worker_start(
             )?,
         },
     };
+    anyhow::ensure!(run.planning == planning, "planning and execution use separate runs");
+    if planning {
+        anyhow::ensure!(run.coordinator.as_deref() == Some(parent.id.as_str()),
+            "use a planning run owned by this Coordinator");
+    }
     let id = if let Some(worker_id) = &args.resume {
         let worker: Session = client.get(&format!("/v1/sessions/{worker_id}")).await?;
         anyhow::ensure!(worker.role.as_deref() == Some(args.skill.as_str()) && worker.parent_id.as_deref() == Some(&parent.id) && worker.harness == Harness::Codex && !worker.status.is_connected(), "the selected worker is not a finished Codex worker of this role and Coordinator");
@@ -624,7 +644,7 @@ async fn start_on_host(
     let prepared = prepare_worker_start(client, &args, &brief, &parent).await?;
     let continuation = if let Some(worker_id) = &args.resume {
         let worker: Session = client.get(&format!("/v1/sessions/{worker_id}")).await?;
-        let task = prepared.task.as_ref().context("a continuation needs its task")?;
+        let task = prepared.task.as_ref();
         let record = jgt_core::coder_resume::load(&paths::data_dir(), &worker.external_id)
             .context("no host-owned continuation record for this coder")?;
         anyhow::ensure!(record.matches(&parent, &worker, task, &sandbox_project(&parent)?, &prepared.cwd.canonicalize()?, &prepared.run.dir.canonicalize()?), "the coder continuation does not match the current task, round, run or worktree");
@@ -1074,8 +1094,8 @@ fn apply_continuation(
     thread: Option<&str>,
 ) -> Result<jgt_core::launch::LaunchPlan> {
     let Some(thread) = thread else { return Ok(plan); };
-    anyhow::ensure!(matches!(skill, "coder" | "git-coder") && harness == Harness::Codex,
-        "only Codex coder or git-coder continuations are supported");
+    anyhow::ensure!(team::supports_worker_resume(skill) && harness == Harness::Codex,
+        "only Codex coder, git-coder or spec-builder continuations are supported");
     jgt_core::harness::codex::resume_worker_plan(plan, thread).map_err(anyhow::Error::msg)
 }
 
@@ -1195,7 +1215,7 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
     let started = Instant::now();
     let _continuation_lock = if args.resume_thread.is_some() {
         Some(jgt_core::coder_resume::lock(&paths::data_dir(), &args.session_id)
-            .context("this coder is already being resumed")?)
+            .context("this worker is already being resumed")?)
     } else { None };
     // Never hang: any failure to start reaches the Coordinator at once.
     let Started {
@@ -1313,27 +1333,46 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
             .await
             .ok(),
     };
-    if matches!(args.skill.as_str(), "coder" | "git-coder") && settings.harness == Harness::Codex {
-        if let (Some(task_id), Some(thread)) = (&args.task_id, outcome.conversation.as_deref().or(args.resume_thread.as_deref())) {
-            let saved = async {
-                let task: Task = client.get(&format!("/v1/tasks/{task_id}")).await?;
-                let project = PathBuf::from(&task.workspace).canonicalize()?;
-                let worktree = args.cwd.canonicalize()?;
-                let run = args.run_dir.canonicalize()?;
-                let independent = forced_project().is_some() || sandbox::is_independent(&args.cwd);
-                let completed = if args.skill == "coder" { coder_completed(&result, independent) } else {
-                    final_json(&result).and_then(|v| v.get("status").and_then(Value::as_str).map(str::to_owned)).as_deref() == Some("completed")
-                };
-                let record = jgt_core::coder_resume::CoderResume {
-                    worker: args.session_id.clone(), role: args.skill.clone(), coordinator: args.parent.clone(), task: task.id.clone(),
-                    project, worktree, run, round: task.snapshot_round(), thread: thread.to_string(),
-                    model: settings.model.clone(), effort: settings.effort.clone(), resumable: !completed,
-                };
-                jgt_core::coder_resume::save(&paths::data_dir(), &record)?;
-                Ok::<(), anyhow::Error>(())
-            }.await;
-            if let Err(error) = saved { eprintln!("jg-team-dev: could not save coder continuation: {error:#}"); }
-        }
+    let planning = args.skill == team::SPEC_BUILDER;
+    let context_limit = if planning && settings.harness == Harness::Codex {
+        let tokens = outcome.tokens_in.and_then(|n| u64::try_from(n).ok());
+        crate::auto_reset::over_limit(tokens, settings.reset_window)
+    } else {
+        None
+    };
+    let mut notes = notes;
+    if let Some(tokens) = context_limit {
+        notes.insert(0, format!("Spec-builder reached its context limit ({tokens} input tokens). Use its full result as a handoff and start a fresh spec-builder in the same planning run."));
+    }
+    if worker.is_some() && team::supports_worker_resume(&args.skill) && settings.harness == Harness::Codex
+        && let Some(thread) = outcome.conversation.as_deref().or(args.resume_thread.as_deref())
+        && (planning || args.task_id.is_some())
+    {
+        let saved = async {
+            let task: Option<Task> = match &args.task_id {
+                Some(id) => Some(client.get(&format!("/v1/tasks/{id}")).await?),
+                None => None,
+            };
+            let project = match &task {
+                Some(task) => PathBuf::from(&task.workspace).canonicalize()?,
+                None => args.cwd.canonicalize()?,
+            };
+            let resumable = match args.skill.as_str() {
+                team::SPEC_BUILDER => context_limit.is_none(),
+                "coder" => !coder_completed(&result, forced_project().is_some() || sandbox::is_independent(&args.cwd)),
+                _ => final_json(&result).and_then(|v| v["status"].as_str().map(str::to_owned)).as_deref() != Some("completed"),
+            };
+            let record = jgt_core::coder_resume::CoderResume {
+                worker: args.session_id.clone(), role: args.skill.clone(), coordinator: args.parent.clone(),
+                task: task.as_ref().map(|task| task.id.clone()), project,
+                worktree: args.cwd.canonicalize()?, run: args.run_dir.canonicalize()?,
+                round: task.as_ref().map_or(0, Task::snapshot_round), thread: thread.to_string(),
+                model: settings.model.clone(), effort: settings.effort.clone(), resumable,
+            };
+            jgt_core::coder_resume::save(&paths::data_dir(), &record)?;
+            Ok::<(), anyhow::Error>(())
+        }.await;
+        if let Err(error) = saved { eprintln!("jg-team-dev: could not save worker continuation: {error:#}"); }
     }
     if scoped_reviewer && worker.is_none() {
         anyhow::bail!("reviewer did not register for the authorized task and round");
@@ -1761,7 +1800,7 @@ mod tests {
 
     #[test]
     fn host_runner_continues_codex_git_coder_with_the_original_identity_and_settings() {
-        for skill in ["coder", "git-coder"] {
+        for skill in ["coder", "git-coder", team::SPEC_BUILDER] {
             let plan = jgt_core::launch::LaunchPlan {
                 program: "/usr/bin/codex".into(),
                 args: vec!["exec", "--json", "-C", "/project/.team/worktrees/jgt-1", "-m", "saved-model",

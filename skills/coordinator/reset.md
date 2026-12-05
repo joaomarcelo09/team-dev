@@ -29,3 +29,7 @@ resets above still ask.
   `/usr/bin/jg-team-dev reset --summary <that file>` (the path given in your session context) and
   end your turn without writing anything else.
 - Compaction (`compact_window`, higher) is only a safety net for when no safe point comes in time.
+
+If planning is in progress, include the latest spec-builder draft or result path, the user's
+answers, and any cards already created in the handoff. The replacement Coordinator can start
+a new planning run from that draft.

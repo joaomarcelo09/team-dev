@@ -45,7 +45,12 @@ pub fn caller_resolve_path() -> Option<String> {
 }
 
 /// Worker skills a Coordinator can start (`jg-team-dev worker <skill>`).
-pub const WORKER_SKILLS: &[&str] = &["coder", "reviewer", "git-coder"];
+pub const WORKER_SKILLS: &[&str] = &["coder", "reviewer", "git-coder", SPEC_BUILDER];
+pub const SPEC_BUILDER: &str = "spec-builder";
+
+pub fn supports_worker_resume(role: &str) -> bool {
+    matches!(role, "coder" | GIT_CODER | SPEC_BUILDER)
+}
 
 /// The worker skill allowed to change git state: it alone commits, pushes, opens and merges the
 /// pull request (and so runs `gh`).

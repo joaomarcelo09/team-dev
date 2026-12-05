@@ -554,6 +554,7 @@ pub const AGENT_ROLES: &[&str] = &[
     "coder",
     "reviewer",
     "git-coder",
+    jgt_core::team::SPEC_BUILDER,
 ];
 
 /// Wraps a model control so hovering it shows the full model name: the input and the select are

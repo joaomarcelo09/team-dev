@@ -73,6 +73,7 @@ pub struct Run {
     pub coordinator: Option<String>,
     pub started_at: i64,
     pub finished: bool,
+    pub planning: bool,
     /// Claude Code session ids of the workers started in this run.
     pub workers: Vec<String>,
     pub workers_done: usize,
@@ -217,6 +218,7 @@ pub fn load_in(files: Files, dir: &Path) -> Option<Run> {
         coordinator: None,
         started_at: 0,
         finished: false,
+        planning: false,
         workers: vec![],
         workers_done: 0,
         cost_usd: 0.0,
@@ -230,6 +232,7 @@ pub fn load_in(files: Files, dir: &Path) -> Option<Run> {
                 started = true;
                 run.title = str_of("title").unwrap_or_default();
                 run.coordinator = str_of("coordinator");
+                run.planning = event["planning"].as_bool().unwrap_or(false);
                 run.started_at = event.get("at").and_then(Value::as_i64).unwrap_or(0);
             }
             Some("worker_started") => run.workers.extend(str_of("worker")),
@@ -265,13 +268,21 @@ pub fn open(project: &Path, id: &str) -> Result<Run> {
     load(&runs_root(project).join(id)).with_context(|| format!("no run `{id}` in {}", runs_root(project).display()))
 }
 
-/// The newest open run of a Coordinator.
+/// The newest open execution run of a Coordinator. Planning runs are selected explicitly.
 pub fn current(project: &Path, coordinator: &str) -> Option<Run> {
-    list(project).into_iter().rev().find(|r| !r.finished && r.coordinator.as_deref() == Some(coordinator))
+    list(project).into_iter().rev().find(|r| !r.finished && !r.planning && r.coordinator.as_deref() == Some(coordinator))
 }
 
 /// Opens a new run: `<YYYYMMDD-HHMM>-<slug>` with `request.md` and the first event.
 pub fn create(project: &Path, title: &str, request: &str, coordinator: &str) -> Result<Run> {
+    create_run(project, title, request, coordinator, false)
+}
+
+pub fn create_planning(project: &Path, title: &str, request: &str, coordinator: &str) -> Result<Run> {
+    create_run(project, title, request, coordinator, true)
+}
+
+fn create_run(project: &Path, title: &str, request: &str, coordinator: &str, planning: bool) -> Result<Run> {
     if let Some(root) = worktree::repo_root(project) {
         worktree::exclude_team_dir(&root)?;
     }
@@ -286,7 +297,7 @@ pub fn create(project: &Path, title: &str, request: &str, coordinator: &str) -> 
     let dir = root.join(&id);
     std::fs::create_dir_all(dir.join(RESULTS))?;
     std::fs::write(dir.join("request.md"), format!("# {}\n\n{}\n", title.trim(), request.trim()))?;
-    append(&dir, json!({"event": "run_started", "title": title.trim(), "coordinator": coordinator}))?;
+    append(&dir, json!({"event": "run_started", "title": title.trim(), "coordinator": coordinator, "planning": planning}))?;
     load(&dir).context("writing the run record")
 }
 
@@ -554,6 +565,10 @@ mod tests {
         assert_eq!(std::fs::read_to_string(run.dir.join("request.md")).unwrap(), "# Fix navbar\n\nMake it blue\n");
         assert_eq!(current(&dir, "coord-1").unwrap().id, run.id);
         assert!(current(&dir, "coord-2").is_none(), "runs belong to one Coordinator");
+        let planning = create_planning(&dir, "Plan search", "Break it into cards", "coord-1").unwrap();
+        assert!(open(&dir, &planning.id).unwrap().planning);
+        assert_eq!(current(&dir, "coord-1").unwrap().id, run.id);
+
 
         worker_started(&run.dir, "w-111111111", "coder", "fix", &dir).unwrap();
         worker_started(&run.dir, "w-222222222", "reviewer", "review", &dir).unwrap();
@@ -591,7 +606,7 @@ mod tests {
         // The same title in the same minute gets its own folder.
         let again = create(&dir, "Fix navbar", "again", "coord-1").unwrap();
         assert_ne!(again.id, run.id);
-        assert_eq!(list(&dir).len(), 2);
+        assert_eq!(list(&dir).len(), 3);
         assert!(open(&dir, "../x").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

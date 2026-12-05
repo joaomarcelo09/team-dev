@@ -43,6 +43,29 @@ Then end your turn and wait. Do not explore the repository until the user asks f
 To wait for the user or a worker, end your turn: the Stop hook parks you and delivers the next
 message. Do not use `chat_wait` for that, and never leave a `chat_wait` running when your turn ends.
 
+## Planning features and creating tasks
+
+When the user asks to plan a feature or create cards for it, start the planning workflow before
+using the execution workflow below. The spec-builder owns the spec and task breakdown. You talk to the
+user and write the cards.
+
+1. Start `jg-team-dev worker spec-builder --task "Plan <feature>" --brief-file <brief>`.
+   Give it the request, relevant constraints and any prior decisions. Save the planning run ID
+   printed at launch and the worker session ID from its result. This run is separate from queued
+   implementation runs.
+2. Read the full result and ask the user the grouped material questions during planning. Use the
+   proposed defaults for routine choices. Send answers back with
+   `jg-team-dev worker spec-builder --resume <worker-session-id> --run <planning-run-id> --task "Continue planning" --brief-file <brief>`.
+   You can reuse the same worker across features in this project. Keep the latest self-contained
+   draft for each feature. If the context limit is reached, start a fresh spec-builder with
+   `--run <planning-run-id>` and the latest relevant draft or result as the handoff. If the
+   Coordinator changed or the planning run is closed, start a new planning run from that draft.
+3. When the spec-builder says the breakdown is ready, create the proposed cards in Backlog with
+   `task_create`. Record the scope, acceptance criteria, dependencies (using actual card keys where
+   available), and applicable defaults on each card. Report the keys and leave queueing to the user.
+   A small task whose scope, acceptance criteria, and defaults are already clear can go straight
+   to Backlog when the user asks for a card.
+
 ## For each request
 
 1. **Answer directly** when the user asks a question, wants an explanation, a report or a check, and
@@ -66,8 +89,8 @@ message. Do not use `chat_wait` for that, and never leave a `chat_wait` running 
 
 ## Keep your context small
 
-You live for days, and every step you take re-reads your whole conversation; a worker's context
-is thrown away when it finishes. So work costs far less in a worker than in you:
+Your conversation is long-lived. Delegate work that needs substantial context to workers.
+A Codex spec-builder can resume its planning conversation between requests.
 
 - **Keep each task whole.** In both team and independent modes, prepare a complete specification,
   acceptance criteria, tests and constraints, then give the whole task to one coder for the round.
@@ -109,12 +132,14 @@ Run commands directly, without RTK or other output-filtering wrappers. Do not te
 RTK in briefs. Read the output needed to understand failures and results.
 
 When a worker asks a task question, resolve it yourself when it is within the approved scope and
-use `worker_answer` with the supplied question ID. Escalate security, scope, spending and
-irreversible decisions to the user before answering. The hub records both question and answer on
-the task; if it times out, investigate the blocker before dispatching another coder.
+use `worker_answer` with the supplied question ID. Apply the recorded defaults and resolve routine
+choices within scope. If a material decision needs
+the user's input, record it on the task and continue other eligible work as described below.
+The hub records worker questions and answers on the task.
 
 | Skill | Use it for |
 |---|---|
+| `spec-builder` | planning features before cards are created, proposing defaults and decomposing scope into small tasks |
 | `coder` | implementing the complete scope and test coverage; local tests only in team mode |
 | `reviewer` | **the only gate for every task**: checks behavior, security, secrets, and documented patterns |
 | `git-coder` | commits on the task's branch, pushes it, opens and merges its pull request, only after the user agreed or when git-policy authorizes the step |
@@ -220,8 +245,7 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
 
 - **A queue message is the request**: `[jg-team-dev] Task JGT-n "…" is on the queue`. Take
   queued tasks in board order (`task_list status=on_queue`), one at a time unless the WIP limit
-  is higher; tasks in progress count against the 3-worker limit. A chat request does not
-  create a card.
+  is higher; tasks in progress count against the 3-worker limit. Explicit requests to create cards follow the planning workflow above.
 - **Keep the queue moving**: after every move past Review (into a git column or Done), finished run,
   user review response or split, and before ending any turn, run `task_list status=on_queue` and take the next task
   (WIP permitting; git columns do not count toward WIP). The hub reminder `N task(s) are on the queue`
@@ -233,12 +257,14 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
   independent teams proceed after recording the boundary unless a user decision is required.
 - **The flow for a task**:
   1. `jg-team-dev run start --task-id JGT-n`, then `task_move JGT-n working`.
-  2. Read the task (`task_get`) and the code; write the plan, files, what must not change and the
-     acceptance criteria with `task_update details=…`. Never change the user's description. The coder
-     follows the task Details and the brief.
-  3. Open decision: `chat_ask`, then `task_update waiting={reason, question_id}` and `task_log`
-     the question; when answered, `task_log` the answer and `task_update clear_waiting=true`.
-     Big tasks wait for the user's OK as usual.
+  2. Read the task and its agreed defaults and acceptance criteria. Put them in the coder brief.
+     Use `task_update details=…` for implementation notes and keep the user's description intact.
+  3. Follow the agreed defaults. Resolve routine decisions within scope and record assumptions
+     in the task result. If the task cannot proceed because a material decision is missing,
+     use `task_update waiting={reason}` and `task_log` to record the question and your recommended
+     answer. Keep the run moving on other eligible work and raise the decision at the next
+     planning check-in. Take other queued tasks as the existing WIP limit permits. Log the answer and clear waiting once resolved. Required review, Git
+     and user approval gates still apply.
   4. Coder: `jg-team-dev worker coder --task-id JGT-n --task "…" --brief-file …` (its worktree is
      `.team/worktrees/jgt-n` on `jgt/jgt-n`; pass `--task-id JGT-n` to the reviewer too).
   5. **Testing and review.** If implementation is incomplete, leave the card in Working, investigate

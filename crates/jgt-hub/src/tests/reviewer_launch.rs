@@ -249,7 +249,7 @@ fn sandbox_coder_continuation_reuses_identity_and_rejects_duplicate_launches() {
     registration.parent = Some(parent.id.clone()); registration.harness = Harness::Codex;
     let worker = hub.register(&registration).unwrap();
     hub.end(&worker.id, &EndRequest { reason: "finished".into(), gone: false }).unwrap();
-    let record = jgt_core::coder_resume::CoderResume { worker:worker.external_id.clone(), role:"coder".into(), coordinator:parent.id.clone(), task:task.id.clone(),
+    let record = jgt_core::coder_resume::CoderResume { worker:worker.external_id.clone(), role:"coder".into(), coordinator:parent.id.clone(), task:Some(task.id.clone()),
         project:project.clone(), worktree:worktree.clone(), run:project.join(".team/runs/check"), round:1,
         thread:"original-thread".into(), model:"model".into(), effort:"low".into(), resumable:true };
     jgt_core::coder_resume::save(&fixture.data, &record).unwrap();
@@ -290,7 +290,7 @@ fn sandbox_git_coder_continuation_reuses_identity_and_rejects_duplicate_launches
     registration.parent = Some(parent.id.clone()); registration.harness = Harness::Codex;
     let worker = hub.register(&registration).unwrap();
     hub.end(&worker.id, &EndRequest { reason: "finished".into(), gone: false }).unwrap();
-    let record = jgt_core::coder_resume::CoderResume { worker:worker.external_id.clone(), role:"git-coder".into(), coordinator:parent.id.clone(), task:task.id.clone(),
+    let record = jgt_core::coder_resume::CoderResume { worker:worker.external_id.clone(), role:"git-coder".into(), coordinator:parent.id.clone(), task:Some(task.id.clone()),
         project:project.clone(), worktree:worktree.clone(), run:project.join(".team/runs/check"), round:1,
         thread:"original-thread".into(), model:"model".into(), effort:"low".into(), resumable:true };
     jgt_core::coder_resume::save(&fixture.data, &record).unwrap();
@@ -312,6 +312,56 @@ fn sandbox_git_coder_continuation_reuses_identity_and_rejects_duplicate_launches
     assert_eq!(resumed.id, worker.id);
 }
 
+
+#[test]
+fn spec_builder_resumes_repeatedly_in_its_planning_run_without_a_task() {
+    let fixture = Fixture::new();
+    let hub = fixture.open();
+    let project = fixture.project.canonicalize().unwrap();
+    let token = coordinator_token(&fixture.data, &project);
+    let parent = hub.register(&register_req("planning-parent", &project, Some("coordinator"), Some(token.clone()))).unwrap();
+    let mut request = WorkerStartRequest {
+        token, parent: parent.id.clone(), session_id: "planning-worker".into(), resume_worker: None,
+        skill: "spec-builder".into(), task: "Plan feature".into(), brief_file: ".team/runs/check/brief".into(),
+        cwd: ".".into(), run_dir: ".team/runs/check".into(), worktree: None, task_id: None,
+        review_round: None, model: None, effort: None,
+    };
+    let register = |resume| {
+        let grant = fs::read_dir(sandbox_token::dir(&fixture.data)).unwrap().flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .find(|name| sandbox_token::launch(&fixture.data, name).is_some_and(|l|
+                l.external_id.as_deref() == Some("planning-worker") && l.resume == resume && l.harness.is_none()))
+            .unwrap();
+        let token = sandbox_token::worker_credential(&fixture.data, &grant, Harness::Codex).unwrap();
+        let mut registration = register_req("planning-worker", &project, Some("spec-builder"), Some(token));
+        registration.parent = Some(parent.id.clone());
+        registration.harness = Harness::Codex;
+        hub.register(&registration).unwrap()
+    };
+    hub.start_worker(&request).unwrap();
+    let worker = register(false);
+    request.resume_worker = Some(worker.id.clone());
+    let mut record = jgt_core::coder_resume::CoderResume {
+        worker: worker.external_id.clone(), role: "spec-builder".into(), coordinator: parent.id.clone(),
+        task: None, project: project.clone(), worktree: project.clone(), run: project.join(".team/runs/check"),
+        round: 0, thread: "original-thread".into(), model: "model".into(), effort: "low".into(), resumable: true,
+    };
+    jgt_core::coder_resume::save(&fixture.data, &record).unwrap();
+    for _ in 0..2 {
+        hub.end(&worker.id, &EndRequest { reason: "finished".into(), gone: false }).unwrap();
+        let task_bound = WorkerStartRequest { task_id: Some("unexpected-task".into()), ..request.clone() };
+        assert!(hub.worker_start_plan(&task_bound).is_err());
+        let plan = hub.worker_start_plan(&request).unwrap();
+        assert!(plan.plan.args.windows(2).any(|args| args == ["--resume-thread", "original-thread"]));
+        hub.start_worker(&request).unwrap();
+        assert!(hub.start_worker(&request).is_err());
+        assert_eq!(register(true).id, worker.id);
+    }
+    hub.end(&worker.id, &EndRequest { reason: "finished".into(), gone: false }).unwrap();
+    record.resumable = false;
+    jgt_core::coder_resume::save(&fixture.data, &record).unwrap();
+    assert!(hub.worker_start_plan(&request).is_err(), "context limit retires the thread");
+}
 
 #[tokio::test]
 async fn codex_coordinator_registers_and_reconnects_on_both_listeners() {

@@ -841,7 +841,7 @@ impl Db {
                 }
             };
             if let Some(launch) = launch {
-                c.execute("UPDATE sandbox_launches SET session_id=?2, reported=CASE WHEN ?3='coder' THEN 0 ELSE reported END WHERE id=?1", params![launch.id, id, r.role])?;
+                c.execute("UPDATE sandbox_launches SET session_id=?2, reported=CASE WHEN ?3 IN ('coder', 'spec-builder') THEN 0 ELSE reported END WHERE id=?1", params![launch.id, id, r.role])?;
             }
             let session = c.query_row(&format!("SELECT {SESSION_COLUMNS} FROM sessions s WHERE s.id=?1"),
                 [&id], session_from_row)?;

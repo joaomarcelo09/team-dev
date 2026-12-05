@@ -22,7 +22,7 @@ pub struct AgentsArgs {
 pub enum AgentsCommand {
     /// Change the harness, model or effort for a role.
     Set {
-        /// The role to change (coordinator, coder, reviewer, git-coder).
+        /// The role to change (coordinator, coder, reviewer, git-coder, spec-builder).
         role: String,
         /// Harness (claude-code, opencode, antigravity, claude-ds, codex).
         #[arg(long, value_parser = crate::parse_harness)]

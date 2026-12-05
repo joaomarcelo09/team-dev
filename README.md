@@ -1,13 +1,24 @@
 # jg-team-dev
 
 A desktop chat with a **Coordinator**: a Claude Code session that listens to you and runs a team
-of worker sessions (coder, reviewer, git-coder). Each worker starts with a
+of worker sessions (spec-builder, coder, reviewer, git-coder). Each worker starts with a
 clean context and one skill, reports progress in its own chat box, and exits when its task is done.
 
 ## In short
 
 jg-team-dev is a desktop app for running a small team of AI coding agents on your own projects.
 You chat with a Coordinator, which breaks the work into tasks on a Kanban board.
+When you ask the Coordinator to plan a feature or create cards, the spec-builder can propose
+questions, defaults and a breakdown into small tasks. The Coordinator asks you the material
+questions and creates the cards in Backlog. You decide when to queue them. Queued work follows
+the defaults on the card. Unresolved decisions that block a task are recorded for the next
+planning check-in.
+
+The spec-builder defaults to Codex and can reuse its conversation in the same planning run.
+Set `[team.skills.spec-builder] reset_window` to change the handoff limit (300,000 input tokens by
+default, or 0 to disable). At the limit the Coordinator uses the saved draft to brief a fresh
+worker.
+
 The Coordinator writes the brief into the task, then coder, reviewer and git-coder take each task in
 turn, each in its own chat; only the git-coder commits, pushes, opens the pull request and merges it.
 Every task gets its own branch and worktree; the coder runs the tests and the reviewer checks the full diff.

@@ -1469,20 +1469,28 @@ impl Hub {
             .filter(|name| !name.is_empty())
             .ok_or_else(|| HubError::BadRequest("the run folder has no id".into()))?
             .to_string();
+        let planning = req.skill == jgt_core::team::SPEC_BUILDER;
+        if planning && (req.task_id.is_some() || req.worktree.is_some() || req.review_round.is_some() || cwd != project) {
+            return Err(HubError::BadRequest("spec-builder must plan in the project without a Board task".into()));
+        }
         let continuation = if let Some(worker_id) = &req.resume_worker {
-            if !matches!(req.skill.as_str(), "coder" | "git-coder") || req.model.is_some() || req.effort.is_some() {
-                return Err(HubError::BadRequest("a continuation must keep the coder's original settings".into()));
+            if !jgt_core::team::supports_worker_resume(&req.skill) || req.model.is_some() || req.effort.is_some() {
+                return Err(HubError::BadRequest("a continuation must keep the worker's original settings".into()));
             }
             let worker = self.session(worker_id)?;
             if worker.external_id != req.session_id || worker.role.as_deref() != Some(req.skill.as_str()) || worker.sandbox_project.as_deref() != project.to_str() {
-                return Err(HubError::Forbidden("coder identity does not match this project".into()));
+                return Err(HubError::Forbidden("worker identity does not match this project".into()));
             }
-            let task_id = req.task_id.as_deref().ok_or_else(|| HubError::BadRequest("a continuation requires its task".into()))?;
-            let task = self.db.board(|b| b.task(task_id))?.ok_or_else(|| HubError::BadRequest("task not found".into()))?;
+            let task = if planning {
+                None
+            } else {
+                let id = req.task_id.as_deref().ok_or_else(|| HubError::BadRequest("a continuation requires its task".into()))?;
+                Some(self.db.board(|b| b.task(id))?.ok_or_else(|| HubError::BadRequest("task not found".into()))?)
+            };
             let record = jgt_core::coder_resume::load(&self.data_dir, &worker.external_id)
                 .map_err(|_| HubError::Forbidden("no host-owned continuation record for this coder".into()))?;
-            if !record.matches(parent, &worker, &task, &project, &cwd, &run_dir) {
-                return Err(HubError::Forbidden("coder continuation does not match the current task, round, run or worktree".into()));
+            if !record.matches(parent, &worker, task.as_ref(), &project, &cwd, &run_dir) {
+                return Err(HubError::Forbidden("worker continuation is unavailable or does not match the current task or run".into()));
             }
             Some(record)
         } else { None };

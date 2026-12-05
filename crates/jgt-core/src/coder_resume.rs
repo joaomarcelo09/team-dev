@@ -1,4 +1,4 @@
-//! Host-owned identity for continuing a coder in the same task and worktree.
+//! Host-owned identity for continuing a worker in its original task or planning run.
 use serde::{Deserialize, Serialize};
 use std::{fs, io::{self, Write}, os::fd::AsRawFd, os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt}, path::{Component, Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}};
 
@@ -8,10 +8,12 @@ pub struct CoderResume {
     #[serde(default = "default_role")]
     pub role: String,
     pub coordinator: String,
-    pub task: String,
+    /// Planning workers run before a Board task exists.
+    pub task: Option<String>,
     pub project: PathBuf,
     pub worktree: PathBuf,
     pub run: PathBuf,
+    /// Snapshot round, or zero for a planning run.
     pub round: i64,
     pub thread: String,
     pub model: String,
@@ -22,22 +24,31 @@ pub struct CoderResume {
 fn default_role() -> String { "coder".into() }
 
 impl CoderResume {
-    /// Check the host-owned record against the live task and worker, never a sandbox's claims.
-    pub fn matches(&self, parent: &crate::Session, worker: &crate::Session, task: &crate::Task, project: &Path, worktree: &Path, run: &Path) -> bool {
-        self.resumable && self.worker == worker.external_id && worker.role.as_deref() == Some(self.role.as_str()) && self.coordinator == parent.id
-            && self.task == task.id && self.project == project && self.worktree == worktree
-            && self.run == run && self.round == task.snapshot_round()
-            && task.workspace == project.to_string_lossy()
-            && match worker.role.as_deref() {
-                Some("coder") => task.status == crate::TaskStatus::Working,
-                Some("git-coder") => matches!(task.status, crate::TaskStatus::Review | crate::TaskStatus::ToCommit | crate::TaskStatus::ToPush | crate::TaskStatus::ToOpenPr | crate::TaskStatus::ToMerge),
-                _ => false,
+    /// Check the host-owned record against the live worker and its original launch scope.
+    pub fn matches(&self, parent: &crate::Session, worker: &crate::Session, task: Option<&crate::Task>, project: &Path, worktree: &Path, run: &Path) -> bool {
+        let scope_matches = match (self.role.as_str(), task) {
+            (crate::team::SPEC_BUILDER, None) => self.task.is_none() && worktree == project,
+            ("coder" | "git-coder", Some(task)) => {
+                self.task.as_deref() == Some(task.id.as_str())
+                    && self.round == task.snapshot_round()
+                    && task.workspace == project.to_string_lossy()
+                    && !task.archived
+                    && task.run_id.as_deref() == run.file_name().and_then(|s| s.to_str())
+                    && if self.role == "coder" {
+                        task.status == crate::TaskStatus::Working
+                    } else {
+                        matches!(task.status, crate::TaskStatus::Review | crate::TaskStatus::ToCommit | crate::TaskStatus::ToPush | crate::TaskStatus::ToOpenPr | crate::TaskStatus::ToMerge)
+                    }
             }
-            && !task.archived && task.run_id.as_deref() == run.file_name().and_then(|s| s.to_str())
+            _ => false,
+        };
+        self.resumable && scope_matches && self.worker == worker.external_id
+            && worker.role.as_deref() == Some(self.role.as_str()) && self.coordinator == parent.id
+            && self.project == project && self.worktree == worktree && self.run == run
             && worker.parent_id.as_deref() == Some(&parent.id)
-            && worker.harness == crate::Harness::Codex && !worker.status.is_connected()
-            && worker.status != crate::SessionStatus::Ended
-            && worker.cwd.as_deref() == worktree.to_str()
+            && worker.harness == crate::Harness::Codex
+            && worker.status == crate::SessionStatus::Disconnected
+            && !worker.archived && worker.cwd.as_deref() == worktree.to_str()
     }
 }
 
@@ -73,10 +84,15 @@ pub fn save(data: &Path, value: &CoderResume) -> io::Result<()> {
 }
 
 fn validate(value: &CoderResume) -> io::Result<()> {
-    key(&value.worker)?; key(&value.thread)?; key(&value.coordinator)?; key(&value.task)?;
+    key(&value.worker)?; key(&value.thread)?; key(&value.coordinator)?;
+    match (&value.task, value.role.as_str()) {
+        (None, crate::team::SPEC_BUILDER) if value.round == 0 && value.worktree == value.project => {}
+        (Some(task), "coder" | "git-coder") if value.round >= 1 => { key(task)?; }
+        _ => return Err(invalid()),
+    }
     let clean = |path: &Path| path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir));
-    if !matches!(value.role.as_str(), "coder" | "git-coder") || !clean(&value.project) || !clean(&value.worktree) || !clean(&value.run)
-        || !value.worktree.starts_with(&value.project) || !value.run.starts_with(value.project.join(".team/runs")) || value.round < 1 { return Err(invalid()); }
+    if !clean(&value.project) || !clean(&value.worktree) || !clean(&value.run)
+        || !value.worktree.starts_with(&value.project) || !value.run.starts_with(value.project.join(".team/runs")) { return Err(invalid()); }
     Ok(())
 }
 
@@ -129,11 +145,11 @@ mod tests {
         let worker = session("worker", "coder", Some("parent"));
         let mut task = Task::new("/project", 1, "test", TaskStatus::Working);
         task.run_id = Some("run".into());
-        let record = CoderResume { worker:"worker".into(), role:"coder".into(), coordinator:"parent".into(), task:task.id.clone(),
+        let record = CoderResume { worker:"worker".into(), role:"coder".into(), coordinator:"parent".into(), task:Some(task.id.clone()),
             project:"/project".into(), worktree:"/project/.team/worktrees/jgt-1".into(),
             run:"/project/.team/runs/run".into(), round:1, thread:"thread".into(), model:"m".into(),
             effort:"low".into(), resumable:true };
-        let matches = |r: &CoderResume, t: &Task| r.matches(&parent, &worker, t, &r.project, &r.worktree, &r.run);
+        let matches = |r: &CoderResume, t: &Task| r.matches(&parent, &worker, Some(t), &r.project, &r.worktree, &r.run);
         assert!(matches(&record, &task));
         task.review_rounds = 1;
         assert!(!matches(&record, &task));
@@ -143,15 +159,15 @@ mod tests {
         task.run_id = Some("run".into());
         let mut completed = record.clone(); completed.resumable = false;
         assert!(!matches(&completed, &task));
-        assert!(!record.matches(&parent, &worker, &task, &record.project, Path::new("/project/other"), &record.run));
+        assert!(!record.matches(&parent, &worker, Some(&task), &record.project, Path::new("/project/other"), &record.run));
 
         let git_worker = session("worker", "git-coder", Some("parent"));
         let mut git_record = record.clone(); git_record.role = "git-coder".into();
         task.status = TaskStatus::ToMerge;
-        assert!(!record.matches(&parent, &git_worker, &task, &record.project, &record.worktree, &record.run));
-        assert!(git_record.matches(&parent, &git_worker, &task, &record.project, &record.worktree, &record.run));
-        assert!(!record.matches(&parent, &worker, &task, &record.project, &record.worktree, &record.run));
+        assert!(!record.matches(&parent, &git_worker, Some(&task), &record.project, &record.worktree, &record.run));
+        assert!(git_record.matches(&parent, &git_worker, Some(&task), &record.project, &record.worktree, &record.run));
+        assert!(!record.matches(&parent, &worker, Some(&task), &record.project, &record.worktree, &record.run));
         task.status = TaskStatus::Done;
-        assert!(!git_record.matches(&parent, &git_worker, &task, &record.project, &record.worktree, &record.run));
+        assert!(!git_record.matches(&parent, &git_worker, Some(&task), &record.project, &record.worktree, &record.run));
     }
 }

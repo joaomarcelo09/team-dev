@@ -2,8 +2,8 @@
 
 - Do not require RTK or another output-filtering command wrapper; workers run commands directly.
 - **Brief the whole task.** Write a self-contained specification under `.team/briefs/` covering
-  the user's goal, complete scope, relevant context, constraints, measurable acceptance criteria,
-  and required tests. One coder owns all of it in the implementation round. For a review-fix
+  the user's goal, complete scope, relevant context, constraints, agreed defaults, measurable
+  acceptance criteria, and required tests. One coder owns all of it in the implementation round. For a review-fix
   round, group all findings to fix into one brief for one coder. For a reviewer, include the
   specification and exact review scope. Give enough detail to preserve the task's nuance:
   - Copy **only the plan section for this task**, with its acceptance criteria. Never list whole

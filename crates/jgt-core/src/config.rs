@@ -131,10 +131,9 @@ pub struct SkillSettings {
     /// the `reset_window` reset manages its context.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compact_window: Option<u64>,
-    /// Coordinator only: context size in tokens at which its lifecycle tells it to reset to a
-    /// fresh Coordinator at the next safe point (JGT-65); 0 turns the automatic reset off. Defaults
-    /// to [`COORDINATOR_RESET_WINDOW`], below `compact_window`, so compaction stays a safety net
-    /// for a Coordinator that cannot reach a safe point in time.
+    /// Context limit for the Coordinator and Codex spec-builder. The Coordinator resets at a safe
+    /// point; the planning worker hands off after a turn. Set 0 to disable. Defaults to 80,000
+    /// for the Coordinator and 300,000 for the spec-builder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset_window: Option<u64>,
     /// What a worker runs on instead when `harness` cannot run here (its program is missing):
@@ -166,6 +165,7 @@ pub const COORDINATOR_COMPACT_WINDOW: u64 = 1_000_000;
 /// It must stay below [`COORDINATOR_COMPACT_WINDOW`]: the reset comes first, at a safe point, and
 /// compaction only catches a Coordinator that keeps growing before it reaches one.
 pub const COORDINATOR_RESET_WINDOW: u64 = 80_000;
+const SPEC_BUILDER_RESET_WINDOW: u64 = 300_000;
 const _: () = assert!(COORDINATOR_RESET_WINDOW < COORDINATOR_COMPACT_WINDOW);
 
 /// The range Claude Code accepts for `autoCompactWindow`.
@@ -212,6 +212,7 @@ pub fn role_defaults(role: &str) -> SkillSettings {
         },
         "reviewer" => set(Some("claude-code"), "opus", "medium"),
         "git-coder" => set(Some("claude-code"), "sonnet", "low"),
+        crate::team::SPEC_BUILDER => set(Some("codex"), "gpt-5.4-mini", "medium"),
         _ => SkillSettings::default(),
     }
 }
@@ -245,8 +246,7 @@ pub struct SessionSettings {
     pub disallowed_tools: Vec<String>,
     /// `autoCompactWindow` for the session; `None` leaves it to Claude Code.
     pub compact_window: Option<u64>,
-    /// Coordinator only: the context size at which it is told to reset (`reset_window`); `None`
-    /// turns the automatic reset off. Always `None` for other roles.
+    /// Context limit for the Coordinator and Codex spec-builder. `None` disables the limit.
     pub reset_window: Option<u64>,
     /// What to run on when `harness` cannot run here.
     pub fallback: Option<Fallback>,
@@ -521,9 +521,10 @@ impl Team {
             None => (skill == crate::model::COORDINATOR).then_some(COORDINATOR_COMPACT_WINDOW),
         };
         let reset_window = match merged.reset_window {
-            _ if skill != crate::model::COORDINATOR => None,
+            _ if !matches!(skill, crate::model::COORDINATOR | crate::team::SPEC_BUILDER) => None,
             Some(0) => None,
             Some(w) => Some(w),
+            None if skill == crate::team::SPEC_BUILDER => Some(SPEC_BUILDER_RESET_WINDOW),
             None => Some(COORDINATOR_RESET_WINDOW),
         };
         if let (Some(reset), Some(compact)) = (reset_window, compact_window)
@@ -1216,6 +1217,7 @@ mod tests {
         assert!(coordinator.reset_window < coordinator.compact_window);
         assert!(warnings.is_empty());
         assert_eq!(team.resolve("coder", &none).0.reset_window, None);
+        assert_eq!(team.resolve(crate::team::SPEC_BUILDER, &none).0.reset_window, Some(300_000));
 
         let off: Config = toml::from_str("[team.skills.coordinator]\nreset_window = 0\n").unwrap();
         assert_eq!(off.team.resolve(COORDINATOR, &none).0.reset_window, None);
@@ -1734,7 +1736,8 @@ mod tests {
 
         let team = Config::default().team;
         let resolved = TeamAgents::resolve(&team, &root);
-        assert_eq!(resolved.roles.len(), 4);
+        assert_eq!(resolved.roles.len(), 5);
+        assert_eq!(resolved.roles[crate::team::SPEC_BUILDER].harness, Harness::Codex);
         assert_eq!(resolved.roles[COORDINATOR].harness, Harness::ClaudeCode);
         assert_eq!(resolved.roles["coder"].harness, Harness::Antigravity);
 

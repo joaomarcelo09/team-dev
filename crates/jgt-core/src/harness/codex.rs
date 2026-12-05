@@ -181,6 +181,7 @@ fn git_permission_note(skill: &str) -> &'static str {
 /// The sandbox flags for a worker's permission mode (see the module docs).
 fn sandbox_args(permission_mode: &str, skill: &str) -> Vec<String> {
     let args: &[&str] = match permission_mode {
+        _ if skill == crate::team::SPEC_BUILDER => &["-s", "read-only"],
         "bypassPermissions" => &["--dangerously-bypass-approvals-and-sandbox"],
         "plan" => &["-s", "read-only"],
         // The git-coder must write the repository's git dir and reach the remote.

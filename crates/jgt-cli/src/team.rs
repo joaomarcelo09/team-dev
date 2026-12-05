@@ -434,6 +434,7 @@ const SKILLS: &[(&str, &str)] = &[
         include_str!("../../../skills/coordinator/SKILL.md"),
     ),
     ("coder", include_str!("../../../skills/coder/SKILL.md")),
+    ("spec-builder", include_str!("../../../skills/spec-builder/SKILL.md")),
     (
         "reviewer",
         include_str!("../../../skills/reviewer/SKILL.md"),
