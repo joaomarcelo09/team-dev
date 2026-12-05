@@ -180,20 +180,36 @@ the hub binds the existing worktree branch before dispatch; keep that branch for
    meaningful changes, validation and material limitations. Supply both explicitly: run
    `gh pr create --base <default> --head "<branch>" --title "<title>" --body-file "<body-file>"`
    from the worktree; do not use `--fill`.
-   Report the pull request URL. For independent teams, if the task has no recorded PR link, stop
+   Report the pull request URL. For both team modes, if the task has no recorded PR link, stop
    with `blocked`, include the URL in `pullRequest`, and put `PR_LINK_REQUIRED` in the summary.
-   This is a routine handoff, with `pipeline.status=not_run`, not a failure. The Coordinator records the link and starts a Git-coder to continue without asking for approval. Otherwise run the pipeline
-   gate below after opening or updating the PR, even when merge is not authorized. If the task
-   binding is unavailable, report the limitation and stop.
+   This is a routine handoff, with `pipeline.status=not_run`, not a failure. The Coordinator
+   handles registration and the merge authorization separately; an authorized open-PR step does
+   not authorize merge. Once the recorded link is read back, resume only the steps authorized in
+   the new brief. For independent teams, run the pipeline gate below after opening or updating
+   the PR, even when merge is not authorized. If the task binding is unavailable, report the
+   limitation and stop.
 4. **Merge PR.** Only for a pull request that is open:
+   - For default teams, if the brief does not attest that the Coordinator completed the shared
+     handoff for this task, branch and PR, stop with `PR_LINK_REQUIRED` and the PR URL before
+     checking or merging it. The resumed brief must identify the recorded, read-back PR and the
+     handoff result; verify they still match before proceeding.
    - For independent teams, run the independent pipeline gate again immediately before merge.
      For default teams, retain `gh pr checks <n> --watch --fail-fast`; when the repository has no
      checks configured, go ahead. If a check fails, stop with `blocked` and name it.
+   - Immediately before merging, query the provider for the recorded PR's URL, state, head branch
+     and head commit (for GitHub, `gh pr view <n> --json url,state,headRefName,headRefOid`).
+     Verify the PR identity and open state, the task branch, and that `headRefOid` equals the
+     authorized reviewed head from the verified boundary and current task branch HEAD. If any
+     evidence is unavailable or differs, stop with `blocked`. Pass that exact head to
+     `gh pr merge` with `--match-head-commit <reviewed-head>` so a later head change also blocks
+     the merge; do not retry with a different head without fresh authorization and gates.
    - Do NOT use `--delete-branch` while the branch is checked out in the worktree. Preserve round
-     commits with `gh pr merge <n> --merge` by default. Use `--squash` only when the user's merge
+     commits with `gh pr merge <n> --merge --match-head-commit <reviewed-head>` by default. Use `--squash` only when the user's merge
      setting explicitly permits it; `auto_merge_pr` alone is not squash permission. If no permitted
      merge method can preserve the rounds and squash is not explicitly allowed, stop and report the
-     limitation. Confirm that the matching task PR is merged before cleanup. Then run
+     limitation. Confirm that the matching task PR is merged before cleanup; report the PR URL,
+     task branch, reviewed head and provider's merged PR head as evidence to the Coordinator.
+     Stop if the identities or heads differ or the provider evidence is unavailable. Then run
      `git push origin --delete "<branch>"` (ignore if origin reports already deleted). In an independent team, if deletion is refused after confirming the merge, report the remaining remote branch as deferred cleanup; never force it. Default teams retain their existing failure and approval handling.
    - `git fetch origin` if needed to observe the merged PR. Do not merge, commit, push or otherwise
      update the default branch locally; leave it unchanged.

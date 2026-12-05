@@ -17,7 +17,7 @@ To merge holds the PR and the task's Git work. Existing independent cards in hid
 commit, To push or To open PR columns remain in place and are ignored: do not migrate or delete
 them and do not dispatch Git steps for them.
 
-For an independent card, the Coordinator may set `task_update` display fields: `pr_url` records the
+For a card, the Coordinator may set `task_update` display fields: `pr_url` records the
 task PR link, `clear_pr_url=true` clears it, and `pipeline_status` records the latest observed
 `unknown`, `pending`, `passed` or `failed` state (`pr_url` and `clear_pr_url` are mutually
 exclusive). Use `unknown` if a status is unavailable or stale. These fields are display metadata,
@@ -74,7 +74,7 @@ commit` without also denying read-only `git -C` commands, so there the rule abov
 that form with the git-coder. When a step needs running, start a git-coder.
 
 The git-coder commits on the task branch, pushes it, opens the pull request and merges it with
-`gh pr merge <n> --merge` by default (never `--delete-branch` while the branch is checked out in
+`gh pr merge <n> --merge --match-head-commit <reviewed-head>` by default (never `--delete-branch` while the branch is checked out in
 the worktree). Use `--squash` only when the user's merge setting explicitly allows it; the
 `auto_merge_pr` switch alone is not squash permission. If no permitted merge method can preserve
 the rounds and squash is not explicitly allowed, stop and report the exact limitation. After
@@ -161,6 +161,11 @@ check the actual live policy and tools.
      `push`, `open_pr`, `merge_pr`) and the task's branch name in `branch`. Run the returned
      `git_steps` immediately, in that order, with the `git-coder`, and pass it that `branch` (ON
      steps announced in chat, as in *Git and pull requests*).
+     If open PR returns `PR_LINK_REQUIRED`, handle the shared handoff below before generic blocked
+     handling. If merge is OFF and not yet approved, finish the authorized open-PR step and leave
+     the card at To merge; do not treat open-PR authorization as merge approval. Resume the handoff
+     when merge is authorized. A card routed to Done by default-team auto-routing is not proof that
+     the PR has merged; finish the returned Git steps and verify the matching PR before reporting Done.
      - For independent teams, Review routes to To merge for authorized Git work. Keep the card
        there while the PR is open or its pipeline state is being reported. Move it to Done only
        after the hub's trusted check confirms that the matching task PR is merged; display fields
@@ -171,21 +176,40 @@ check the actual live policy and tools.
        dispatch the remaining merge step without asking, including the policy line in the brief;
        the worker must obtain a fresh passing or no-checks observation for the matching head just
        before merging. The Review-to-To-merge `git_steps` alone do not authorize merge.
-       When a Git-coder returns `PR_LINK_REQUIRED` with a new PR URL, first validate the task and branch identity, record it with `task_update` `pr_url`, and read the card back before starting a Git-coder to continue the authorized CI gate and merge. Treat this structured handoff before generic blocked handling; do not ask for approval. Pass the completed steps, branch, reviewed boundary, recorded URL and merge policy to the resumed worker. Never query CI before the link is recorded. This handoff is not a reviewer round or a CI failure.
-       Use `jg-team-dev git-flow`, passing a JSON object on stdin, to decide each handoff and
-       completion action. For the handoff use `stage: "handoff"`, `independent`,
+       When a Git-coder returns `PR_LINK_REQUIRED`, use the shared handoff below without asking for routine approval.
+     - **Shared handoff and completion for both team modes.** Use `jg-team-dev git-flow`, passing
+       a JSON object on stdin, for the handoff and completion decisions. When a Git-coder returns
+       `PR_LINK_REQUIRED`, validate the task and branch identity and invoke the handoff decision.
+       For the handoff use `stage: "handoff"`, `independent`,
        `link_required`, `identity_matches`, `url_present`, `recorded`, `read_back_matches`, and
-       `approved`. Set `read_back_matches` to null before reading the card, then to the actual
-       comparison result. Perform `register_pr` and `read_back_pr` in order and call again with
-       the resulting observations; only `continue_pipeline` permits dispatch of that gate.
-       A `block` result stops; `request_approval` follows the default-team approval policy.
-       For completion use `stage: "completion"`, `independent`, `merge_confirmed`, `cleanup`
+       `approved`, and `auto_merge_pr`. For both handoff and completion, set `auto_merge_pr`
+       from the current `auto-merge-PR` line of `jg-team-dev git-policy`, not from the
+       open-PR, push or commit switches. Set `approved` only for explicit user approval of
+       the merge step. If policy cannot be read, stop; never infer authorization. Recheck the
+       merge policy before dispatching the merge and pass its ON line or the user's approval
+       to the Git-coder. Set `read_back_matches` to null before reading the card, then to the actual
+       comparison result. Perform `register_pr` with `task_update` `pr_url` and `read_back_pr`
+       with `task_get` in order, calling again with the resulting observations; only
+       `continue_pipeline` permits dispatch of the next authorized Git-coder steps.
+       A `block` result stops; `request_approval` follows the default-team approval policy. If
+       merge is not yet authorized, defer this request until the merge step; record the returned
+       URL in the handoff and do not dispatch merge. Pass the completed steps, branch, reviewed
+       boundary, recorded and read-back URL, handoff result and merge authorization to the resumed
+       worker. For independent teams,
+       never query CI before the link is recorded. This handoff is not a reviewer round or a CI failure.
+       After every confirmed merge, invoke the completion decision independently of the handoff,
+       including independent retries that already have a recorded PR and never returned
+       `PR_LINK_REQUIRED`. For completion use `stage: "completion"`, `independent`, `merge_confirmed`, `cleanup`
        (`complete`, `safe_deferred`, or `unsafe`), `hub_done` (null until the hub responds,
-       then its actual result), and `approved`. Perform `check_trusted_merge` by requesting Done
-       from the hub, and call again with its response. Report deferred cleanup only on
+       then its actual result), `approved`, and `auto_merge_pr`. For independent teams, perform
+       `check_trusted_merge` by requesting Done from the hub and call again with its response. For
+       default teams, the hub may already have routed to Done before Git ran and does not perform
+       that trusted merge check: verify the matching task PR and merged head using provider evidence,
+       then use the actual successful Done routing result for `hub_done`; stop on a mismatch or
+       unavailable evidence. Report deferred cleanup only on
        `done_report_deferred_cleanup`. These inputs are observations, not evidence: verify the
        task, branch, merge and cleanup as instructed here and never invent a successful result.
-       Preserve its structured
+     - **Independent pipeline.** Preserve its structured
        check names, observed head and safe report path in the handoff. A timeout or pending
        result means waiting, not a CI failure or reviewer round; a Git-coder return and polling do
        not count as reviewer rounds. Resume waiting at most twice after a timeout, with a fresh observation each time; after that report the pending checks and leave the card in To merge. The CLI retries transient unavailable observations at most twice. An observation with `status=blocked`, including one reported by the worker as `pipeline.status=unavailable` with its safe diagnostic in the summary, must not be retried: report the diagnostic and leave the card in To merge. Persistent unavailability blocks merge. A failed pipeline
