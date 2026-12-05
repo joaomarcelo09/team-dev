@@ -74,7 +74,7 @@ commit` without also denying read-only `git -C` commands, so there the rule abov
 that form with the git-coder. When a step needs running, start a git-coder.
 
 The git-coder commits on the task branch, pushes it, opens the pull request and merges it with
-`gh pr merge <n> --merge` by default (never `--delete-branch` while the branch is checked out in
+`gh pr merge <n> --merge --match-head-commit <reviewed-head>` by default (never `--delete-branch` while the branch is checked out in
 the worktree). Use `--squash` only when the user's merge setting explicitly allows it; the
 `auto_merge_pr` switch alone is not squash permission. If no permitted merge method can preserve
 the rounds and squash is not explicitly allowed, stop and report the exact limitation. After
@@ -177,10 +177,10 @@ check the actual live policy and tools.
        the worker must obtain a fresh passing or no-checks observation for the matching head just
        before merging. The Review-to-To-merge `git_steps` alone do not authorize merge.
        When a Git-coder returns `PR_LINK_REQUIRED`, use the shared handoff below without asking for routine approval.
-     - **Shared handoff and completion for both team modes.** When a Git-coder returns
-       `PR_LINK_REQUIRED`, validate the task and branch identity and use `jg-team-dev git-flow`,
-       passing a JSON object on stdin, to decide the handoff and
-       completion action. For the handoff use `stage: "handoff"`, `independent`,
+     - **Shared handoff and completion for both team modes.** Use `jg-team-dev git-flow`, passing
+       a JSON object on stdin, for the handoff and completion decisions. When a Git-coder returns
+       `PR_LINK_REQUIRED`, validate the task and branch identity and invoke the handoff decision.
+       For the handoff use `stage: "handoff"`, `independent`,
        `link_required`, `identity_matches`, `url_present`, `recorded`, `read_back_matches`, and
        `approved`, and `auto_merge_pr`. For both handoff and completion, set `auto_merge_pr`
        from the current `auto-merge-PR` line of `jg-team-dev git-policy`, not from the
@@ -197,7 +197,9 @@ check the actual live policy and tools.
        boundary, recorded and read-back URL, handoff result and merge authorization to the resumed
        worker. For independent teams,
        never query CI before the link is recorded. This handoff is not a reviewer round or a CI failure.
-       For completion use `stage: "completion"`, `independent`, `merge_confirmed`, `cleanup`
+       After every confirmed merge, invoke the completion decision independently of the handoff,
+       including independent retries that already have a recorded PR and never returned
+       `PR_LINK_REQUIRED`. For completion use `stage: "completion"`, `independent`, `merge_confirmed`, `cleanup`
        (`complete`, `safe_deferred`, or `unsafe`), `hub_done` (null until the hub responds,
        then its actual result), `approved`, and `auto_merge_pr`. For independent teams, perform
        `check_trusted_merge` by requesting Done from the hub and call again with its response. For

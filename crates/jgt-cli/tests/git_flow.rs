@@ -127,3 +127,51 @@ fn default_route_and_git_coder_reach_the_shared_decisions() {
         assert!(guide.contains("provider's merged PR head"));
     }
 }
+
+#[test]
+fn recorded_pr_retry_reaches_completion_without_a_handoff() {
+    let coordinator = include_str!("../../../skills/coordinator/git.md");
+    let shared = coordinator.split("**Shared handoff and completion for both team modes.**").nth(1).unwrap()
+        .split("**Independent pipeline.**").next().unwrap();
+    let completion_route = shared.split("After every confirmed merge").nth(1).unwrap();
+    assert!(completion_route.contains("independently of the handoff"));
+    assert!(completion_route.contains("already have a recorded PR"));
+    assert!(completion_route.contains("stage: \"completion\""));
+    assert!(completion_route.contains("check_trusted_merge"));
+
+    let mut input = completion(&Git::default(), TeamType::Independent, false);
+    assert_eq!(flow(input.clone()), "check_trusted_merge");
+    input["hub_done"] = json!(false);
+    assert_eq!(flow(input.clone()), "block");
+    input["hub_done"] = json!(true);
+    input["cleanup"] = json!("safe_deferred");
+    assert_eq!(flow(input.clone()), "done_report_deferred_cleanup");
+    input["cleanup"] = json!("unsafe");
+    assert_eq!(flow(input.clone()), "block");
+    input["cleanup"] = json!("complete");
+    input["merge_confirmed"] = json!(false);
+    assert_eq!(flow(input), "block");
+}
+
+#[test]
+fn merge_guides_check_provider_head_before_and_after_merge() {
+    for guide in [
+        include_str!("../../../skills/git-coder/SKILL.md"),
+        include_str!("../../../skills/git-coder/git-coder/SKILL.md"),
+    ] {
+        let merge = guide.split("4. **Merge PR.**").nth(1).unwrap()
+            .split("## Independent pipeline gate").next().unwrap();
+        let preflight = merge.find("Immediately before merging").unwrap();
+        let command = merge.find("gh pr merge <n> --merge --match-head-commit <reviewed-head>").unwrap();
+        let confirmation = merge.find("Confirm that the matching task PR is merged").unwrap();
+        assert!(preflight < command && command < confirmation);
+        let check = &merge[preflight..command];
+        for requirement in ["url,state,headRefName,headRefOid", "authorized reviewed head",
+            "current task branch HEAD", "unavailable or differs", "stop with `blocked`",
+            "--match-head-commit <reviewed-head>"] {
+            assert!(check.contains(requirement), "missing {requirement}");
+        }
+        assert!(merge[confirmation..].contains("identities or heads differ"));
+        assert!(merge[confirmation..].contains("provider evidence is unavailable"));
+    }
+}

@@ -196,8 +196,15 @@ the hub binds the existing worktree branch before dispatch; keep that branch for
    - For independent teams, run the independent pipeline gate again immediately before merge.
      For default teams, retain `gh pr checks <n> --watch --fail-fast`; when the repository has no
      checks configured, go ahead. If a check fails, stop with `blocked` and name it.
+   - Immediately before merging, query the provider for the recorded PR's URL, state, head branch
+     and head commit (for GitHub, `gh pr view <n> --json url,state,headRefName,headRefOid`).
+     Verify the PR identity and open state, the task branch, and that `headRefOid` equals the
+     authorized reviewed head from the verified boundary and current task branch HEAD. If any
+     evidence is unavailable or differs, stop with `blocked`. Pass that exact head to
+     `gh pr merge` with `--match-head-commit <reviewed-head>` so a later head change also blocks
+     the merge; do not retry with a different head without fresh authorization and gates.
    - Do NOT use `--delete-branch` while the branch is checked out in the worktree. Preserve round
-     commits with `gh pr merge <n> --merge` by default. Use `--squash` only when the user's merge
+     commits with `gh pr merge <n> --merge --match-head-commit <reviewed-head>` by default. Use `--squash` only when the user's merge
      setting explicitly permits it; `auto_merge_pr` alone is not squash permission. If no permitted
      merge method can preserve the rounds and squash is not explicitly allowed, stop and report the
      limitation. Confirm that the matching task PR is merged before cleanup; report the PR URL,
