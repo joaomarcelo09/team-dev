@@ -35,6 +35,16 @@ pub enum TaskCommand {
     Show { task: String },
     /// Register the current Git worker's pull request for the task.
     RegisterPr { task: String, url: String },
+    /// Replace a task's prerequisite keys. Pass no keys to clear them.
+    DependsOn {
+        task: String,
+        prerequisites: Vec<String>,
+        /// Preserve a blocked Working task and release its WIP slot.
+        #[arg(long)]
+        pause: bool,
+    },
+    /// Reacquire the WIP slot of a Working task whose prerequisites are Done.
+    Resume { task: String },
     /// Observe the task pull request CI status.
     Pipeline {
         task: String,
@@ -61,6 +71,9 @@ pub enum TaskCommand {
         /// The task this one is a subtask of (key or id).
         #[arg(long)]
         parent: Option<String>,
+        /// An existing prerequisite task key. Repeat for multiple prerequisites.
+        #[arg(long)]
+        depends_on: Vec<String>,
         /// Read the description from this file.
         #[arg(long)]
         file: Option<PathBuf>,
@@ -341,6 +354,19 @@ fn pipeline_output(workspace: &std::path::Path, task: &Task, result: TaskPipelin
 pub async fn command(args: TaskArgs) -> Result<()> {
     let cx = Board::new(args.workspace).await?;
     match args.command {
+        TaskCommand::DependsOn { task, prerequisites, pause } => {
+            let mut req = PatchTaskRequest::new(cx.actor.clone());
+            req.depends_on = Some(prerequisites);
+            req.dependency_paused = pause.then_some(true);
+            let updated: Task = cx.client.patch(&cx.path(&task, ""), &req).await?;
+            println!("{}", crate::mcp::render_change(&updated));
+        }
+        TaskCommand::Resume { task } => {
+            let mut req = PatchTaskRequest::new(cx.actor.clone());
+            req.dependency_paused = Some(false);
+            let updated: Task = cx.client.patch(&cx.path(&task, ""), &req).await?;
+            println!("{}", crate::mcp::render_change(&updated));
+        }
         TaskCommand::RegisterPr { task, url } => {
             if !matches!(cx.actor, ActorRequest::Session { .. }) {
                 bail!("an active task Git worker or Coordinator session is required");
@@ -400,6 +426,12 @@ pub async fn command(args: TaskArgs) -> Result<()> {
                 if t.waiting.is_some() {
                     flags.push("waiting");
                 }
+                if !t.blocked_by.is_empty() {
+                    flags.push("blocked");
+                }
+                if t.dependency_paused {
+                    flags.push("paused");
+                }
                 if t.archived {
                     flags.push("archived");
                 }
@@ -418,7 +450,7 @@ pub async fn command(args: TaskArgs) -> Result<()> {
             let t: Task = cx.client.get(&cx.path(&task, "")).await?;
             print_task(&t);
         }
-        TaskCommand::Create { title, priority, queue, parent, file, description } => {
+        TaskCommand::Create { title, priority, queue, parent, depends_on, file, description } => {
             let description =
                 if file.is_some() || !description.is_empty() { read_text(file.as_deref(), &description, "description")? } else { String::new() };
             let t: Task = cx
@@ -431,6 +463,7 @@ pub async fn command(args: TaskArgs) -> Result<()> {
                     priority,
                     status: queue.then_some(TaskStatus::OnQueue),
                     parent_id: parent,
+                    depends_on,
                 })
                 .await?;
             println!("{} created in {}: {}", t.key, t.status.label(), t.title);
@@ -605,6 +638,15 @@ pub(crate) fn show(t: &Task) -> String {
     }
     if t.shows_round() {
         let _ = writeln!(out, "round      {}", round(t));
+    }
+    if !t.depends_on.is_empty() {
+        let _ = writeln!(out, "depends on {}", t.depends_on.join(", "));
+    }
+    if !t.blocked_by.is_empty() {
+        let _ = writeln!(out, "blocked by {}", t.blocked_by.join(", "));
+    }
+    if t.dependency_paused {
+        let _ = writeln!(out, "paused     WIP slot released");
     }
     if let Some(w) = &t.waiting {
         let _ = writeln!(out, "waiting    {} ({})", w.reason, w.kind);

@@ -12,7 +12,7 @@ use jgt_core::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{path::Path, sync::Mutex};
 
-pub(crate) const SCHEMA_VERSION: i64 = 24;
+pub(crate) const SCHEMA_VERSION: i64 = 25;
 
 const PIPELINE_ROUNDS_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS task_pipeline_rounds (
@@ -214,6 +214,19 @@ fn ensure_task_display_metadata(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 /// Upgrades from each older schema version, applied in order.
+const TASK_DEPENDENCIES_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS task_dependencies (
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    prerequisite_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    PRIMARY KEY (task_id, prerequisite_id),
+    CHECK (task_id != prerequisite_id)
+);
+CREATE INDEX IF NOT EXISTS task_dependency_prerequisite ON task_dependencies(prerequisite_id);
+CREATE TABLE IF NOT EXISTS task_dependency_pauses (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE
+);
+";
+
 const MIGRATIONS: &[(i64, &str)] = &[
     (2, "ALTER TABLE sessions ADD COLUMN role TEXT;"),
     (3, "ALTER TABLE sessions ADD COLUMN parent_id TEXT;"),
@@ -260,6 +273,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (22, "SELECT 1;"),
     (23, "ALTER TABLE task_pipeline_rounds ADD COLUMN active INTEGER NOT NULL DEFAULT 0;"),
     (24, "UPDATE tasks SET round_limit = 3 WHERE round_limit = 1;"),
+    (25, TASK_DEPENDENCIES_SCHEMA),
 ];
 
 /// Columns selected for a `Session`, including the computed counters.
@@ -296,7 +310,12 @@ const TASK_COLUMNS: &str = r#"
     t.pr_url, t.pipeline_status, t.repository_prs,
     (SELECT count(*) FROM task_completed_reviews r WHERE r.task_id = t.id),
     (SELECT count(*) FROM task_pipeline_rounds p WHERE p.task_id = t.id AND p.cycle = COALESCE((SELECT cycle FROM task_review_cycles WHERE task_id = t.id), 1)),
-    EXISTS(SELECT 1 FROM task_pipeline_rounds p WHERE p.task_id = t.id AND p.cycle = COALESCE((SELECT cycle FROM task_review_cycles WHERE task_id = t.id), 1) AND p.active = 1)
+    EXISTS(SELECT 1 FROM task_pipeline_rounds p WHERE p.task_id = t.id AND p.cycle = COALESCE((SELECT cycle FROM task_review_cycles WHERE task_id = t.id), 1) AND p.active = 1),
+    (SELECT json_group_array('JGT-' || p.number ORDER BY p.number)
+        FROM task_dependencies d JOIN tasks p ON p.id = d.prerequisite_id WHERE d.task_id = t.id),
+    (SELECT json_group_array('JGT-' || p.number ORDER BY p.number)
+        FROM task_dependencies d JOIN tasks p ON p.id = d.prerequisite_id WHERE d.task_id = t.id AND p.status != 'done'),
+    EXISTS(SELECT 1 FROM task_dependency_pauses WHERE task_id = t.id)
 "#;
 
 const TASK_EVENT_COLUMNS: &str = "id, task_id, kind, actor, body, meta, created_at";
@@ -421,6 +440,9 @@ fn task_from_row(row: &Row) -> rusqlite::Result<Task> {
         completed_review_rounds: row.get(25)?,
         pipeline_fix_rounds: row.get(26)?,
         pipeline_fix_active: row.get(27)?,
+        depends_on: json(28, row.get(28)?)?.unwrap_or_default(),
+        blocked_by: json(29, row.get(29)?)?.unwrap_or_default(),
+        dependency_paused: row.get(30)?,
     })
 }
 
@@ -510,6 +532,7 @@ impl Db {
             conn.execute_batch(REVIEW_HISTORY_SCHEMA)?;
             conn.execute_batch(REVIEW_BOUNDARY_SCHEMA)?;
             conn.execute_batch(PIPELINE_ROUNDS_SCHEMA)?;
+            conn.execute_batch(TASK_DEPENDENCIES_SCHEMA)?;
             ensure_task_display_metadata(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         } else if version < SCHEMA_VERSION {
@@ -1882,11 +1905,28 @@ impl Board<'_> {
         self.compact(&workspace, &status)
     }
 
+    pub fn dependency_would_cycle(&self, task: &str, prerequisite: &str) -> rusqlite::Result<bool> {
+        self.c.query_row(
+            "WITH RECURSIVE reachable(id) AS (
+                SELECT ?2 UNION SELECT d.prerequisite_id
+                FROM reachable r JOIN task_dependencies d ON d.task_id = r.id
+             ) SELECT EXISTS(SELECT 1 FROM reachable WHERE id = ?1)",
+            params![task, prerequisite],
+            |row| row.get(0),
+        )
+    }
+
+    pub fn dependent_ids(&self, task: &str) -> rusqlite::Result<Vec<String>> {
+        let mut query = self.c.prepare("SELECT task_id FROM task_dependencies WHERE prerequisite_id = ?1")?;
+        query.query_map([task], |row| row.get(0))?.collect()
+    }
+
     /// Tasks of the workspace the team is working on (Working, Testing, Review), except `except`.
     pub fn count_in_progress(&self, workspace: &str, except: &str) -> rusqlite::Result<i64> {
         self.c.query_row(
-            "SELECT COUNT(*) FROM tasks WHERE workspace = ?1 AND id != ?2
-             AND status IN ('working', 'testing', 'review') AND archived = 0",
+            "SELECT COUNT(*) FROM tasks t WHERE t.workspace = ?1 AND t.id != ?2
+             AND t.status IN ('working', 'testing', 'review') AND t.archived = 0
+             AND NOT EXISTS (SELECT 1 FROM task_dependency_pauses WHERE task_id = t.id)",
             params![workspace, except],
             |r| r.get(0),
         )

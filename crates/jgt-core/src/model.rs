@@ -696,6 +696,15 @@ pub struct Task {
     pub run_id: Option<String>,
     #[serde(default)]
     pub worktree: Option<String>,
+    /// Prerequisite task keys in this workspace.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    /// Prerequisites that have not reached Done.
+    #[serde(default)]
+    pub blocked_by: Vec<String>,
+    /// Working is preserved, but the task has released its WIP slot until explicitly resumed.
+    #[serde(default)]
+    pub dependency_paused: bool,
     /// The task this one is a subtask or a review follow-up of.
     #[serde(default)]
     pub parent_id: Option<String>,
@@ -764,6 +773,9 @@ impl Task {
             repository_prs: Default::default(),
             run_id: None,
             worktree: None,
+            depends_on: Vec::new(),
+            blocked_by: Vec::new(),
+            dependency_paused: false,
             parent_id: None,
             created_at: 0,
             updated_at: 0,

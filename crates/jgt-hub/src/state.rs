@@ -1469,6 +1469,10 @@ impl Hub {
             .filter(|name| !name.is_empty())
             .ok_or_else(|| HubError::BadRequest("the run folder has no id".into()))?
             .to_string();
+        if let Some(id) = &req.task_id {
+            let task = self.task(id, project.to_str())?;
+            board::ensure_task_can_run(&task)?;
+        }
         let planning = req.skill == jgt_core::team::SPEC_BUILDER;
         if planning && (req.task_id.is_some() || req.worktree.is_some() || req.review_round.is_some() || cwd != project) {
             return Err(HubError::BadRequest("spec-builder must plan in the project without a Board task".into()));
@@ -1616,6 +1620,13 @@ impl Hub {
                 return Err(HubError::Forbidden(
                     "Coordinator launch is no longer active".into(),
                 ));
+            }
+            if let Some(id) = &req.task_id {
+                let task = b.task(id)?.ok_or(HubError::NotFound("task"))?;
+                if task.workspace != project.to_string_lossy() {
+                    return Err(HubError::Forbidden("worker task belongs to another workspace".into()));
+                }
+                board::ensure_task_can_run(&task)?;
             }
             if let Some(worker) = &req.resume_worker {
                 let record = jgt_core::coder_resume::load(&self.data_dir, &req.session_id)

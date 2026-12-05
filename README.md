@@ -11,8 +11,10 @@ You chat with a Coordinator, which breaks the work into tasks on a Kanban board.
 When you ask the Coordinator to plan a feature or create cards, the spec-builder can propose
 questions, defaults and a breakdown into small tasks. The Coordinator asks you the material
 questions and creates the cards in Backlog. You decide when to queue them. Queued work follows
-the defaults on the card. Unresolved decisions that block a task are recorded for the next
-planning check-in.
+the defaults on the card. A task with unfinished prerequisites stays queued until they are Done.
+If a Working task discovers a prerequisite, the Coordinator can pause it and release its WIP slot
+while preserving its worktree and run. Unresolved decisions that block a task are recorded for
+the next planning check-in.
 
 The spec-builder defaults to Codex and can reuse its conversation in the same planning run.
 Set `[team.skills.spec-builder] reset_window` to change the handoff limit (300,000 input tokens by

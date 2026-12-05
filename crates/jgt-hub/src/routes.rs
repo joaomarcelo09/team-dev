@@ -816,6 +816,7 @@ mod tests {
         let task = hub.create_task(&CreateTaskRequest {
             actor: ActorRequest::User, workspace: workspace.clone(), title: "pipeline".into(),
             description: String::new(), priority: None, status: None, parent_id: None,
+            depends_on: Vec::new(),
         }).unwrap();
         let query = |session: &str| Query(PipelineQuery { workspace: Some(workspace.clone()), session: session.into() });
         let result = task_pipeline(State(hub.clone()), None, Path(task.id.clone()), query(&coordinator.id)).await.unwrap();
@@ -843,6 +844,7 @@ mod tests {
                     priority: None,
                     status: None,
                     parent_id: None,
+                    depends_on: Vec::new(),
                 })
                 .unwrap();
             hub.move_task(

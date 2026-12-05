@@ -189,6 +189,12 @@ pub struct TaskUpdateArgs {
     /// user's description.
     #[serde(default)]
     pub details: Option<String>,
+    /// Replace the list of prerequisite keys. An empty list clears it.
+    #[serde(default)]
+    pub depends_on: Option<Vec<String>>,
+    /// True releases the WIP slot when blocked and idle. False reacquires it after prerequisites finish.
+    #[serde(default)]
+    pub dependency_paused: Option<bool>,
     /// Set *Waiting for you*.
     #[serde(default)]
     pub waiting: Option<WaitingArg>,
@@ -254,6 +260,9 @@ pub struct TaskCreateArgs {
     /// The task this one is a subtask or a follow-up of (key).
     #[serde(default)]
     pub parent: Option<String>,
+    /// Existing prerequisite keys in this workspace.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
     /// Queue the subtask right away (only a subtask of a task the user queued).
     #[serde(default)]
     pub queue: bool,
@@ -378,6 +387,12 @@ fn render_tasks(tasks: &[Task]) -> String {
             if let Some(w) = &t.waiting {
                 line.push_str(&format!(" · waiting: {}", w.reason));
             }
+            if !t.blocked_by.is_empty() {
+                line.push_str(&format!(" · blocked by {}", t.blocked_by.join(", ")));
+            }
+            if t.dependency_paused {
+                line.push_str(" · WIP slot released");
+            }
             line
         })
         .collect::<Vec<_>>()
@@ -393,6 +408,12 @@ pub(crate) fn render_change(t: &Task) -> String {
     }
     if let Some(w) = &t.waiting {
         out.push_str(&format!(". Waiting for the user: {}", w.reason));
+    }
+    if !t.blocked_by.is_empty() {
+        out.push_str(&format!(". Blocked by {}", t.blocked_by.join(", ")));
+    }
+    if t.dependency_paused {
+        out.push_str(". WIP slot released");
     }
     out.push('.');
     out
@@ -825,7 +846,7 @@ impl JgtMcp {
     }
 
     #[tool(
-        description = "Coordinator only. Write a task's Details (never the user's description), set or \
+        description = "Coordinator only. Set task prerequisites (depends_on), release or reclaim a blocked task's WIP slot (dependency_paused), or write a task's Details (never the user's description), set or \
         clear Waiting for you, record the coder's or the reviewer's result, link its run and worktree, or set \
         or clear the display-only PR URL, pipeline status, and per-repository PR metadata. These display fields never authorize Done or Git operations."
     )]
@@ -854,6 +875,8 @@ impl JgtMcp {
         }
         let mut req = PatchTaskRequest::new(actor.clone());
         req.details = args.details;
+        req.depends_on = args.depends_on;
+        req.dependency_paused = args.dependency_paused;
         req.run_id = args.run_id;
         req.worktree = args.worktree;
         req.repository_prs = args.repository_prs.map(repository_pr_metadata);
@@ -874,6 +897,8 @@ impl JgtMcp {
             (None, false) => None,
         };
         if req.details.is_some()
+            || req.depends_on.is_some()
+            || req.dependency_paused.is_some()
             || req.waiting.is_some()
             || req.run_id.is_some()
             || req.worktree.is_some()
@@ -917,7 +942,7 @@ impl JgtMcp {
         match task {
             Some(t) => ok(render_change(&t)),
             None => tool_error(
-                "Nothing to change: pass details, waiting, clear_waiting, a result, run_id, worktree, pr_url, clear_pr_url or pipeline_status.",
+                "Nothing to change: pass details, depends_on, dependency_paused, waiting, clear_waiting, a result, run_id, worktree, pr_url, clear_pr_url or pipeline_status.",
             ),
         }
     }
@@ -990,6 +1015,7 @@ impl JgtMcp {
             priority: None,
             status: None,
             parent_id,
+            depends_on: args.depends_on,
         };
         let task = match self.client.post::<_, Task>("/v1/tasks", &req).await {
             Ok(t) => t,

@@ -62,7 +62,9 @@ user and write the cards.
    Coordinator changed or the planning run is closed, start a new planning run from that draft.
 3. When the spec-builder says the breakdown is ready, create the proposed cards in Backlog with
    `task_create`. Record the scope, acceptance criteria, dependencies (using actual card keys where
-   available), and applicable defaults on each card. Report the keys and leave queueing to the user.
+   available), and applicable defaults on each card. Create prerequisite cards first and pass
+   their keys as `task_create depends_on=[...]` on dependent cards. Report the keys and leave
+   queueing to the user.
    A small task whose scope, acceptance criteria, and defaults are already clear can go straight
    to Backlog when the user asks for a card.
 
@@ -246,6 +248,15 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
 - **A queue message is the request**: `[jg-team-dev] Task JGT-n "…" is on the queue`. Take
   queued tasks in board order (`task_list status=on_queue`), one at a time unless the WIP limit
   is higher; tasks in progress count against the 3-worker limit. Explicit requests to create cards follow the planning workflow above.
+- **Honor prerequisites.** Skip queued cards with unfinished prerequisites and take the first
+  eligible card. If an idle Working card discovers an unfinished prerequisite, record it and
+  release its WIP slot in one `task_update` call with `depends_on=[...]` and
+  `dependency_paused=true`. Preserve existing prerequisite keys and wait for the current worker
+  to finish before pausing. The prerequisite must be queued by the user like any other card.
+  When all prerequisites are Done, reacquire a slot with `task_update dependency_paused=false`
+  and resume the original coder in the same task and run. Make sure the worktree includes the
+  prerequisite changes before testing or review. Use the snapshot base refresh procedure only
+  for an untouched first round and report any integration blocker on a worktree with task changes.
 - **Keep the queue moving**: after every move past Review (into a git column or Done), finished run,
   user review response or split, and before ending any turn, run `task_list status=on_queue` and take the next task
   (WIP permitting; git columns do not count toward WIP). The hub reminder `N task(s) are on the queue`

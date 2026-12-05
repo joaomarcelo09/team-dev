@@ -275,6 +275,9 @@ pub struct CreateTaskRequest {
     /// Id or key of the task this one belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
+    /// Existing prerequisite keys in the same workspace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
 }
 
 /// The *Waiting for you* flag as a client sets it; the hub adds `since`.
@@ -298,6 +301,12 @@ pub struct PatchTaskRequest {
     pub priority: Option<TaskPriority>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
+    /// Replace the prerequisite list. An empty list clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depends_on: Option<Vec<String>>,
+    /// Release or reacquire the WIP slot of a Working task blocked by a prerequisite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependency_paused: Option<bool>,
     /// `null` clears the flag; absent leaves it.
     #[serde(
         default,
@@ -333,6 +342,8 @@ impl PatchTaskRequest {
             description: None,
             priority: None,
             details: None,
+            depends_on: None,
+            dependency_paused: None,
             waiting: None,
             pr_url: None,
             pipeline_status: None,

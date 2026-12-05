@@ -738,6 +738,18 @@ fn card<'a>(
             );
         }
     }
+    if !task.blocked_by.is_empty() || task.dependency_paused {
+        let label = if task.blocked_by.is_empty() {
+            "Ready to resume".into()
+        } else {
+            format!("Blocked by {}", task.blocked_by.join(", "))
+        };
+        info = info.push(
+            container(text(label).size(style::fs(11)).font(bold()))
+                .padding([1, 7])
+                .style(style::badge(p.warning.base.color)),
+        );
+    }
     if let Some(w) = &task.waiting {
         let label = match w.kind {
             WaitingKind::UsageLimit => format!("Waiting: {}", w.reason),
@@ -944,6 +956,16 @@ fn task_body<'a>(app: &'a App, task: &'a Task, theme: &Theme) -> iced::widget::C
             left: 16.0,
         });
     col = col.push(text(task.title.as_str()).size(style::fs(20)).font(bold()));
+
+    if !task.depends_on.is_empty() {
+        col = col.push(muted(format!("Prerequisites: {}", task.depends_on.join(", "))).size(style::fs(12)));
+    }
+    if !task.blocked_by.is_empty() {
+        col = col.push(text(format!("Blocked by {}", task.blocked_by.join(", "))).size(style::fs(12)));
+    }
+    if task.dependency_paused {
+        col = col.push(text("WIP slot released").size(style::fs(12)));
+    }
 
     // Waiting for you: an open question, or the usage limit until its reset.
     if let Some(waiting) = &task.waiting {
@@ -1362,6 +1384,9 @@ mod tests {
             repository_prs: Default::default(),
             run_id: None,
             worktree: None,
+            depends_on: Vec::new(),
+            blocked_by: Vec::new(),
+            dependency_paused: false,
             parent_id: None,
             created_at: number,
             updated_at: number,

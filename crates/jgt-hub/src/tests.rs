@@ -874,6 +874,16 @@ fn a_sandboxed_worker_start_plans_the_host_run_in_the_tokens_project() {
             Some(token.clone()),
         ))
         .unwrap();
+    let task = hub.create_task(&CreateTaskRequest {
+        actor: ActorRequest::User,
+        workspace: project.to_string_lossy().into_owned(),
+        title: "fix navbar".into(),
+        description: String::new(),
+        priority: None,
+        status: None,
+        parent_id: None,
+        depends_on: Vec::new(),
+    }).unwrap();
     let req = WorkerStartRequest {
         token: token.clone(),
         parent: parent.id.clone(),
@@ -886,7 +896,7 @@ fn a_sandboxed_worker_start_plans_the_host_run_in_the_tokens_project() {
         run_dir: ".team/runs/r1".into(),
         worktree: Some("jgt-12".into()),
         review_round: None,
-        task_id: Some("JGT-12".into()),
+        task_id: Some(task.id.clone()),
         model: Some("opus".into()),
         effort: Some("high".into()),
     };
@@ -930,7 +940,7 @@ fn a_sandboxed_worker_start_plans_the_host_run_in_the_tokens_project() {
         )),
         "{args}"
     );
-    assert!(args.contains("--task-id JGT-12"), "{args}");
+    assert!(args.contains(&format!("--task-id {}", task.id)), "{args}");
     assert!(
         args.contains("--model opus") && args.contains("--effort high"),
         "{args}"
@@ -2136,6 +2146,7 @@ fn schema_4_databases_are_upgraded_without_data_loss() {
                 priority: None,
                 status: None,
                 parent_id: None,
+                depends_on: Vec::new(),
             })
             .unwrap();
         assert!(task.key.starts_with("JGT-"));
@@ -2922,6 +2933,7 @@ mod board {
                 priority: None,
                 status,
                 parent_id: None,
+                depends_on: Vec::new(),
             })
         }
 
@@ -3110,6 +3122,7 @@ mod board {
                 priority: None,
                 status: None,
                 parent_id: None,
+                depends_on: Vec::new(),
             })
             .unwrap();
         assert_eq!(
@@ -3469,6 +3482,7 @@ mod board {
                 priority: None,
                 status: None,
                 parent_id: None,
+                depends_on: Vec::new(),
             })
             .unwrap();
         let mut req = PatchTaskRequest::new(as_session(&coord));
@@ -3733,6 +3747,7 @@ mod board {
             priority: None,
             status: None,
             parent_id: None,
+            depends_on: Vec::new(),
         };
         hub.create_task(&req).unwrap();
         // Coordinator without trailing slash matching workspace with trailing slash.
@@ -3751,6 +3766,7 @@ mod board {
             priority: None,
             status: None,
             parent_id: None,
+            depends_on: Vec::new(),
         };
         hub.create_task(&req2).unwrap();
         assert_eq!(
@@ -3813,6 +3829,7 @@ mod board {
                     priority: None,
                     status: None,
                     parent_id: Some(parent.key.clone()),
+                    depends_on: Vec::new(),
                 })
                 .unwrap()
         };
@@ -3830,6 +3847,76 @@ mod board {
             .unwrap();
         let sub = subtask(&queued);
         t.mv(&sub, OnQueue).unwrap();
+    }
+
+    #[test]
+    fn queued_task_cannot_start_until_its_prerequisite_is_done() {
+        let t = team();
+        let prerequisite = t.queued("Fix sword registration");
+        let dependent = t.hub.create_task(&CreateTaskRequest {
+            actor: ActorRequest::User,
+            workspace: WS.into(),
+            title: "Verify merchant hand-in".into(),
+            description: String::new(),
+            priority: None,
+            status: Some(OnQueue),
+            parent_id: None,
+            depends_on: vec![prerequisite.key.clone()],
+        }).unwrap();
+        assert_eq!(dependent.blocked_by, [prerequisite.key.clone()]);
+        assert!(matches!(t.mv(&dependent, Working), Err(HubError::Conflict(reason)) if reason.contains(&prerequisite.key)));
+
+        let mut patch = PatchTaskRequest::new(t.coordinator());
+        patch.depends_on = Some(vec![dependent.key.clone()]);
+        assert!(matches!(t.hub.patch_task(&prerequisite.id, None, &patch), Err(HubError::Conflict(reason)) if reason.contains("cycle")));
+        assert!(t.get(&prerequisite).depends_on.is_empty());
+        assert!(matches!(t.hub.delete_task(&prerequisite.id, None, &ActorRequest::User), Err(HubError::Conflict(_))));
+
+        t.mv(&prerequisite, Working).unwrap();
+        t.user_move(&prerequisite, Done);
+        assert!(t.get(&dependent).blocked_by.is_empty());
+        assert_eq!(t.mv(&dependent, Working).unwrap().status, Working);
+    }
+
+    #[test]
+    fn discovered_prerequisite_releases_and_reacquires_one_wip_slot() {
+        let t = team();
+        let dependent = t.working("Merchant house");
+        let prerequisite = t.queued("Sword registration");
+        assert!(matches!(t.mv(&prerequisite, Working), Err(HubError::Conflict(reason)) if reason.contains("WIP")));
+        let mut patch = PatchTaskRequest::new(t.coordinator());
+        patch.run_id = Some("house-run".into());
+        patch.worktree = Some("house-worktree".into());
+        t.hub.patch_task(&dependent.id, None, &patch).unwrap();
+
+        let mut pause = PatchTaskRequest::new(t.coordinator());
+        pause.depends_on = Some(vec![prerequisite.key.clone()]);
+        assert!(t.hub.patch_task(&dependent.id, None, &pause).is_err());
+        assert!(t.get(&dependent).depends_on.is_empty(), "the incomplete patch rolled back");
+        pause.dependency_paused = Some(true);
+        let paused = t.hub.patch_task(&dependent.id, None, &pause).unwrap();
+        assert!(paused.dependency_paused);
+        assert_eq!(paused.status, Working);
+        assert_eq!(paused.run_id.as_deref(), Some("house-run"));
+        assert_eq!(paused.worktree.as_deref(), Some("house-worktree"));
+        assert_eq!(paused.snapshot_round(), dependent.snapshot_round());
+        assert!(t.mv(&dependent, Testing).is_err());
+        assert_eq!(t.mv(&prerequisite, Working).unwrap().status, Working);
+
+        let mut resume = PatchTaskRequest::new(t.coordinator());
+        resume.dependency_paused = Some(false);
+        assert!(t.hub.patch_task(&dependent.id, None, &resume).is_err());
+        t.user_move(&prerequisite, Done);
+        assert!(t.get(&dependent).blocked_by.is_empty());
+        assert!(t.get(&dependent).dependency_paused, "completion does not silently acquire WIP");
+        let other = t.working("Unrelated active task");
+        assert!(matches!(t.hub.patch_task(&dependent.id, None, &resume), Err(HubError::Conflict(reason)) if reason.contains("WIP")));
+        t.user_move(&other, Done);
+        let resumed = t.hub.patch_task(&dependent.id, None, &resume).unwrap();
+        assert!(!resumed.dependency_paused);
+        assert_eq!(resumed.status, Working);
+        assert_eq!(resumed.run_id, paused.run_id);
+        assert_eq!(resumed.worktree, paused.worktree);
     }
 
     #[test]
@@ -5481,6 +5568,7 @@ mod board {
                 priority: Some(jgt_core::TaskPriority::High),
                 status: None,
                 parent_id: None,
+                depends_on: Vec::new(),
             })
             .unwrap();
         let r = hub
@@ -6460,6 +6548,7 @@ mod board {
             priority: None,
             status: None,
             parent_id: None,
+            depends_on: Vec::new(),
             })
             .unwrap();
         let task_a2 = hub
@@ -6471,6 +6560,7 @@ mod board {
             priority: None,
             status: None,
             parent_id: None,
+            depends_on: Vec::new(),
             })
             .unwrap();
         assert_eq!(
@@ -6487,6 +6577,7 @@ mod board {
             priority: None,
             status: None,
             parent_id: None,
+            depends_on: Vec::new(),
             })
             .unwrap();
         assert_eq!(task_b1.key.as_str(), "JGT-1");
@@ -6527,6 +6618,7 @@ mod board {
                 priority: None,
                 status: None,
                 parent_id: None,
+                depends_on: Vec::new(),
             })
             .unwrap();
         assert_eq!(task_a3.key, "JGT-3");
@@ -9161,6 +9253,7 @@ mod board {
                 priority: None,
                 status: None,
                 parent_id: None,
+                depends_on: Vec::new(),
             })
             .unwrap();
 

@@ -61,6 +61,7 @@ impl Fixture {
                 priority: None,
                 status: None,
                 parent_id: None,
+                depends_on: Vec::new(),
             })
             .unwrap();
         set_status(hub, &task.id, "review");
@@ -240,7 +241,7 @@ fn sandbox_coder_continuation_reuses_identity_and_rejects_duplicate_launches() {
     let token = coordinator_token(&fixture.data, &project);
     let parent = hub.register(&register_req("resume-parent", &project, Some("coordinator"), Some(token.clone()))).unwrap();
     let task = hub.create_task(&CreateTaskRequest { actor: ActorRequest::User, workspace: project.to_string_lossy().into_owned(),
-        title: "fixture".into(), description: String::new(), priority: None, status: None, parent_id: None }).unwrap();
+        title: "fixture".into(), description: String::new(), priority: None, status: None, parent_id: None, depends_on: Vec::new() }).unwrap();
     hub.db.board::<_, rusqlite::Error>(|b| b.c.execute("UPDATE tasks SET status='working', run_id='check' WHERE id=?1", [&task.id])).unwrap();
     let (grant, launch) = sandbox_token::issue_launch(&fixture.data, &project, Some("coder"), Some(&parent.id), Some("resume-worker"), false).unwrap();
     hub.db.board(|b| b.reserve_worker(&launch, None, None)).unwrap();
@@ -281,7 +282,7 @@ fn sandbox_git_coder_continuation_reuses_identity_and_rejects_duplicate_launches
     let token = coordinator_token(&fixture.data, &project);
     let parent = hub.register(&register_req("resume-parent", &project, Some("coordinator"), Some(token.clone()))).unwrap();
     let task = hub.create_task(&CreateTaskRequest { actor: ActorRequest::User, workspace: project.to_string_lossy().into_owned(),
-        title: "fixture".into(), description: String::new(), priority: None, status: None, parent_id: None }).unwrap();
+        title: "fixture".into(), description: String::new(), priority: None, status: None, parent_id: None, depends_on: Vec::new() }).unwrap();
     hub.db.board::<_, rusqlite::Error>(|b| b.c.execute("UPDATE tasks SET status='to_merge', run_id='check' WHERE id=?1", [&task.id])).unwrap();
     let (grant, launch) = sandbox_token::issue_launch(&fixture.data, &project, Some("git-coder"), Some(&parent.id), Some("resume-worker"), false).unwrap();
     hub.db.board(|b| b.reserve_worker(&launch, None, None)).unwrap();
@@ -312,6 +313,28 @@ fn sandbox_git_coder_continuation_reuses_identity_and_rejects_duplicate_launches
     assert_eq!(resumed.id, worker.id);
 }
 
+
+#[test]
+fn hub_refuses_worker_dispatch_for_a_task_with_unfinished_prerequisites() {
+    let fixture = Fixture::new();
+    let hub = fixture.open();
+    let project = fixture.project.canonicalize().unwrap();
+    let token = coordinator_token(&fixture.data, &project);
+    let parent = hub.register(&register_req("dependency-parent", &project, Some("coordinator"), Some(token.clone()))).unwrap();
+    let prerequisite = fixture.task(&hub);
+    let task = hub.create_task(&CreateTaskRequest {
+        actor: ActorRequest::User, workspace: project.to_string_lossy().into_owned(),
+        title: "dependent".into(), description: String::new(), priority: None,
+        status: Some(jgt_core::TaskStatus::OnQueue), parent_id: None, depends_on: vec![prerequisite.key.clone()],
+    }).unwrap();
+    let req = WorkerStartRequest {
+        token, parent: parent.id, session_id: "blocked-coder".into(), resume_worker: None,
+        skill: "coder".into(), task: "implement".into(), brief_file: ".team/runs/check/brief".into(),
+        cwd: ".".into(), run_dir: ".team/runs/check".into(), worktree: None,
+        task_id: Some(task.id), review_round: None, model: None, effort: None,
+    };
+    assert!(matches!(hub.worker_start_plan(&req), Err(crate::state::HubError::Conflict(reason)) if reason.contains(&prerequisite.key)));
+}
 
 #[test]
 fn spec_builder_resumes_repeatedly_in_its_planning_run_without_a_task() {
@@ -478,6 +501,7 @@ async fn launch_flow(host: bool) {
             priority: None,
             status: None,
             parent_id: None,
+            depends_on: Vec::new(),
         })
         .unwrap();
     set_status(&hub, &foreign.id, "review");

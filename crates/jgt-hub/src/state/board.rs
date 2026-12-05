@@ -73,6 +73,43 @@ fn replaces_github_pr_shortcut(old: &str, new: &str, branch: &str) -> bool {
         && old == format!("https://github.com/{repository}/pull/new/{branch}")
 }
 
+fn set_prerequisites(b: &Board, task: &Task, keys: &[String]) -> HubResult<()> {
+    let mut ids = std::collections::BTreeSet::new();
+    for key in keys {
+        let number = parse_task_key(key).ok_or_else(|| HubError::BadRequest(format!("invalid prerequisite key {key}")))?;
+        let prerequisite = b.task_by_key(&task.workspace, number)?
+            .ok_or_else(|| HubError::BadRequest(format!("prerequisite {key} is not on this Board")))?;
+        if prerequisite.archived && prerequisite.status != TaskStatus::Done {
+            return Err(HubError::BadRequest(format!("prerequisite {key} is archived before completion")));
+        }
+        if b.dependency_would_cycle(&task.id, &prerequisite.id)? {
+            return Err(HubError::Conflict(format!("prerequisite {key} would create a dependency cycle")));
+        }
+        ids.insert(prerequisite.id);
+    }
+    b.c.execute("DELETE FROM task_dependencies WHERE task_id = ?1", [&task.id])?;
+    for id in ids {
+        b.c.execute("INSERT INTO task_dependencies(task_id, prerequisite_id) VALUES (?1, ?2)", rusqlite::params![task.id, id])?;
+    }
+    Ok(())
+}
+
+fn ensure_prerequisites_done(task: &Task) -> HubResult<()> {
+    if task.blocked_by.is_empty() {
+        Ok(())
+    } else {
+        Err(HubError::Conflict(format!("{} is blocked by unfinished prerequisites: {}", task.key, task.blocked_by.join(", "))))
+    }
+}
+
+pub(super) fn ensure_task_can_run(task: &Task) -> HubResult<()> {
+    ensure_prerequisites_done(task)?;
+    if task.dependency_paused {
+        return Err(HubError::Conflict(format!("{} must reacquire a WIP slot before continuing", task.key)));
+    }
+    Ok(())
+}
+
 fn valid_repository_key(key: &str) -> bool {
     !key.is_empty()
         && key != "."
@@ -619,7 +656,10 @@ impl Hub {
                 status,
                 parent_id: parent.as_ref().map(|p| p.id.as_str()),
             })?;
-            let meta = json!({ "status": status, "parent_id": task.parent_id });
+            if !req.depends_on.is_empty() {
+                set_prerequisites(b, &task, &req.depends_on)?;
+            }
+            let meta = json!({ "status": status, "parent_id": task.parent_id, "depends_on": req.depends_on });
             changes.log(b, &task.id, TaskEventKind::Created, &actor, "", meta)?;
             Ok::<_, HubError>(task)
         })?;
@@ -648,7 +688,8 @@ impl Hub {
                 && req.pr_url.as_ref().is_some_and(|url| url.as_ref().is_some_and(|url| !url.trim().is_empty()))
                 && req.title.is_none() && req.description.is_none() && req.priority.is_none()
                 && req.details.is_none() && req.waiting.is_none() && req.run_id.is_none()
-                && req.worktree.is_none() && req.pipeline_status.is_none() && req.repository_prs.is_none();
+                && req.worktree.is_none() && req.pipeline_status.is_none() && req.repository_prs.is_none()
+                && req.depends_on.is_none() && req.dependency_paused.is_none();
             if !allowed { return Err(HubError::Forbidden("only the active task Git worker may register its PR link".into())); }
             let started = self.task_events(&task.id, None)?.into_iter().rev().find(|event|
                 matches!(event.kind, TaskEventKind::WorkerStarted | TaskEventKind::WorkerFinished)
@@ -680,6 +721,8 @@ impl Hub {
             && req.waiting.is_none()
             && req.run_id.is_none()
             && req.worktree.is_none()
+            && req.depends_on.is_none()
+            && req.dependency_paused.is_none()
         {
             return Err(HubError::BadRequest("nothing to change".into()));
         }
@@ -724,6 +767,7 @@ impl Hub {
             }
         }
 
+        let wip_limit = self.config().team.wip_limit(Path::new(&task.workspace));
         let mut changes = Changes::default();
         self.db.board(|b| {
             // Re-read inside the transaction, and write only the requested columns: a move,
@@ -751,6 +795,36 @@ impl Hub {
                         }
                     }
                 }
+            }
+            if req.depends_on.is_some() || req.dependency_paused.is_some() {
+                if task.archived {
+                    return Err(HubError::Conflict("archived tasks cannot change dependencies".into()));
+                }
+                if let Some(keys) = &req.depends_on {
+                    set_prerequisites(b, &task, keys)?;
+                    task = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
+                }
+                if req.dependency_paused == Some(true) && !task.dependency_paused {
+                    if task.status != TaskStatus::Working || task.blocked_by.is_empty() || task.current_worker.is_some() {
+                        return Err(HubError::Conflict("only a Working task blocked by a prerequisite and without an active worker can release its WIP slot".into()));
+                    }
+                    b.c.execute("INSERT INTO task_dependency_pauses(task_id) VALUES (?1)", [&task.id])?;
+                    task.dependency_paused = true;
+                } else if req.dependency_paused == Some(false) && task.dependency_paused {
+                    ensure_prerequisites_done(&task)?;
+                    let busy = b.count_in_progress(&task.workspace, &task.id)?;
+                    if busy >= i64::from(wip_limit) {
+                        return Err(HubError::Conflict(format!("WIP limit reached: {busy} task(s) in progress, the limit is {wip_limit}")));
+                    }
+                    b.c.execute("DELETE FROM task_dependency_pauses WHERE task_id = ?1", [&task.id])?;
+                    task.dependency_paused = false;
+                }
+                if req.depends_on.is_some() && !matches!(task.status, TaskStatus::Backlog | TaskStatus::OnQueue)
+                    && !task.dependency_paused {
+                    ensure_prerequisites_done(&task)?;
+                }
+                changes.log(b, &task.id, TaskEventKind::Edited, &actor, "Task dependencies updated",
+                    json!({ "depends_on": task.depends_on, "dependency_paused": task.dependency_paused }))?;
             }
             if req.waiting.is_some()
                 && actor != Actor::User
@@ -903,6 +977,9 @@ impl Hub {
         }
         let mut changes = Changes::default();
         self.db.board(|b| {
+            if !b.dependent_ids(&task.id)?.is_empty() {
+                return Err(HubError::Conflict("remove this prerequisite from its dependent tasks before deleting it".into()));
+            }
             // Subtasks and follow-ups lose their link (ON DELETE SET NULL): publish them too.
             for t in b.tasks(&task.workspace, true)? {
                 if t.parent_id.as_deref() == Some(task.id.as_str()) {
@@ -1301,6 +1378,12 @@ impl Hub {
             let mut task = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
             let from = task.status;
             from_status = from;
+            if req.to != from && !matches!(req.to, TaskStatus::Backlog | TaskStatus::OnQueue) {
+                ensure_task_can_run(&task)?;
+            }
+            if task.dependency_paused && req.to != from {
+                return Err(HubError::Conflict("resume the paused task before moving it".into()));
+            }
             if let Some((observed_task, binding, head)) = &ci_failure {
                 if task != *observed_task || from != TaskStatus::ToMerge || b.task_merge_binding(&task.id)?.as_ref() != Some(binding)
                     || task_worktree_head(&task) != Some((binding.branch.clone(), head.clone()))
@@ -1500,6 +1583,11 @@ impl Hub {
             }
             b.save(&task)?;
             b.place(&task.id, &task.workspace, to, req.position)?;
+            if (from == TaskStatus::Done) != (to == TaskStatus::Done) {
+                for id in b.dependent_ids(&task.id)? {
+                    changes.task(&id);
+                }
+            }
             if team_type == TeamType::Independent {
                 if to == TaskStatus::ToMerge {
                     b.clear_task_merge_binding(&task.id)?;
@@ -1776,12 +1864,12 @@ impl Hub {
         let tasks = self.tasks(workspace, false)?;
         let on_queue: Vec<&Task> = tasks
             .iter()
-            .filter(|t| t.status == TaskStatus::OnQueue)
+            .filter(|t| (t.status == TaskStatus::OnQueue || t.dependency_paused) && t.blocked_by.is_empty())
             .collect();
         if on_queue.is_empty() {
             return Ok(());
         }
-        let in_progress = tasks.iter().filter(|t| t.status.in_progress()).count();
+        let in_progress = tasks.iter().filter(|t| t.status.in_progress() && !t.dependency_paused).count();
         let wip_limit = self.config().team.wip_limit(Path::new(workspace));
         if in_progress >= usize::from(wip_limit) {
             return Ok(());
@@ -1818,10 +1906,14 @@ impl Hub {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let text = format!(
-            "[jg-team-dev] {} task(s) are on the queue: {keys_str}. Take the next one (task_list status=on_queue).",
-            on_queue.len()
-        );
+        let text = if on_queue.iter().any(|task| task.dependency_paused) {
+            format!("[jg-team-dev] Tasks ready to start or resume: {keys_str}. A paused Working task must reacquire a WIP slot before dispatch.")
+        } else {
+            format!(
+                "[jg-team-dev] {} task(s) are on the queue: {keys_str}. Take the next one (task_list status=on_queue).",
+                on_queue.len()
+            )
+        };
         let meta = json!({ "relay_from": null, "task_id": first_task.id });
         let message = self.db.insert_message(
             &session.id,
@@ -2067,6 +2159,7 @@ impl Hub {
                 let worker = self.check_worker(&test.worker, TEST_ROLES, &actor)?;
                 self.db.board(|b| {
                     let mut task = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
+                    ensure_task_can_run(&task)?;
                     if task.status != TaskStatus::Testing {
                         return Err(HubError::Conflict(format!(
                             "{} is in {}: test results go to a task in Testing",
@@ -2125,6 +2218,7 @@ impl Hub {
                     || self.config().team.team_type_in(&self.data_dir, Path::new(&task.workspace)) == TeamType::Independent;
                 self.db.board(|b| {
                     let mut task = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
+                    ensure_task_can_run(&task)?;
                     if task.status != TaskStatus::Review {
                         return Err(HubError::Conflict(format!(
                             "{} is in {}: reviews go to a task in Review",
@@ -2279,6 +2373,8 @@ impl Hub {
                         .as_ref()
                         .is_some_and(|r| r.decision == ReviewDecision::Changes);
                 t.current_worker.is_none()
+                    && t.blocked_by.is_empty()
+                    && !t.dependency_paused
                     && t.waiting.is_none()
                     && !t.archived
                     && !waiting_for_user

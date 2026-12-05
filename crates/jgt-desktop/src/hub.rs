@@ -202,6 +202,7 @@ pub async fn create_task(workspace: String, title: String, status: TaskStatus) -
         priority: None,
         status: Some(status),
         parent_id: None,
+        depends_on: Vec::new(),
     };
     client().post("/v1/tasks", &req).await.map_err(|e| e.to_string())
 }

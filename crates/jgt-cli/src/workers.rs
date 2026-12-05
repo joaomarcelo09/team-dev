@@ -376,6 +376,10 @@ async fn prepare_worker_start(
         ),
         None => None,
     };
+    if let Some(task) = &task {
+        anyhow::ensure!(task.blocked_by.is_empty(), "{} is blocked by {}", task.key, task.blocked_by.join(", "));
+        anyhow::ensure!(!task.dependency_paused, "{} must reacquire a WIP slot before continuing", task.key);
+    }
     if args.skill == "coder" {
         let all: SessionsResponse = client
             .get("/v1/sessions")
