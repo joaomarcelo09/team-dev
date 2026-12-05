@@ -5,6 +5,8 @@ use std::{fs, io::{self, Write}, os::fd::AsRawFd, os::unix::fs::{DirBuilderExt, 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CoderResume {
     pub worker: String,
+    #[serde(default = "default_role")]
+    pub role: String,
     pub coordinator: String,
     pub task: String,
     pub project: PathBuf,
@@ -17,15 +19,22 @@ pub struct CoderResume {
     pub resumable: bool,
 }
 
+fn default_role() -> String { "coder".into() }
+
 impl CoderResume {
     /// Check the host-owned record against the live task and worker, never a sandbox's claims.
     pub fn matches(&self, parent: &crate::Session, worker: &crate::Session, task: &crate::Task, project: &Path, worktree: &Path, run: &Path) -> bool {
-        self.resumable && self.worker == worker.external_id && self.coordinator == parent.id
+        self.resumable && self.worker == worker.external_id && worker.role.as_deref() == Some(self.role.as_str()) && self.coordinator == parent.id
             && self.task == task.id && self.project == project && self.worktree == worktree
             && self.run == run && self.round == task.snapshot_round()
-            && task.workspace == project.to_string_lossy() && task.status == crate::TaskStatus::Working
+            && task.workspace == project.to_string_lossy()
+            && match worker.role.as_deref() {
+                Some("coder") => task.status == crate::TaskStatus::Working,
+                Some("git-coder") => matches!(task.status, crate::TaskStatus::Review | crate::TaskStatus::ToCommit | crate::TaskStatus::ToPush | crate::TaskStatus::ToOpenPr | crate::TaskStatus::ToMerge),
+                _ => false,
+            }
             && !task.archived && task.run_id.as_deref() == run.file_name().and_then(|s| s.to_str())
-            && worker.role.as_deref() == Some("coder") && worker.parent_id.as_deref() == Some(&parent.id)
+            && worker.parent_id.as_deref() == Some(&parent.id)
             && worker.harness == crate::Harness::Codex && !worker.status.is_connected()
             && worker.status != crate::SessionStatus::Ended
             && worker.cwd.as_deref() == worktree.to_str()
@@ -66,7 +75,7 @@ pub fn save(data: &Path, value: &CoderResume) -> io::Result<()> {
 fn validate(value: &CoderResume) -> io::Result<()> {
     key(&value.worker)?; key(&value.thread)?; key(&value.coordinator)?; key(&value.task)?;
     let clean = |path: &Path| path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir));
-    if !clean(&value.project) || !clean(&value.worktree) || !clean(&value.run)
+    if !matches!(value.role.as_str(), "coder" | "git-coder") || !clean(&value.project) || !clean(&value.worktree) || !clean(&value.run)
         || !value.worktree.starts_with(&value.project) || !value.run.starts_with(value.project.join(".team/runs")) || value.round < 1 { return Err(invalid()); }
     Ok(())
 }
@@ -120,7 +129,7 @@ mod tests {
         let worker = session("worker", "coder", Some("parent"));
         let mut task = Task::new("/project", 1, "test", TaskStatus::Working);
         task.run_id = Some("run".into());
-        let record = CoderResume { worker:"worker".into(), coordinator:"parent".into(), task:task.id.clone(),
+        let record = CoderResume { worker:"worker".into(), role:"coder".into(), coordinator:"parent".into(), task:task.id.clone(),
             project:"/project".into(), worktree:"/project/.team/worktrees/jgt-1".into(),
             run:"/project/.team/runs/run".into(), round:1, thread:"thread".into(), model:"m".into(),
             effort:"low".into(), resumable:true };
@@ -135,5 +144,14 @@ mod tests {
         let mut completed = record.clone(); completed.resumable = false;
         assert!(!matches(&completed, &task));
         assert!(!record.matches(&parent, &worker, &task, &record.project, Path::new("/project/other"), &record.run));
+
+        let git_worker = session("worker", "git-coder", Some("parent"));
+        let mut git_record = record.clone(); git_record.role = "git-coder".into();
+        task.status = TaskStatus::ToMerge;
+        assert!(!record.matches(&parent, &git_worker, &task, &record.project, &record.worktree, &record.run));
+        assert!(git_record.matches(&parent, &git_worker, &task, &record.project, &record.worktree, &record.run));
+        assert!(!record.matches(&parent, &worker, &task, &record.project, &record.worktree, &record.run));
+        task.status = TaskStatus::Done;
+        assert!(!git_record.matches(&parent, &git_worker, &task, &record.project, &record.worktree, &record.run));
     }
 }

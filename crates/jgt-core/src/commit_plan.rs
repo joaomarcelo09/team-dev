@@ -179,6 +179,12 @@ pub fn commit_plan(dir: &Path, key: &str) -> Result<CommitPlan> {
     read_commit_plan(dir, key, true)
 }
 
+/// Read a complete saved plan for an executor resuming a possibly committed prefix.
+/// Callers must validate that prefix's trees and sole parents before appending any commit.
+pub fn resumable_plan(dir: &Path, key: &str) -> Result<CommitPlan> {
+    read_commit_plan(dir, key, false)
+}
+
 fn read_commit_plan(dir: &Path, key: &str, require_base_head: bool) -> Result<CommitPlan> {
     let epoch = epochs(dir, key)?.last().copied().ok_or_else(|| {
         anyhow::anyhow!(

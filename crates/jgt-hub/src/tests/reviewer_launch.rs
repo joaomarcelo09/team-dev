@@ -114,6 +114,14 @@ async fn git_worker_pipeline_uses_launched_external_identity() {
     assert_ne!(worker.id, worker.external_id);
     let event = TaskEventRequest { actor: ActorRequest::Session { session: parent.id.clone() }, kind: TaskEventKind::WorkerStarted, body: "started".into(), meta: serde_json::json!({"worker": req.session_id, "skill": "git-coder"}) };
     hub.add_task_event(&task.id, None, &event).unwrap();
+    set_status(&hub, &task.id, "to_merge");
+    let mut pr = PatchTaskRequest::new(ActorRequest::Session { session: worker.id.clone() });
+    pr.pr_url = Some(Some("https://github.com/example/repo/pull/1".into()));
+    let updated: Task = client.patch(&format!("/v1/tasks/{}", task.id), &pr).await.unwrap();
+    assert_eq!(updated.pr_url.as_deref(), Some("https://github.com/example/repo/pull/1"));
+    let mut forged_pr = pr.clone();
+    forged_pr.actor = ActorRequest::Session { session: parent.id.clone() };
+    assert!(client.patch::<_, Task>(&format!("/v1/tasks/{}", task.id), &forged_pr).await.is_err());
     let path = format!("/v1/tasks/{}/pipeline?session={}", task.id, worker.id);
     let result: jgt_core::api::TaskPipelineResponse = client.get(&path).await.unwrap();
     assert!(matches!(result, jgt_core::api::TaskPipelineResponse::Blocked { .. }));
@@ -241,7 +249,7 @@ fn sandbox_coder_continuation_reuses_identity_and_rejects_duplicate_launches() {
     registration.parent = Some(parent.id.clone()); registration.harness = Harness::Codex;
     let worker = hub.register(&registration).unwrap();
     hub.end(&worker.id, &EndRequest { reason: "finished".into(), gone: false }).unwrap();
-    let record = jgt_core::coder_resume::CoderResume { worker:worker.external_id.clone(), coordinator:parent.id.clone(), task:task.id.clone(),
+    let record = jgt_core::coder_resume::CoderResume { worker:worker.external_id.clone(), role:"coder".into(), coordinator:parent.id.clone(), task:task.id.clone(),
         project:project.clone(), worktree:worktree.clone(), run:project.join(".team/runs/check"), round:1,
         thread:"original-thread".into(), model:"model".into(), effort:"low".into(), resumable:true };
     jgt_core::coder_resume::save(&fixture.data, &record).unwrap();
@@ -262,6 +270,48 @@ fn sandbox_coder_continuation_reuses_identity_and_rejects_duplicate_launches() {
     let resumed = hub.register(&registration).unwrap();
     assert_eq!(resumed.id, worker.id);
 }
+
+#[test]
+fn sandbox_git_coder_continuation_reuses_identity_and_rejects_duplicate_launches() {
+    let fixture = Fixture::new();
+    let hub = fixture.open();
+    let project = fixture.project.canonicalize().unwrap();
+    let worktree = project.join(".team/worktrees/jgt-1");
+    fs::create_dir_all(&worktree).unwrap();
+    let token = coordinator_token(&fixture.data, &project);
+    let parent = hub.register(&register_req("resume-parent", &project, Some("coordinator"), Some(token.clone()))).unwrap();
+    let task = hub.create_task(&CreateTaskRequest { actor: ActorRequest::User, workspace: project.to_string_lossy().into_owned(),
+        title: "fixture".into(), description: String::new(), priority: None, status: None, parent_id: None }).unwrap();
+    hub.db.board::<_, rusqlite::Error>(|b| b.c.execute("UPDATE tasks SET status='to_merge', run_id='check' WHERE id=?1", [&task.id])).unwrap();
+    let (grant, launch) = sandbox_token::issue_launch(&fixture.data, &project, Some("git-coder"), Some(&parent.id), Some("resume-worker"), false).unwrap();
+    hub.db.board(|b| b.reserve_worker(&launch, None, None)).unwrap();
+    let credential = sandbox_token::worker_credential(&fixture.data, &grant, Harness::Codex).unwrap();
+    let mut registration = register_req("resume-worker", &worktree, Some("git-coder"), Some(credential));
+    registration.parent = Some(parent.id.clone()); registration.harness = Harness::Codex;
+    let worker = hub.register(&registration).unwrap();
+    hub.end(&worker.id, &EndRequest { reason: "finished".into(), gone: false }).unwrap();
+    let record = jgt_core::coder_resume::CoderResume { worker:worker.external_id.clone(), role:"git-coder".into(), coordinator:parent.id.clone(), task:task.id.clone(),
+        project:project.clone(), worktree:worktree.clone(), run:project.join(".team/runs/check"), round:1,
+        thread:"original-thread".into(), model:"model".into(), effort:"low".into(), resumable:true };
+    jgt_core::coder_resume::save(&fixture.data, &record).unwrap();
+    let request = WorkerStartRequest { token, parent:parent.id.clone(), session_id:worker.external_id.clone(), resume_worker:Some(worker.id.clone()),
+        skill:"git-coder".into(), task:"fixture".into(), brief_file:".team/runs/check/brief".into(),
+        cwd:".team/worktrees/jgt-1".into(), run_dir:".team/runs/check".into(), worktree:Some("jgt-1".into()),
+        task_id:Some(task.id.clone()), review_round:None, model:None, effort:None };
+    let plan = hub.worker_start_plan(&request).unwrap();
+    assert!(plan.plan.args.windows(2).any(|args| args == ["--resume-thread", "original-thread"]));
+    let wrong = WorkerStartRequest { cwd:".".into(), ..request.clone() };
+    assert!(hub.worker_start_plan(&wrong).is_err());
+    hub.start_worker(&request).unwrap();
+    assert!(hub.start_worker(&request).is_err());
+    let grant = fs::read_dir(sandbox_token::dir(&fixture.data)).unwrap().flatten().filter_map(|e| e.file_name().into_string().ok())
+        .find(|name| sandbox_token::launch(&fixture.data, name).is_some_and(|l| l.external_id.as_deref() == Some("resume-worker") && l.resume && l.harness.is_none())).unwrap();
+    let token = sandbox_token::worker_credential(&fixture.data, &grant, Harness::Codex).unwrap();
+    registration.token = Some(token);
+    let resumed = hub.register(&registration).unwrap();
+    assert_eq!(resumed.id, worker.id);
+}
+
 
 #[tokio::test]
 async fn codex_coordinator_registers_and_reconnects_on_both_listeners() {

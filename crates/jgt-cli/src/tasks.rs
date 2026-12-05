@@ -33,6 +33,8 @@ pub enum TaskCommand {
     },
     /// Show a task.
     Show { task: String },
+    /// Register the current Git worker's pull request for the task.
+    RegisterPr { task: String, url: String },
     /// Observe the task pull request CI status.
     Pipeline {
         task: String,
@@ -190,7 +192,7 @@ pub(crate) fn render_move_cli(r: &MoveResponse, actor: &ActorRequest) -> String 
 /// Who the CLI acts as, and in which workspace.
 pub(crate) struct Board {
     pub(crate) client: HubClient,
-    actor: ActorRequest,
+    pub(crate) actor: ActorRequest,
     pub(crate) workspace: String,
 }
 
@@ -339,6 +341,22 @@ fn pipeline_output(workspace: &std::path::Path, task: &Task, result: TaskPipelin
 pub async fn command(args: TaskArgs) -> Result<()> {
     let cx = Board::new(args.workspace).await?;
     match args.command {
+        TaskCommand::RegisterPr { task, url } => {
+            if !matches!(cx.actor, ActorRequest::Session { .. }) {
+                bail!("an active task Git worker or Coordinator session is required");
+            }
+            let mut req = PatchTaskRequest::new(cx.actor.clone());
+            req.pr_url = Some(Some(url.clone()));
+            let updated: Task = cx.client.patch(&cx.path(&task, ""), &req).await?;
+            if updated.pr_url.as_deref() != Some(url.as_str()) {
+                bail!("the Board did not return the registered PR URL");
+            }
+            let readback: Task = cx.client.get(&cx.path(&task, "")).await?;
+            if readback.id != updated.id || readback.pr_url.as_deref() != Some(url.as_str()) {
+                bail!("the Board PR readback does not match");
+            }
+            println!("Registered and read back {} for {}.", url, readback.key);
+        }
         TaskCommand::Pipeline { task, wait, interval_seconds, timeout_seconds } => {
             let session = match &cx.actor {
                 ActorRequest::Session { session } => session,

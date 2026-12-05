@@ -114,7 +114,12 @@ with the task worktree, actual task branch, completed review round and decision,
 snapshot plan, commit authorization evidence, and an explicit commit-only instruction. The task
 branch must match the bound branch returned by the boundary lookup; if it does not, stop and
 resolve the mismatch before dispatch. Require the git-coder to report the full commit ID, task
-branch and verified snapshot tree. Do not move the card to a Git column for this action.
+branch and verified snapshot tree. The worker must use `jg-team-dev commit-boundary --task JGT-n
+--worktree "<task repository worktree>" --subjects-file "<subjects-file>"`, with one scoped subject
+per changed saved round. When commit policy is OFF, pass `--authorized` only for the explicit
+commit authorization in the brief. The command handles fresh plans, partially committed retries
+and completed plans; do not use `git-flow` or pre-commit `--verify-commits` to select the path.
+Do not move the card to a Git column for this action.
 
 For a single repository, persist `task_update review_boundary={"task_id":"<id>","cycle":<cycle>,"round":<review round>,"branch":"<branch>","commit_id":"<full commit ID>"}`. For a multi-repository task, require a verified commit and tree for every repository and persist one record with `repositories` mapping each repository folder name to its full commit ID (omit `commit_id`). Include unchanged repositories and preserve distinct entries even when IDs are equal.
 Read it back with `task_get` and `boundary_round=<review round>` and verify every field and repository. A missing, conflicting, wrong or stale record, failed commit, changed worktree, or mismatched branch stops the workflow with an actionable error.
@@ -130,9 +135,9 @@ work and the worktree still matches it, tell the git-coder the exact recorded bo
 commit step is already complete. It must verify the branch, commit and tree before skipping that
 step; it may perform only subsequent authorized steps. If there are later verified fix rounds, the
 matching boundary starts a new epoch and those rounds still need their own commits. For a retry
-after commits already exist, instruct the Git-coder to run `jg-team-dev snapshot --task JGT-n
---worktree "<worktree>" --verify-commits` and verify the branch and review boundaries; never rerun
-`--plan` against the advanced HEAD or create duplicate commits.
+after commits already exist or a command was interrupted, instruct the Git-coder to rerun
+`jg-team-dev commit-boundary` with the same subjects file. It validates the committed prefix and
+reuses verified receipts; never rerun `--plan` against the advanced HEAD or create duplicate commits.
 
 Otherwise the git-coder reads
 `jg-team-dev snapshot --task JGT-n --plan`. It must show a base commit and every verified round in
@@ -161,7 +166,15 @@ check the actual live policy and tools.
      `push`, `open_pr`, `merge_pr`) and the task's branch name in `branch`. Run the returned
      `git_steps` immediately, in that order, with the `git-coder`, and pass it that `branch` (ON
      steps announced in chat, as in *Git and pull requests*).
-     If open PR returns `PR_LINK_REQUIRED`, handle the shared handoff below before generic blocked
+     Dispatch one Git-coder for all currently authorized commit, push, open-PR, pipeline and merge
+     steps. Include the current merge policy or explicit approval in the brief. The Git-coder
+     registers the PR with `jg-team-dev task register-pr` and verifies its Board readback before
+     observing the pipeline; keep that worker running for the authorized merge. If its bounded
+     wait ends pending or times out, resume the same Codex Git-coder with
+     `jg-team-dev worker git-coder --resume <worker-session> --task-id JGT-n --task "Continue Git flow" --brief-file <brief>`;
+     recheck the policy and pipeline gates before merging. Do not start a second Git-coder merely
+     to register or wait for the PR.
+     If an older worker returns `PR_LINK_REQUIRED`, handle the shared handoff below before generic blocked
      handling. If merge is OFF and not yet approved, finish the authorized open-PR step and leave
      the card at To merge; do not treat open-PR authorization as merge approval. Resume the handoff
      when merge is authorized. A card routed to Done by default-team auto-routing is not proof that

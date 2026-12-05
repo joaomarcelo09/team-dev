@@ -3618,6 +3618,33 @@ mod board {
     }
 
     #[test]
+    fn active_task_git_worker_can_register_only_its_own_pr() {
+        let t = team();
+        let task = t.working("register PR");
+        t.user_move(&task, ToMerge);
+        let other_task = t.working("another task");
+        t.user_move(&other_task, ToMerge);
+        let git_worker = session(&t.hub, "pr-worker", "git-coder", WS, Some(&t.coord.id));
+        let mut request = PatchTaskRequest::new(as_session(&git_worker));
+        request.pr_url = Some(Some("https://github.com/example/repo/pull/1".into()));
+        forbidden(t.hub.patch_task(&task.id, None, &request));
+        t.hub.add_task_event(&task.id, None, &TaskEventRequest {
+            actor: t.coordinator(), kind: TaskEventKind::WorkerStarted, body: String::new(),
+            meta: serde_json::json!({ "worker": git_worker.external_id, "skill": "git-coder" }),
+        }).unwrap();
+        forbidden(t.hub.patch_task(&other_task.id, None, &request));
+        let updated = t.hub.patch_task(&task.id, None, &request).unwrap();
+        assert_eq!(updated.pr_url.as_deref(), Some("https://github.com/example/repo/pull/1"));
+        request.details = Some("not allowed".into());
+        forbidden(t.hub.patch_task(&task.id, None, &request));
+        request.details = None;
+        request.pr_url = Some(Some("https://github.com/example/repo/pull/2".into()));
+        assert!(t.hub.patch_task(&task.id, None, &request).is_err());
+        request.pr_url = Some(None);
+        forbidden(t.hub.patch_task(&task.id, None, &request));
+    }
+
+    #[test]
     fn only_the_workspace_coordinator_acts_as_coordinator() {
         let t = team();
         let elsewhere = session(

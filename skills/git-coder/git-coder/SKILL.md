@@ -52,147 +52,80 @@ Coders leave their work uncommitted in `.team/worktrees/<key>` on branch `jgt/<k
 `git symbolic-ref --short refs/remotes/origin/HEAD`), never assume `main`. Always quote the branch
 in every command (`"<branch>"`).
 
-Before choosing the plan path, call `jg-team-dev git-flow` with JSON on stdin containing
-`stage: "plan"`, `committed` (true, false, or null when unknown), and `verified` (true only
-when the committed chain verification succeeded). Follow `resolve_plan_state`, `plan_commits`,
-`verify_commits`, or `continue_after_commits` as directed. After `verify_commits`, stop on
-failure; on success call again with `verified: true`. These observations do not replace snapshot
-verification, review, policy or authorization gates.
+Use the deterministic executor for every saved snapshot plan, including fresh commits, partial
+retries and already committed plans. After the Coordinator confirms the review, Git authorization
+and applicable local test gates, inspect the round numbers with
+`jg-team-dev snapshot --task JGT-n --worktree "<worktree>" --plan` for a fresh plan. On a retry,
+reuse the subjects file and invoke the executor directly; it recognizes an already committed prefix.
+Do not run `--verify-commits` before a commit exists, and do not call `git-flow` to choose this path.
 
-When the brief identifies a completed commit or a retry after commits were made, run
-`jg-team-dev snapshot --task JGT-n --worktree "<worktree>" --verify-commits` first. It verifies
-the complete committed round chain, each tree and parent, and the current worktree. Match its
-output to the task branch, review boundaries and brief. If every planned commit is verified, treat
-the commit step as complete and run only later authorized steps; do not run `--plan` again after
-the commits. Skip the pre-commit planning and commit procedure below and continue with the later
-authorized push, PR, pipeline or merge steps. If verification fails, stop with `blocked`; do not make duplicate commits. For a fresh
-uncommitted plan, run `--plan` instead. If the brief cannot establish which state applies, stop and
-resolve the state from the task boundary and branch history; never interpret failed verification as
-permission to commit.
-
-For an uncommitted plan with snapshot boundaries, only you create its separate numbered commits.
-After the Coordinator confirms the review and Git-policy gates, and the local test gate in team mode, or provides the boundary
-commit-only authorization above, run
-`jg-team-dev snapshot --task JGT-n --worktree "<worktree>" --plan`. The output gives the existing
-branch `base_commit` and one ordered tree per round. Stop with `blocked` if the plan is incomplete,
-the worktree changed since its last boundary, the branch `HEAD` differs from `base_commit`, or any
-round boundary is missing or ambiguous. A successful `--plan` already verifies the complete
-worktree, including untracked files, against the last boundary with a temporary index. Do not use
-`git write-tree` on the ordinary index as a worktree check: it omits unstaged changes. Never fold
-those changes into one commit. Check `git -C <worktree> ls-files --others --exclude-standard -- .team`
-is also empty; the ignore probe checks the rule without creating a `.team` directory.
-
-For a multi-repository task, `<worktree>` in that command is the container. The brief must name
-every child repository worktree path and its task branch. Match each `Repository: <name>` plan
-to exactly one named child path; stop with `blocked` if a path, branch or plan is missing or the
-mapping is ambiguous, including if the command fails after printing only some plans. A plan with
-no round rows is unchanged: skip its commit, push and PR. For each changed repository, apply only
-its own plan in its matching child worktree, preserving one separate commit per changed round on
-that repository's task branch. Run the authorized commit, push and open-PR steps once per changed
-repository, with the commit step creating all its planned round commits. Use the child path as
-`<worktree>` in every Git command and run `gh` from that child; never run Git in the container.
-Apply the branch, default-branch, hook, secret and tree checks below independently to each child.
-
-For an uncommitted plan, before the first commit, confirm the worktree is on the task branch and `HEAD` equals the plan's
-`base_commit`; that commit may already have task history and remains the parent. Record the full
-task branch ref and the expected parent, initially `base_commit`. For each plan row, create a fresh
-temporary detached worktree at the expected parent and materialize the row's full tree there.
-Ensure `GIT_INDEX_FILE` is unset so the temporary worktree uses its own index.
-The tree includes all earlier rounds, so each successive commit contains only the next round's
-delta. Perform the usual staged-file and secret checks in that temporary worktree, then use an
-ordinary commit with a scoped semantic subject. For initial work, choose the type and scope from
-the change (for example, `feat(auth): add sign-in`). For a review-fix or CI-fix round, include its
-number and concise description (for example, `fix(pipeline): round 2 - handle failed checks`).
-For independent teams, run `jg-team-dev git-policy` before any commit and read the independent Git
-author JSON from its output. If it reports a missing or invalid identity, stop with `blocked` and
-tell the user to set `name` and `email` in `[independent_git_author]` in the host
-`~/.config/jg-team-dev/config.toml`. Never fall back to Git's ambient identity. Use the configured
-name and email as the author for every initial, review-boundary, review-fix and CI-fix commit,
-including every row and repository. Pass them as separate shell-quoted arguments, not shell code.
-For each independent commit, use `git -c user.name="<name>" -c user.email="<email>" commit
---author="<name> <<email>>" -m "<subject>" -m "Co-authored-by: JG Factory <jgfactory@factory.com>"`.
-The second paragraph must be the final trailer paragraph. After hooks run, verify the author name
-and email and use `git interpret-trailers --parse` on the commit message to verify exactly one
-`Co-authored-by: JG Factory <jgfactory@factory.com>` trailer before advancing the branch; stop with
-`blocked` on any mismatch. Apply the same checks to ordinary commits before proceeding. Default
-teams retain Git's usual identity and do not add attribution.
-
-Run these steps for each row, stopping on any failed command or check. The example commit is for
-default teams; independent teams must replace it with the author and trailer command above:
+Write a JSON object to a subjects file outside the task worktree, with one entry per changed plan
+round, for example `{"1":"feat(auth): add sign-in","2":"fix(auth): round 2 - handle expired sessions"}`.
+Choose a meaningful type and scope from the actual change. For every initial, review-boundary,
+review-fix and CI-fix commit, use the subject `type(scope): description`; fix subjects use
+`<type>(<scope>): round <number> - <description>`, for example
+`fix(pipeline): round 2 - handle failed checks`.
+Run:
 
 ```sh
-tmp=$(mktemp -d)
-git -C "<worktree>" worktree add --detach "$tmp/round" "<expected-parent>"
-git -C "$tmp/round" read-tree --reset -u "<tree>"
-git -C "$tmp/round" diff --cached --name-only
-# Perform the staged-file and secret checks here before committing.
-git -C "$tmp/round" commit -m "<type>(<scope>): round <number> - <description>"
+jg-team-dev commit-boundary --task JGT-n --worktree "<worktree>" --subjects-file "<subjects-file>"
 ```
 
-Hooks see the materialized round, not the coder's final worktree. Keep hooks enabled: do not use
-`git commit-tree`, `--no-verify`, or another hook bypass. After the commit, verify its tree with
-`git -C "$tmp/round" rev-parse 'HEAD^{tree}'` equals the row's `<tree>`, and its sole parent equals
-`<expected-parent>`. Also verify the original worktree is still on the task branch and that branch
-still points to `<expected-parent>`. Only then advance the task branch to the verified commit with
-`git -C "<worktree>" update-ref "<task-branch-ref>" "<verified-commit>" "<expected-parent>"`;
-the old-value check prevents overwriting a concurrent branch change. Record the commit and use it as
-the next expected parent. Remove the temporary worktree with `git -C "<worktree>" worktree remove
---force "$tmp/round"` and remove its temporary directory, including on failure.
+When commit policy is OFF, add `--authorized` only if the Coordinator brief explicitly authorizes
+the commit (user approval or returned gated `git_steps`). The flag attests that authorization;
+it does not grant push, PR or merge permission. Do not rename the bound branch during a boundary action.
+For a multi-repository task, run once per child repository worktree with its own subjects file;
+report every repository's returned head and tree, including an unchanged repository's existing head.
+An unchanged plan uses `{}` and creates no commit. Stop on any error and report completed work.
 
-If a hook changes the committed tree, a command or check fails, or the branch moved, stop with
-`blocked` and report it. Do not advance the branch to an invalid commit, rewrite or combine earlier
-round commits, or force-push. Before pushing, run `jg-team-dev snapshot --task JGT-n --worktree
-"<worktree>" --verify-commits`, and confirm the verified commits and task branch match the review
-boundaries and brief. Stop if any check fails. After all rows succeed, sync the original worktree's index without touching its files with
-`git -C "<worktree>" read-tree HEAD`. The ordinary task-branch checks and push steps below still
-apply.
+The command validates the active task Git-coder and Coordinator, completed review, applicable tests,
+configured task branch, saved plan and current worktree. It creates each exact round tree and parent
+using ordinary Git commits with hooks enabled in temporary detached worktrees. `GIT_INDEX_FILE`
+must be unset. Never bypass hooks with `commit-tree` or `--no-verify`. It checks staged paths and
+literal secrets, verifies tree, parent, subject, author and trailers, then advances the task branch
+with an old-value check. Durable commit receipts make retries reuse verified commits without
+rewriting history. It synchronizes the ordinary index while preserving worktree files.
+
+For independent teams, the executor obtains the configured author from the authenticated host
+Git policy and requires valid `name` and `email` under `[independent_git_author]` in the host
+`~/.config/jg-team-dev/config.toml`. Every commit includes exactly one final
+`Co-authored-by: JG Factory <jgfactory@factory.com>` trailer. Default teams keep Git's configured
+identity and have no attribution. Never add `Generated with` or model/tool attribution.
+
+The executor checks `.team` is ignored using
+`check-ignore -q --no-index -- .team/.jgt-ignore-probe`. Files already tracked under `.team` in the
+base remain unchanged; any planned addition or modification is blocked. Do not remove previously
+tracked files. Do not use `git write-tree` on the ordinary index to verify worktree contents.
+Before pushing, verify the complete chain with
+`jg-team-dev snapshot --task JGT-n --worktree "<worktree>" --verify-commits` and match its output
+to the brief and review boundaries. A failed verification blocks further Git steps.
 
 For push, open PR and merge PR, use the worktree's current branch (`git -C <worktree> branch --show-current`);
 if it differs from the branch in the brief, stop with `blocked` and say so. For independent teams,
 the hub binds the existing worktree branch before dispatch; keep that branch for every Git step.
 
-1. **Commit.** One branch per task, named in your brief (default `jgt/<key>`).
-   - For default teams, at the task's first commit, if the name differs from `jgt/<key>`, rename the worktree's
-     branch in place: `git -C <worktree> branch -m jgt/<key> "<branch>"`. The worktree folder does
-     not move. With the default name nothing is renamed.
-   - When renaming (the brief's branch differs from `jgt/<key>`), check if a branch with that name
-     already exists (locally or on the remote); if it does, stop with `blocked` and say so; never
-     overwrite or reuse it. Also block when the target equals the repository's default branch,
-     whatever its name (`main`, `master`, `trunk`, etc.). With the default `jgt/<key>` name the
-     branch already exists in the worktree and nothing is renamed.
-   - A task done in the main worktree: `git switch -c "<branch>"`, commit, then `git switch -` back.
-   - Before committing, check `.team` is ignored and nothing under it is tracked or staged
-     (`git -C <worktree> check-ignore -q --no-index -- .team/.jgt-ignore-probe` and `git -C <worktree> ls-files .team` empty); if
-     not, stop with `blocked` and say so.
-   - Commit only on that branch, after the checks in *Secrets and .env files*. For every initial,
-     review-boundary, review-fix and CI-fix commit, use the subject `type(scope): description`.
-     Choose a meaningful type and scope from the actual change, and write a clear description in
-     English. For each fix round, make exactly one commit whose subject
-     also names the round number and the fix. Commit messages and PR bodies hold only what changed and
-     why. Independent commits include the required JG Factory trailer above; default-team commits
-     have no attribution. Never add `Generated with` or other Claude/model/tool attribution.
-     PR titles and bodies contain no attribution.
+1. **Commit.** Use `jg-team-dev commit-boundary` as above for the saved plan, on the task's
+   bound branch. Match the returned head, tree, epoch and ordered commits to the brief. It accepts
+   unchanged `.team` files already tracked in the base, and blocks added or modified runtime files.
+   On failure, report the error and any already completed rounds. Retry with the same subjects
+   file after the blocker is resolved. Do not rename the branch, commit manually or combine rounds.
 2. **Push.** `git -C <worktree> push -u origin "<branch>"`: a plain push of the task branch only.
    If it is rejected, stop with `blocked` and report the output; never retry with force.
-   For an independent task with a recorded matching PR, run the independent pipeline gate after the push. If no PR link is recorded, use an authorized open-PR step to open or locate the matching PR and hand its URL to the Coordinator for registration; do not query the pipeline yet. If open-PR is not authorized, report the missing link and await that step.
+   For an independent task with a recorded matching PR, run the independent pipeline gate after the push. If no PR link is recorded, use an authorized open-PR step to open or locate the matching PR and register it on the Board before querying the pipeline. If open-PR is not authorized, report the missing link and await that step.
 3. **Open PR.** Write a title in the format `type(scope): description`, choosing a type and scope
    that represent the complete task. Write a body explaining the problem and resulting behavior,
    meaningful changes, validation and material limitations. Supply both explicitly: run
    `gh pr create --base <default> --head "<branch>" --title "<title>" --body-file "<body-file>"`
    from the worktree; do not use `--fill`.
-   Report the pull request URL. For both team modes, if the task has no recorded PR link, stop
-   with `blocked`, include the URL in `pullRequest`, and put `PR_LINK_REQUIRED` in the summary.
-   This is a routine handoff, with `pipeline.status=not_run`, not a failure. The Coordinator
-   handles registration and the merge authorization separately; an authorized open-PR step does
-   not authorize merge. Once the recorded link is read back, resume only the steps authorized in
-   the new brief. For independent teams, run the pipeline gate below after opening or updating
-   the PR, even when merge is not authorized. If the task binding is unavailable, report the
-   limitation and stop.
+   Verify the provider PR URL, task branch and reviewed head, then register and read it back with
+   `jg-team-dev task register-pr JGT-n "<PR URL>"`. If registration fails or the readback differs,
+   stop with `blocked` and report the error. The Board URL is display metadata and does not by
+   itself authorize merge. Run the pipeline gate after opening or updating the PR and after registration; continue within this same
+   session when the brief and current Git policy authorize merge. If merge is not authorized, stop
+   after reporting the PR and pipeline status. Never infer merge authorization from opening the PR.
 4. **Merge PR.** Only for a pull request that is open:
-   - For default teams, if the brief does not attest that the Coordinator completed the shared
-     handoff for this task, branch and PR, stop with `PR_LINK_REQUIRED` and the PR URL before
-     checking or merging it. The resumed brief must identify the recorded, read-back PR and the
-     handoff result; verify they still match before proceeding.
+   - Verify the PR was registered and read back for this task, branch and reviewed head. A
+     merge requires its own current ON policy switch or explicit user approval in the brief.
    - For independent teams, run the independent pipeline gate again immediately before merge.
      For default teams, retain `gh pr checks <n> --watch --fail-fast`; when the repository has no
      checks configured, go ahead. If a check fails, stop with `blocked` and name it.

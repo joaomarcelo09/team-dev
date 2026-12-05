@@ -31,7 +31,7 @@ use std::{
 pub struct WorkerArgs {
     /// coder, reviewer or git-coder.
     pub skill: String,
-    /// Continue this completed coder's existing conversation within the same task round.
+    /// Continue the same Codex coder or Git-coder conversation within the task round.
     #[arg(long)]
     pub resume: Option<String>,
     /// Short task title, shown as the worker's chat title (`<skill> · <task>`).
@@ -306,7 +306,7 @@ pub async fn start(args: WorkerArgs) -> Result<()> {
         );
     }
     if args.resume.is_some() {
-        anyhow::ensure!(args.skill == "coder" && args.task_id.is_some(), "--resume requires a coder and --task-id");
+        anyhow::ensure!(matches!(args.skill.as_str(), "coder" | "git-coder") && args.task_id.is_some(), "--resume requires a coder or git-coder and --task-id");
         anyhow::ensure!(args.cwd.is_none() && args.worktree.is_none() && !args.main_worktree && args.run.is_none() && args.model.is_none() && args.effort.is_none(), "a resumed coder keeps its original worktree, run, model and effort");
     }
     let brief = read_brief(&args)?;
@@ -478,7 +478,7 @@ async fn prepare_worker_start(
     };
     let id = if let Some(worker_id) = &args.resume {
         let worker: Session = client.get(&format!("/v1/sessions/{worker_id}")).await?;
-        anyhow::ensure!(worker.role.as_deref() == Some("coder") && worker.parent_id.as_deref() == Some(&parent.id) && worker.harness == Harness::Codex && !worker.status.is_connected(), "the selected worker is not a finished Codex coder of this Coordinator");
+        anyhow::ensure!(worker.role.as_deref() == Some(args.skill.as_str()) && worker.parent_id.as_deref() == Some(&parent.id) && worker.harness == Harness::Codex && !worker.status.is_connected(), "the selected worker is not a finished Codex worker of this role and Coordinator");
         worker.external_id
     } else { new_uuid()? };
     Ok(PreparedWorker {
@@ -1304,7 +1304,7 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
             .await
             .ok(),
     };
-    if args.skill == "coder" && settings.harness == Harness::Codex {
+    if matches!(args.skill.as_str(), "coder" | "git-coder") && settings.harness == Harness::Codex {
         if let (Some(task_id), Some(thread)) = (&args.task_id, outcome.conversation.as_deref().or(args.resume_thread.as_deref())) {
             let saved = async {
                 let task: Task = client.get(&format!("/v1/tasks/{task_id}")).await?;
@@ -1312,9 +1312,11 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
                 let worktree = args.cwd.canonicalize()?;
                 let run = args.run_dir.canonicalize()?;
                 let independent = forced_project().is_some() || sandbox::is_independent(&args.cwd);
-                let completed = coder_completed(&result, independent);
+                let completed = if args.skill == "coder" { coder_completed(&result, independent) } else {
+                    final_json(&result).and_then(|v| v.get("status").and_then(Value::as_str).map(str::to_owned)).as_deref() == Some("completed")
+                };
                 let record = jgt_core::coder_resume::CoderResume {
-                    worker: args.session_id.clone(), coordinator: args.parent.clone(), task: task.id.clone(),
+                    worker: args.session_id.clone(), role: args.skill.clone(), coordinator: args.parent.clone(), task: task.id.clone(),
                     project, worktree, run, round: task.snapshot_round(), thread: thread.to_string(),
                     model: settings.model.clone(), effort: settings.effort.clone(), resumable: !completed,
                 };

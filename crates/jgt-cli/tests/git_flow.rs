@@ -121,9 +121,9 @@ fn default_route_and_git_coder_reach_the_shared_decisions() {
         let open_pr = guide.split("3. **Open PR.**").nth(1).unwrap()
             .split("4. **Merge PR.**").next().unwrap();
         let open_pr = open_pr.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(open_pr.contains("both team modes"));
-        assert!(open_pr.contains("PR_LINK_REQUIRED"));
-        assert!(open_pr.contains("does not authorize merge"));
+        assert!(open_pr.contains("task register-pr"));
+        assert!(open_pr.contains("readback"));
+        assert!(open_pr.contains("does not by itself authorize merge"));
         assert!(guide.contains("provider's merged PR head"));
     }
 }

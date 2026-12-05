@@ -187,7 +187,8 @@ impl Board<'_> {
         let task = self.task(&record.task)?.ok_or_else(denied)?;
         if !parent.status.is_connected() || !self.current_parent(Some(&parent.id), launch.project.to_str())?
             || !record.matches(&parent, &worker, &task, &launch.project, &record.worktree, &record.run)
-            || launch.external_id.as_deref() != Some(worker.external_id.as_str()) {
+            || launch.external_id.as_deref() != Some(worker.external_id.as_str())
+            || launch.role.as_deref() != worker.role.as_deref() {
             return Err(denied());
         }
         let old: String = self.c.query_row(

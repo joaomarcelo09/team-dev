@@ -611,7 +611,31 @@ impl Hub {
         req: &PatchTaskRequest,
     ) -> HubResult<Task> {
         let task = self.task(id, workspace)?;
-        let actor = self.writer(&req.actor, &task.workspace)?;
+        let actor = self.actor(&req.actor, &task.workspace)?;
+        let worker_pr_registration = if let Actor::Worker { session } = &actor {
+            let caller = self.session(session)?;
+            let parent = caller.parent_id.as_deref().ok_or_else(|| HubError::Forbidden("Git worker has no Coordinator".into()))?;
+            let allowed = caller.role.as_deref() == Some("git-coder")
+                && caller.status.is_connected()
+                && task.current_worker.as_deref() == Some(caller.external_id.as_str())
+                && matches!(task.status, TaskStatus::ToOpenPr | TaskStatus::ToMerge)
+                && !task.archived
+                && matches!(self.actor(&ActorRequest::Session { session: parent.into() }, &task.workspace), Ok(Actor::Coordinator { .. }))
+                && self.session(parent)?.status.is_connected()
+                && req.pr_url.as_ref().is_some_and(|url| url.as_ref().is_some_and(|url| !url.trim().is_empty()))
+                && req.title.is_none() && req.description.is_none() && req.priority.is_none()
+                && req.details.is_none() && req.waiting.is_none() && req.run_id.is_none()
+                && req.worktree.is_none() && req.pipeline_status.is_none() && req.repository_prs.is_none();
+            if !allowed { return Err(HubError::Forbidden("only the active task Git worker may register its PR link".into())); }
+            let started = self.task_events(&task.id, None)?.into_iter().rev().find(|event|
+                matches!(event.kind, TaskEventKind::WorkerStarted | TaskEventKind::WorkerFinished)
+                    && event.meta["worker"].as_str() == Some(caller.external_id.as_str()));
+            if !started.is_some_and(|event| event.kind == TaskEventKind::WorkerStarted
+                && matches!(event.actor, Actor::Coordinator { session } if session == parent)) {
+                return Err(HubError::Forbidden("Git worker launch does not match this task".into()));
+            }
+            true
+        } else { false };
         let user_fields =
             req.title.is_some() || req.description.is_some() || req.priority.is_some();
         let display_fields =
@@ -622,7 +646,7 @@ impl Hub {
                     .into(),
             ));
         }
-        if display_fields && !matches!(&actor, Actor::Coordinator { .. }) {
+        if display_fields && !worker_pr_registration && !matches!(&actor, Actor::Coordinator { .. }) {
             return Err(HubError::Forbidden(
                 "PR and pipeline display metadata belong to the Coordinator".into(),
             ));
@@ -681,7 +705,15 @@ impl Hub {
         self.db.board(|b| {
             // Re-read inside the transaction, and write only the requested columns: a move,
             // result or decision committed meanwhile keeps its rounds, results and flags.
+            let expected_worker = task.current_worker.clone();
             let mut task = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
+            if worker_pr_registration {
+                let new_url = req.pr_url.as_ref().and_then(|url| url.as_deref()).map(str::trim);
+                if task.archived || task.current_worker != expected_worker || !matches!(task.status, TaskStatus::ToOpenPr | TaskStatus::ToMerge)
+                    || task.pr_url.as_deref().is_some_and(|old| Some(old) != new_url) {
+                    return Err(HubError::Conflict("task PR registration changed; ask the Coordinator to review it".into()));
+                }
+            }
             if req.waiting.is_some()
                 && actor != Actor::User
                 && task

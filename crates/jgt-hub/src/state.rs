@@ -1470,11 +1470,11 @@ impl Hub {
             .ok_or_else(|| HubError::BadRequest("the run folder has no id".into()))?
             .to_string();
         let continuation = if let Some(worker_id) = &req.resume_worker {
-            if req.skill != "coder" || req.model.is_some() || req.effort.is_some() {
+            if !matches!(req.skill.as_str(), "coder" | "git-coder") || req.model.is_some() || req.effort.is_some() {
                 return Err(HubError::BadRequest("a continuation must keep the coder's original settings".into()));
             }
             let worker = self.session(worker_id)?;
-            if worker.external_id != req.session_id || worker.sandbox_project.as_deref() != project.to_str() {
+            if worker.external_id != req.session_id || worker.role.as_deref() != Some(req.skill.as_str()) || worker.sandbox_project.as_deref() != project.to_str() {
                 return Err(HubError::Forbidden("coder identity does not match this project".into()));
             }
             let task_id = req.task_id.as_deref().ok_or_else(|| HubError::BadRequest("a continuation requires its task".into()))?;

@@ -336,6 +336,16 @@ pub async fn agent(cmd: AgentCommand) -> Result<()> {
 }
 
 pub async fn git_policy() -> Result<()> {
+    let policy = current_git_policy(None).await?;
+    let (git, team_type, author) = (policy.git, policy.team_type, policy.author);
+    println!("{}", git_policy_text(&git, team_type));
+    if team_type == TeamType::Independent {
+        println!("{}", independent_author_text(&author));
+    }
+    Ok(())
+}
+
+pub(crate) async fn current_git_policy(project: Option<&std::path::Path>) -> Result<SandboxGitPolicyResponse> {
     let (git, team_type, author) = if in_team_sandbox() {
         let token = jgt_core::sandbox_token::from_env()
             .ok_or_else(|| anyhow::anyhow!("sandbox git policy authentication failed; check the sandbox token"))?;
@@ -344,16 +354,12 @@ pub async fn git_policy() -> Result<()> {
     } else {
         let config = Config::try_load_from(&jgt_core::paths::config_path())
             .context("host settings are missing or invalid; refusing to authorize git steps")?;
-        let folder = std::env::current_dir().context("reading the current folder")?;
+        let folder = project.map(std::path::Path::to_path_buf).unwrap_or(std::env::current_dir().context("reading the current folder")?);
         let team_type = config.team.try_team_type_in(&jgt_core::paths::data_dir(), &folder)
             .context("host team registry is unavailable; refusing to authorize git steps")?;
         (config.git.for_team(team_type), team_type, config.independent_git_author)
     };
-    println!("{}", git_policy_text(&git, team_type));
-    if team_type == TeamType::Independent {
-        println!("{}", independent_author_text(&author));
-    }
-    Ok(())
+    Ok(SandboxGitPolicyResponse { git, team_type, author })
 }
 
 fn independent_author_text(author: &GitAuthor) -> String {
