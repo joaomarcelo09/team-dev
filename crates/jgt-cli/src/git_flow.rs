@@ -16,6 +16,8 @@ enum Observation {
         recorded: bool,
         read_back_matches: Option<bool>,
         approved: bool,
+        #[serde(default)]
+        auto_merge_pr: bool,
     },
     Completion {
         independent: bool,
@@ -23,6 +25,8 @@ enum Observation {
         cleanup: Cleanup,
         hub_done: Option<bool>,
         approved: bool,
+        #[serde(default)]
+        auto_merge_pr: bool,
     },
 }
 
@@ -76,8 +80,9 @@ fn decide(observation: Observation) -> Action {
             recorded,
             read_back_matches,
             approved,
+            auto_merge_pr,
         } => {
-            if !independent && !approved {
+            if !independent && !approved && !auto_merge_pr {
                 return Action::RequestApproval;
             }
             if !link_required || !identity_matches || !url_present {
@@ -98,8 +103,9 @@ fn decide(observation: Observation) -> Action {
             cleanup,
             hub_done,
             approved,
+            auto_merge_pr,
         } => {
-            if !independent && !approved {
+            if !independent && !approved && !auto_merge_pr {
                 return Action::RequestApproval;
             }
             if !merge_confirmed || matches!(cleanup, Cleanup::Unsafe) {
@@ -148,6 +154,7 @@ mod tests {
                 recorded,
                 read_back_matches,
                 approved: false,
+                auto_merge_pr: false,
             };
         assert_eq!(decide(input(true, true, false, None)), Action::RegisterPr);
         assert_eq!(decide(input(true, true, true, None)), Action::ReadBackPr);
@@ -194,6 +201,7 @@ mod tests {
             cleanup,
             hub_done,
             approved: false,
+            auto_merge_pr: false,
         };
         assert_eq!(
             decide(input(false, Cleanup::SafeDeferred, None)),
@@ -231,6 +239,7 @@ mod tests {
             recorded: true,
             read_back_matches: Some(true),
             approved: false,
+            auto_merge_pr: false,
         };
         assert_eq!(decide(handoff), Action::RequestApproval);
         let completion = |approved, cleanup| Observation::Completion {
@@ -239,6 +248,7 @@ mod tests {
             cleanup,
             hub_done: Some(true),
             approved,
+            auto_merge_pr: false,
         };
         assert_eq!(
             decide(completion(false, Cleanup::Complete)),
