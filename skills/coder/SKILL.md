@@ -35,11 +35,9 @@ description: jg-team-dev coder worker. Implements exactly the scope in its brief
 - In a multi-repo worktree folder (`<repo>/` subfolders), edit only the repos the brief names and
   list them in `filesChanged` with the repo prefix (`api/src/x.rs`).
 - Determine the team mode using `jg-team-dev git-policy`. In an independent team, implement the
-  test coverage needed by the task and ensure the configured pipeline runs it; do not run tests
-  locally, even if an older brief asks for them. If pipeline configuration is missing or outside
-  the approved scope, report the concrete blocker rather than claiming CI will cover the tests. The
-  Git-coder runs the pipeline after the review and push. Report `tests.status` as `not_run`, with
-  a summary explaining that CI runs the tests. Do not claim tests passed. In team mode, run the
+  test coverage needed by the task but do not run tests locally, even if an older brief asks for
+  them. Do not monitor or diagnose the pipeline, require CI configuration, or block on pipeline
+  availability. The Git-coder handles the pipeline after review and push. In team mode, run the
   build and tests covering the change and report their real result as `pass` or `fail`; use
   `not_run` only with a reason. Never hide failed checks.
 - Work through the full task and its acceptance criteria, including coordinated changes across
@@ -93,6 +91,8 @@ description: jg-team-dev coder worker. Implements exactly the scope in its brief
 - Keep the final reply short: no text before the JSON except at most 2 short sentences, and a
   `summary` of at most 2 sentences. List only the files changed, the test commands and totals, and
   real problems; no retelling of the work, no step-by-step history.
+- The `tests` field below is required in team mode and optional in independent mode. If supplied,
+  report its actual status and do not claim tests passed when they were not run.
 
 ```json
 { "status": "completed" | "blocked" | "complexity_discovered" | "failed", "summary": string, "filesChanged": string[], "commandsRun": string[], "tests": { "status": "pass" | "fail" | "not_run", "commands": string[], "summary": string, "failures": string[] }, "selfValidation": string[], "knownIssues": string[], "complexitySignals": string[] }

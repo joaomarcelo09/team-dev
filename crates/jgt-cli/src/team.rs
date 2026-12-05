@@ -1766,6 +1766,8 @@ mod tests {
         assert_eq!(meta["name"], PLUGIN_NAME);
         let skill = std::fs::read_to_string(dir.join("skills/coordinator/SKILL.md")).unwrap();
         assert!(skill.starts_with("---\nname: coordinator\n"));
+        assert_eq!(skill, include_str!("../../../skills/coordinator/SKILL.md"));
+        assert!(skill.contains("a completed result need not include a `tests` field"));
         // Every worker skill is bundled, the git-coder included: the plugin is what its harness
         // reads, and OpenCode's agent files come from these.
         for skill in jgt_core::team::WORKER_SKILLS {
@@ -1780,6 +1782,8 @@ mod tests {
         let coder = std::fs::read_to_string(dir.join("skills/coder/SKILL.md")).unwrap();
         assert_eq!(coder, include_str!("../../../skills/coder/SKILL.md"));
         assert!(coder.contains("Do not add comments to code."));
+        assert!(coder.contains("required in team mode and optional in independent mode"));
+        assert!(!coder.contains("ensure the configured pipeline runs it"));
         // Every file a skill reads on demand is written next to its SKILL.md.
         for (skill, file, _) in SKILL_EXTRAS {
             let path = dir.join("skills").join(*skill).join(*file);
