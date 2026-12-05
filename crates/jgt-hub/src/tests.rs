@@ -1480,8 +1480,15 @@ fn final_reply_is_mirrored_only_for_turns_started_from_the_app() {
     hub.send_from_user(&s.id, "another").unwrap();
     hub.take(&s.id).unwrap();
     say(&hub, &s.id, MessageKind::Text, "answered with chat_send");
-    hub.set_state(&s.id, &idle("same answer again")).unwrap();
+    hub.set_state(&s.id, &idle("answered with chat_send")).unwrap();
     assert_eq!(replies(&hub), 1);
+
+    // A progress message does not replace the final answer.
+    hub.send_from_user(&s.id, "please investigate").unwrap();
+    hub.take(&s.id).unwrap();
+    say(&hub, &s.id, MessageKind::Text, "I will check that");
+    hub.set_state(&s.id, &idle("Here is what I found")).unwrap();
+    assert_eq!(replies(&hub), 2);
 
     // "All replies" mirrors everything.
     hub.patch(
@@ -1494,7 +1501,7 @@ fn final_reply_is_mirrored_only_for_turns_started_from_the_app() {
     )
     .unwrap();
     hub.set_state(&s.id, &idle("mirrored anyway")).unwrap();
-    assert_eq!(replies(&hub), 2);
+    assert_eq!(replies(&hub), 3);
 }
 
 #[tokio::test]

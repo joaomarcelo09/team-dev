@@ -579,6 +579,12 @@ pub(crate) fn show(t: &Task) -> String {
     let _ = writeln!(out, "{} · {}", t.key, t.title);
     let _ = writeln!(out, "status     {}", t.status.label());
     let _ = writeln!(out, "priority   {}", t.priority);
+    let _ = writeln!(out, "pr_url     {}", t.pr_url.as_deref().unwrap_or("(not recorded)"));
+    let _ = writeln!(out, "pipeline   {} (display only)", t.pipeline_status);
+    for (repository, metadata) in &t.repository_prs {
+        let _ = writeln!(out, "repository {repository}: pr_url={}, pipeline={} (display only)",
+            metadata.pr_url.as_deref().unwrap_or("(not recorded)"), metadata.pipeline_status);
+    }
     if t.shows_round() {
         let _ = writeln!(out, "round      {}", round(t));
     }
@@ -637,6 +643,22 @@ pub(crate) fn show(t: &Task) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_show_includes_recorded_pr_and_repository_metadata() {
+        let mut task = Task::new("/w", 1, "test", TaskStatus::ToMerge);
+        assert!(show(&task).contains("pr_url     (not recorded)"));
+        task.pr_url = Some("https://github.com/example/repo/pull/74".into());
+        task.pipeline_status = jgt_core::PipelineStatus::Passed;
+        task.repository_prs.insert("api".into(), jgt_core::RepositoryPrMetadata {
+            pr_url: Some("https://github.com/example/api/pull/2".into()),
+            pipeline_status: jgt_core::PipelineStatus::Pending,
+        });
+        let text = show(&task);
+        assert!(text.contains("pr_url     https://github.com/example/repo/pull/74"));
+        assert!(text.contains("pipeline   passed (display only)"));
+        assert!(text.contains("repository api: pr_url=https://github.com/example/api/pull/2, pipeline=pending (display only)"));
+    }
 
     #[test]
     fn failure_report_is_confined_and_omits_unclassified_labels() {

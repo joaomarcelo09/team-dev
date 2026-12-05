@@ -1197,15 +1197,15 @@ impl Db {
         })
     }
 
-    /// Whether the agent wrote to the user itself since the last message it received.
-    pub fn agent_spoke_since_last_delivery(&self, session_id: &str) -> Result<bool> {
+    /// Whether this exact reply was already sent since the last delivered message.
+    pub fn agent_sent_reply_since_last_delivery(&self, session_id: &str, reply: &str) -> Result<bool> {
         self.with(|c| {
             c.query_row(
                 "SELECT EXISTS (SELECT 1 FROM messages WHERE session_id = ?1 AND direction = 'from_agent'
-                    AND kind IN ('text', 'reply', 'notify', 'question')
+                    AND kind IN ('text', 'reply', 'notify', 'question') AND TRIM(body) = ?2
                     AND id > COALESCE((SELECT MAX(id) FROM messages WHERE session_id = ?1
                         AND direction = 'to_agent' AND delivery != 'queued'), 0))",
-                [session_id],
+                params![session_id, reply.trim()],
                 |r| r.get(0),
             )
         })

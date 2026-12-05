@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use std::{ffi::OsString, io::Read, os::unix::process::CommandExt, path::PathBuf, process::Command};
 
 fn credential_helper(host: &str, repository: &str, username: &str) -> String {
-    format!("!f() {{ [ \"$1\" = get ] || exit 0; p= h= r=; while IFS= read -r line; do case \"$line\" in protocol=*) p=${{line#protocol=}};; host=*) h=${{line#host=}};; path=*) r=${{line#path=}};; esac; done; [ \"$p\" = https ] && [ \"$h\" = '{host}' ] || exit 0; case \"$r\" in '{repository}'|'{repository}.git') printf 'username={username}\\npassword=%s\\n' \"$JGT_SCOPED_GIT_TOKEN\";; esac; }}; f")
+    format!("!f() {{ [ \"$1\" = get ] || exit 0; p= h= r=; while IFS= read -r line; do case \"$line\" in protocol=*) p=${{line#protocol=}};; host=*) h=${{line#host=}};; path=*) r=${{line#path=}};; esac; done; [ \"$p\" = https ] && [ \"$h\" = '{host}' ] || exit 0; case \"$r\" in '{repository}'|'{repository}.git'|'{repository}/info/lfs'|'{repository}.git/info/lfs') printf 'username={username}\\npassword=%s\\n' \"$JGT_SCOPED_GIT_TOKEN\";; esac; }}; f")
 }
 
 pub fn install(project: Option<PathBuf>) -> Result<()> {
@@ -85,10 +85,12 @@ mod tests {
 
     #[test]
     fn credential_helper_only_answers_for_the_bound_repository() {
-        let good = fill("github.com", "acme/repo.git");
-        assert!(good.status.success());
-        assert!(String::from_utf8_lossy(&good.stdout).contains("password=fake_token_123"));
-        for (host, path) in [("evil.test", "acme/repo"), ("github.com", "acme/other"), ("github.com", "acme/repo-extra")] {
+        for path in ["acme/repo", "acme/repo.git", "acme/repo/info/lfs", "acme/repo.git/info/lfs"] {
+            let good = fill("github.com", path);
+            assert!(good.status.success());
+            assert!(String::from_utf8_lossy(&good.stdout).contains("password=fake_token_123"));
+        }
+        for (host, path) in [("evil.test", "acme/repo"), ("github.com", "acme/other"), ("github.com", "acme/repo-extra"), ("github.com", "acme/other.git/info/lfs"), ("github.com", "acme/repo.git/info/lfs/extra")] {
             let denied = fill(host, path);
             assert!(!denied.status.success());
             assert!(!String::from_utf8_lossy(&denied.stdout).contains("fake_token_123"));

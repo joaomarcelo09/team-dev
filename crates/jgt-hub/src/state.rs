@@ -691,13 +691,13 @@ impl Hub {
     }
 
     /// Shows the agent's final answer in the chat when the turn was started from the app
-    /// (or mirroring is on), unless the agent already wrote to the chat itself.
+    /// (or mirroring is on), unless the same answer was already sent to the chat.
     fn mirror_reply(&self, session: &Session, reply: &str) -> HubResult<()> {
         if !(session.awaiting_reply || session.mirror) {
             return Ok(());
         }
         self.db.set_awaiting_reply(&session.id, false)?;
-        if session.awaiting_reply && self.db.agent_spoke_since_last_delivery(&session.id)? {
+        if session.awaiting_reply && self.db.agent_sent_reply_since_last_delivery(&session.id, reply)? {
             return Ok(());
         }
         self.agent_message(
