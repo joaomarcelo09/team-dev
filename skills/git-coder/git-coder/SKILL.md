@@ -65,6 +65,23 @@ Choose a meaningful type and scope from the actual change. For every initial, re
 review-fix and CI-fix commit, use the subject `type(scope): description`; fix subjects use
 `<type>(<scope>): round <number> - <description>`, for example
 `fix(pipeline): round 2 - handle failed checks`.
+Create the subjects file in the worker's own filesystem before invoking the command. Prefer
+`<project>/.team/runs/<run-id>/commit-subjects/<repository>.json` so it survives a continuation;
+`/tmp` is private to each sandbox launch. A path in a brief does not create the file. For example,
+for a plan containing only round 2:
+
+```sh
+mkdir -p "<project>/.team/runs/<run-id>/commit-subjects"
+cat > "<project>/.team/runs/<run-id>/commit-subjects/<repository>.json" <<'JSON'
+{"2":"fix(quest): round 2 - preserve quest progress"}
+JSON
+```
+
+Choose subjects from the actual reviewed change. A CLI-prefixed error such as
+`jg-team-dev: reading commit subjects file ...` means the executable ran and its input is missing;
+report the failed input, not a missing executable. Fix the input and retry the same authorized
+command. Only shell errors such as `command not found` indicate an unavailable executable.
+
 Run:
 
 ```sh

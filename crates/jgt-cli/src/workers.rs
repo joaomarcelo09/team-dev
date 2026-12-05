@@ -1067,6 +1067,18 @@ struct Started {
     token: Option<String>,
 }
 
+fn apply_continuation(
+    plan: jgt_core::launch::LaunchPlan,
+    skill: &str,
+    harness: Harness,
+    thread: Option<&str>,
+) -> Result<jgt_core::launch::LaunchPlan> {
+    let Some(thread) = thread else { return Ok(plan); };
+    anyhow::ensure!(matches!(skill, "coder" | "git-coder") && harness == Harness::Codex,
+        "only Codex coder or git-coder continuations are supported");
+    jgt_core::harness::codex::resume_worker_plan(plan, thread).map_err(anyhow::Error::msg)
+}
+
 /// Resolves the worker's settings, writes what its harness loads, and starts it.
 fn start_worker(config: &Config, args: &WorkerRunArgs, title: &str) -> Result<Started> {
     let (settings, notes) = worker_settings(
@@ -1106,10 +1118,7 @@ fn start_worker(config: &Config, args: &WorkerRunArgs, title: &str) -> Result<St
             env,
         })
         .map_err(anyhow::Error::msg)?;
-    if let Some(thread) = &args.resume_thread {
-        anyhow::ensure!(args.skill == "coder" && settings.harness == Harness::Codex, "only Codex coder continuations are supported");
-        plan = jgt_core::harness::codex::resume_worker_plan(plan, thread).map_err(anyhow::Error::msg)?;
-    }
+    plan = apply_continuation(plan, &args.skill, settings.harness, args.resume_thread.as_deref())?;
     let forced = forced_project();
     if (forced.is_some() || sandbox::is_independent(&args.cwd)) && !plan.env.iter().any(|(k,_)| k == team::SESSION_ENV) {
         plan.env.push((team::SESSION_ENV.into(), args.session_id.clone()));
@@ -1748,6 +1757,31 @@ mod tests {
         };
         let (s, _) = pick_settings(coder, "coder", None, None, no_agy).unwrap();
         assert_eq!(s.describe("coder"), "coder · Claude Code · sonnet · medium");
+    }
+
+    #[test]
+    fn host_runner_continues_codex_git_coder_with_the_original_identity_and_settings() {
+        for skill in ["coder", "git-coder"] {
+            let plan = jgt_core::launch::LaunchPlan {
+                program: "/usr/bin/codex".into(),
+                args: vec!["exec", "--json", "-C", "/project/.team/worktrees/jgt-1", "-m", "saved-model",
+                    "-s", "danger-full-access", "--", "continue reviewed task"].into_iter().map(str::to_owned).collect(),
+                cwd: Some("/project/.team/worktrees/jgt-1".into()), path_prepend: None, wait: true, log: None,
+                env: vec![(ROLE_ENV.into(), skill.into()), (PARENT_ENV.into(), "parent".into()),
+                    (TASK_ENV.into(), "task".into()), (team::SESSION_ENV.into(), "original-worker".into())],
+                env_remove: vec![],
+            };
+            let resumed = apply_continuation(plan.clone(), skill, Harness::Codex, Some("saved-thread")).unwrap();
+            assert_eq!(&resumed.args[..2], ["exec", "resume"]);
+            assert_eq!(resumed.cwd, plan.cwd);
+            assert_eq!(resumed.env, plan.env);
+            assert!(resumed.args.windows(2).any(|args| args == ["-m", "saved-model"]));
+            assert_eq!(&resumed.args[resumed.args.len()-3..], ["--", "saved-thread", "continue reviewed task"]);
+            assert!(!resumed.args.iter().any(|arg| arg == "-C" || arg == "-s"));
+            assert!(apply_continuation(plan.clone(), "reviewer", Harness::Codex, Some("saved-thread")).is_err());
+            assert!(apply_continuation(plan.clone(), skill, Harness::ClaudeCode, Some("saved-thread")).is_err());
+            assert!(apply_continuation(plan, skill, Harness::Codex, Some("bad/thread")).is_err());
+        }
     }
 
     #[derive(Default)]

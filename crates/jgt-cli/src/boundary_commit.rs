@@ -708,7 +708,19 @@ fn authorized(
     Ok(())
 }
 
+fn read_subjects(path: &Path) -> Result<BTreeMap<i64, String>> {
+    let bytes = fs::read(path).with_context(|| format!(
+        "reading commit subjects file {}; create this JSON file inside the worker's filesystem before running commit-boundary",
+        path.display()
+    ))?;
+    serde_json::from_slice(&bytes).with_context(|| format!(
+        "parsing commit subjects file {}; expected a JSON object mapping round numbers to subjects",
+        path.display()
+    ))
+}
+
 pub async fn run(args: Args) -> Result<()> {
+    let subjects = read_subjects(&args.subjects_file)?;
     let board = crate::tasks::Board::new(args.workspace).await?;
     let ActorRequest::Session { session } = &board.actor else {
         bail!("an active Git-coder session is required");
@@ -788,7 +800,6 @@ pub async fn run(args: Args) -> Result<()> {
             "task branch must differ from the source checkout branch"
         );
     }
-    let subjects = serde_json::from_slice(&fs::read(args.subjects_file)?)?;
     let output = execute(
         &dir,
         &task.key,
@@ -877,6 +888,22 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn subjects_input_errors_identify_the_file_and_required_format() {
+        let repo = Repo::new(1);
+        let path = repo.path.join(".git/subjects.json");
+        let missing = format!("{:#}", read_subjects(&path).unwrap_err());
+        assert!(missing.contains(&path.display().to_string()));
+        assert!(missing.contains("create this JSON file inside the worker's filesystem"));
+        fs::write(&path, "not JSON").unwrap();
+        let invalid = format!("{:#}", read_subjects(&path).unwrap_err());
+        assert!(invalid.contains("parsing commit subjects file"));
+        assert!(invalid.contains("JSON object mapping round numbers to subjects"));
+        fs::write(&path, serde_json::to_vec(&repo.subjects).unwrap()).unwrap();
+        assert_eq!(read_subjects(&path).unwrap(), repo.subjects);
+        assert_eq!(head_commit(&repo.path).unwrap(), repo.base);
     }
 
     #[test]
