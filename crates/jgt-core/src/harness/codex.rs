@@ -178,10 +178,22 @@ fn git_permission_note(skill: &str) -> &'static str {
     }
 }
 
+const SPEC_BUILDER_SANDBOX: &str = "sandbox_mode=\"read-only\"";
+
+/// The outer sandbox's read-only project mount replaces Codex's nested sandbox.
+pub(crate) fn use_outer_spec_builder_sandbox(args: &mut [String]) -> Result<(), String> {
+    let prompt = args.iter().position(|arg| arg == "--").ok_or("missing Codex prompt separator")?;
+    let sandbox = args[..prompt].windows(2)
+        .position(|pair| pair == ["-c", SPEC_BUILDER_SANDBOX])
+        .ok_or("missing Codex spec-builder sandbox configuration")?;
+    args[sandbox + 1] = "sandbox_mode=\"danger-full-access\"".into();
+    Ok(())
+}
+
 /// The sandbox flags for a worker's permission mode (see the module docs).
 fn sandbox_args(permission_mode: &str, skill: &str) -> Vec<String> {
     let args: &[&str] = match permission_mode {
-        _ if skill == crate::team::SPEC_BUILDER => &["-s", "read-only"],
+        _ if skill == crate::team::SPEC_BUILDER => &["-c", SPEC_BUILDER_SANDBOX],
         "bypassPermissions" => &["--dangerously-bypass-approvals-and-sandbox"],
         "plan" => &["-s", "read-only"],
         // The git-coder must write the repository's git dir and reach the remote.
@@ -574,6 +586,20 @@ mod tests {
         assert_eq!(sandbox("coder", "bypassPermissions"), "bypass");
         let git_coder = plan(&files, "git-coder", "gpt-5.5", "low", "default");
         assert!(git_coder.args.last().unwrap().contains("you are the only worker allowed"));
+        let _ = std::fs::remove_dir_all(&files);
+    }
+
+    #[test]
+    fn spec_builder_uses_the_outer_sandbox_for_fresh_and_resumed_turns() {
+        let files = files_with_skills("spec-builder-sandbox");
+        let fresh = plan(&files, crate::team::SPEC_BUILDER, "gpt-5.5", "medium", "bypassPermissions");
+        let resumed = resume_worker_plan(fresh.clone(), "original-thread").unwrap();
+        for mut launch in [fresh, resumed] {
+            assert!(launch.args.contains(&SPEC_BUILDER_SANDBOX.to_string()));
+            use_outer_spec_builder_sandbox(&mut launch.args).unwrap();
+            assert!(!launch.args.contains(&SPEC_BUILDER_SANDBOX.to_string()));
+            assert!(launch.args.contains(&"sandbox_mode=\"danger-full-access\"".into()));
+        }
         let _ = std::fs::remove_dir_all(&files);
     }
 

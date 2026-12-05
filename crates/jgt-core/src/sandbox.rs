@@ -38,8 +38,10 @@ const BWRAP_INSTALL_HINT: &str = "Install bubblewrap with `pacman -S bubblewrap`
 /// Inputs for building a bubblewrap command.
 #[derive(Clone, Debug, Default)]
 pub struct SandboxSpec {
-    /// The team's project folder, mounted read-write.
+    /// The team's project folder.
     pub project: PathBuf,
+    /// Spec-builders read the project and return their draft to the host runner.
+    pub project_read_only: bool,
     /// The empty tmpfs path exposed as `HOME`.
     pub home: PathBuf,
     /// Command and arguments to run after `--`.
@@ -575,6 +577,12 @@ fn wrap_plan_in_mode(
         .push((crate::sandbox_token::MOUNT_ENV.into(), "1".into()));
 
     let mut launch = SandboxLaunch::from(plan);
+    if setting(crate::team::ROLE_ENV) == Some(crate::team::SPEC_BUILDER) {
+        spec.project_read_only = true;
+        if setting(crate::team::HARNESS_ENV) == Some("codex") {
+            crate::harness::codex::use_outer_spec_builder_sandbox(&mut launch.args)?;
+        }
+    }
     if setting(crate::team::ROLE_ENV) == Some("git-coder") {
         let target = Path::new(crate::git_credentials::MOUNT);
         if target.starts_with(&spec.project) || target.starts_with(&spec.home)
@@ -774,6 +782,10 @@ fn validate_team_dir(project: &Path) -> Result<(), String> {
 
 /// Validates mount sources and keeps writable mounts away from the sandbox identity.
 pub fn validate_mounts(spec: &SandboxSpec) -> Result<(), String> {
+    if spec.project_read_only && spec.session_state.iter().any(|(_, target)|
+        target.starts_with(&spec.project) || spec.project.starts_with(target)) {
+        return Err("session state overlaps the read-only planning project".into());
+    }
     for target in [&spec.project, &spec.home] {
         validate_marker_target(target)?;
         validate_hub_socket_target(target)?;
@@ -958,7 +970,8 @@ pub fn build_args(spec: &SandboxSpec) -> Vec<OsString> {
     args.extend(["--tmpfs".into(), spec.home.as_os_str().to_os_string()]);
 
     let project = spec.project.as_os_str();
-    push_mount(&mut args, "--bind", project, project);
+    let project_mount = if spec.project_read_only { "--ro-bind" } else { "--bind" };
+    push_mount(&mut args, project_mount, project, project);
 
     for (source, target) in &spec.session_state {
         push_mount(
@@ -1107,6 +1120,7 @@ mod tests {
     fn spec(root: &Path) -> SandboxSpec {
         SandboxSpec {
             project: root.join("project"),
+            project_read_only: false,
             home: root.join("home"),
             command: vec!["sh".into(), "arg with spaces".into()],
             extra_read_only_mounts: vec![root.join("toolchain")],
@@ -1886,6 +1900,47 @@ exit 4
 
         run(r#"echo first > "$HOME/.claude/projects/probe""#);
         assert_eq!(run(r#"cat "$HOME/.claude/projects/probe""#).trim(), "first");
+    }
+
+    #[test]
+    fn real_bwrap_planning_project_is_read_only_without_nested_namespaces() {
+        if check().is_err() {
+            return;
+        }
+        let temp = TempDir::new();
+        let project = temp.0.join("project");
+        let home = temp.0.join("home");
+        let state = temp.0.join("state");
+        for dir in [&project, &home, &state] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(project.join("plan"), "draft").unwrap();
+        let spec = SandboxSpec {
+            project: project.clone(),
+            project_read_only: true,
+            home: home.clone(),
+            session_state: vec![(state.clone(), home.join("session"))],
+            ..SandboxSpec::default()
+        };
+        let launch = SandboxLaunch {
+            program: "/usr/bin/sh".into(),
+            args: vec!["-c".into(), r#"
+                set -e
+                test "$(/usr/bin/cat plan)" = draft
+                if /usr/bin/touch unwanted || /usr/bin/unshare --user /usr/bin/true; then
+                    exit 1
+                fi
+                printf resumed > "$HOME/session/probe"
+            "#.into()],
+            cwd: Some(project.clone()),
+            ..SandboxLaunch::default()
+        };
+        let wrapped = wrap(&launch, &spec).unwrap();
+        assert!(has_mount(&wrapped.args, "--ro-bind", &project, &project));
+        let output = Command::new(wrapped.program).args(wrapped.args).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(!project.join("unwanted").exists());
+        assert_eq!(std::fs::read_to_string(state.join("probe")).unwrap(), "resumed");
     }
 
     #[test]

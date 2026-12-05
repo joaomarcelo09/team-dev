@@ -128,8 +128,9 @@ the hub binds the existing worktree branch before dispatch; keep that branch for
    file after the blocker is resolved. Do not rename the branch, commit manually or combine rounds.
 2. **Push.** `git -C <worktree> push -u origin "<branch>"`: a plain push of the task branch only.
    If it is rejected, stop with `blocked` and report the output; never retry with force.
-   For an independent task with a recorded matching PR, run the independent pipeline gate after the push. If no PR link is recorded, use an authorized open-PR step to open or locate the matching PR and register it on the Board before querying the pipeline. If open-PR is not authorized, report the missing link and await that step.
-3. **Open PR.** Write a title in the format `type(scope): description`, choosing a type and scope
+   For an independent task with a recorded matching PR, run the independent pipeline gate after the push. If no numbered PR is recorded (including a GitHub `/pull/new/` shortcut), use an authorized open-PR step to locate the matching PR or open it if it does not exist and register it on the Board before querying the pipeline. If open-PR is not authorized, report the missing link and await that step.
+3. **Open PR.** Look up an existing PR for the task branch first. If one exists, use its URL
+   after the checks below. For a new PR, follow these instructions. Write a title in the format `type(scope): description`, choosing a type and scope
    that represent the complete task. Write a body explaining the problem and resulting behavior,
    meaningful changes, validation and material limitations. Supply both explicitly: run
    `gh pr create --base <default> --head "<branch>" --title "<title>" --body-file "<body-file>"`

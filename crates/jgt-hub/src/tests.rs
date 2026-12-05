@@ -3645,6 +3645,47 @@ mod board {
     }
 
     #[test]
+    fn task_git_worker_replaces_only_the_bound_github_creation_shortcut() {
+        let t = team();
+        let task = t.user_move(&t.working("open task PR"), ToMerge);
+        let worker = session(&t.hub, "shortcut-worker", "git-coder", WS, Some(&t.coord.id));
+        t.hub.add_task_event(&task.id, None, &TaskEventRequest {
+            actor: t.coordinator(), kind: TaskEventKind::WorkerStarted, body: String::new(),
+            meta: serde_json::json!({ "worker": worker.external_id, "skill": "git-coder" }),
+        }).unwrap();
+        t.hub.db.board(|b| b.bind_task_merge_branch(&task, "jgt/jgt-154", &Default::default(), None)).unwrap();
+
+        let mut patch = PatchTaskRequest::new(t.coordinator());
+        let mut registration = PatchTaskRequest::new(as_session(&worker));
+        let actual = "https://github.com/example/repo/pull/81";
+        registration.pr_url = Some(Some(actual.into()));
+        for stale in [
+            "https://github.com/example/repo/pull/new/jgt/jgt-999",
+            "https://github.com/example/other/pull/new/jgt/jgt-154",
+            "https://example.org/example/repo/pull/new/jgt/jgt-154",
+            "https://github.com/example/repo/pull/80",
+        ] {
+            patch.pr_url = Some(Some(stale.into()));
+            t.hub.patch_task(&task.id, None, &patch).unwrap();
+            assert!(matches!(t.hub.patch_task(&task.id, None, &registration), Err(HubError::Conflict(_))));
+            assert_eq!(t.get(&task).pr_url.as_deref(), Some(stale));
+        }
+
+        let shortcut = "https://github.com/example/repo/pull/new/jgt/jgt-154";
+        patch.pr_url = Some(Some(shortcut.into()));
+        t.hub.patch_task(&task.id, None, &patch).unwrap();
+        registration.pr_url = Some(Some("https://github.com/example/repo/pull/81/files".into()));
+        assert!(matches!(t.hub.patch_task(&task.id, None, &registration), Err(HubError::Conflict(_))));
+        assert_eq!(t.get(&task).pr_url.as_deref(), Some(shortcut));
+        registration.pr_url = Some(Some(actual.into()));
+        for _ in 0..2 {
+            let updated = t.hub.patch_task(&task.id, None, &registration).unwrap();
+            assert_eq!(updated.pr_url.as_deref(), Some(actual));
+            assert_eq!(t.get(&task).pr_url.as_deref(), Some(actual));
+        }
+    }
+
+    #[test]
     fn only_the_workspace_coordinator_acts_as_coordinator() {
         let t = team();
         let elsewhere = session(

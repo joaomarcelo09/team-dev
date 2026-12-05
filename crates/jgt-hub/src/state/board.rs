@@ -50,6 +50,29 @@ fn valid_pr_url(value: &str) -> bool {
     })
 }
 
+/// A GitHub PR creation shortcut can give way to a numbered PR for the same repository.
+fn replaces_github_pr_shortcut(old: &str, new: &str, branch: &str) -> bool {
+    let Some((repository, number)) = new
+        .strip_prefix("https://github.com/")
+        .and_then(|path| path.split_once("/pull/"))
+    else {
+        return false;
+    };
+    let Some((owner, repo)) = repository.split_once('/') else {
+        return false;
+    };
+    let valid_component = |name: &str| {
+        !matches!(name, "" | "." | "..")
+            && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    };
+    valid_component(owner)
+        && valid_component(repo)
+        && number.bytes().all(|byte| byte.is_ascii_digit())
+        && number.parse::<u64>().is_ok_and(|n| n > 0)
+        && !branch.is_empty()
+        && old == format!("https://github.com/{repository}/pull/new/{branch}")
+}
+
 fn valid_repository_key(key: &str) -> bool {
     !key.is_empty()
         && key != "."
@@ -705,13 +728,28 @@ impl Hub {
         self.db.board(|b| {
             // Re-read inside the transaction, and write only the requested columns: a move,
             // result or decision committed meanwhile keeps its rounds, results and flags.
-            let expected_worker = task.current_worker.clone();
+            let expected_worker = task.current_worker.as_deref();
+            let previous_pr_url = task.pr_url.as_deref();
             let mut task = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
             if worker_pr_registration {
-                let new_url = req.pr_url.as_ref().and_then(|url| url.as_deref()).map(str::trim);
-                if task.archived || task.current_worker != expected_worker || !matches!(task.status, TaskStatus::ToOpenPr | TaskStatus::ToMerge)
-                    || task.pr_url.as_deref().is_some_and(|old| Some(old) != new_url) {
-                    return Err(HubError::Conflict("task PR registration changed; ask the Coordinator to review it".into()));
+                let conflict = || HubError::Conflict("task PR registration changed; ask the Coordinator to review it".into());
+                if task.archived || task.current_worker.as_deref() != expected_worker
+                    || !matches!(task.status, TaskStatus::ToOpenPr | TaskStatus::ToMerge) {
+                    return Err(conflict());
+                }
+                let new_url = pr_url.flatten().ok_or_else(conflict)?;
+                let current_url = task.pr_url.as_deref();
+                if current_url != Some(new_url) {
+                    if current_url != previous_pr_url {
+                        return Err(conflict());
+                    }
+                    if let Some(old) = current_url {
+                        let binding = b.task_merge_binding(&task.id)?.ok_or_else(conflict)?;
+                        if binding.workspace != task.workspace || binding.task_key != task.key
+                            || !replaces_github_pr_shortcut(old, new_url, &binding.branch) {
+                            return Err(conflict());
+                        }
+                    }
                 }
             }
             if req.waiting.is_some()
