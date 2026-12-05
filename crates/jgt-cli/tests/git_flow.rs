@@ -97,3 +97,33 @@ fn absent_policy_is_not_authorization() {
     input.as_object_mut().unwrap().remove("auto_merge_pr");
     assert_eq!(flow(input), "request_approval");
 }
+
+#[test]
+fn default_route_and_git_coder_reach_the_shared_decisions() {
+    let coordinator = include_str!("../../../skills/coordinator/git.md");
+    let routing = coordinator.split("## Git routing and completion").nth(1).unwrap();
+    let default_route = routing.split("- For independent teams, Review routes").next().unwrap();
+    assert!(default_route.contains("PR_LINK_REQUIRED"));
+    assert!(default_route.contains("shared handoff below"));
+    let shared = routing.split("**Shared handoff and completion for both team modes.**").nth(1).unwrap()
+        .split("**Independent pipeline.**").next().unwrap();
+    for requirement in [
+        "jg-team-dev git-flow", "stage: \"handoff\"", "stage: \"completion\"",
+        "auto-merge-PR", "explicit user approval", "register_pr", "read_back_pr",
+        "request_approval", "provider evidence", "successful Done routing result",
+    ] {
+        assert!(shared.contains(requirement), "missing {requirement}");
+    }
+    for guide in [
+        include_str!("../../../skills/git-coder/SKILL.md"),
+        include_str!("../../../skills/git-coder/git-coder/SKILL.md"),
+    ] {
+        let open_pr = guide.split("3. **Open PR.**").nth(1).unwrap()
+            .split("4. **Merge PR.**").next().unwrap();
+        let open_pr = open_pr.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(open_pr.contains("both team modes"));
+        assert!(open_pr.contains("PR_LINK_REQUIRED"));
+        assert!(open_pr.contains("does not authorize merge"));
+        assert!(guide.contains("provider's merged PR head"));
+    }
+}
