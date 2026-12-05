@@ -682,7 +682,12 @@ fn coder_completed(result: &str, independent: bool) -> bool {
     let value = final_json(result);
     let tests = value.as_ref().and_then(|v| v.pointer("/tests/status")).and_then(Value::as_str);
     value.as_ref().and_then(|v| v.get("status")).and_then(Value::as_str) == Some("completed")
-        && if independent { matches!(tests, Some("not_run" | "pass")) } else { tests == Some("pass") }
+        && if independent {
+            value.as_ref().is_some_and(|v| v.get("tests").is_none())
+                || matches!(tests, Some("not_run" | "pass"))
+        } else {
+            tests == Some("pass")
+        }
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -1631,11 +1636,20 @@ mod tests {
 
     #[test]
     fn independent_completion_does_not_require_a_local_test_pass() {
+        let omitted = "```json\n{\"status\":\"completed\"}\n```";
+        assert!(coder_completed(omitted, true));
+        assert!(!coder_completed(omitted, false));
         let not_run = "```json\n{\"status\":\"completed\",\"tests\":{\"status\":\"not_run\"}}\n```";
         assert!(coder_completed(not_run, true));
         assert!(!coder_completed(not_run, false));
         let passed = "```json\n{\"status\":\"completed\",\"tests\":{\"status\":\"pass\"}}\n```";
         assert!(coder_completed(passed, false));
+        assert!(coder_completed(passed, true));
+        let test_failed = "```json\n{\"status\":\"completed\",\"tests\":{\"status\":\"fail\"}}\n```";
+        assert!(!coder_completed(test_failed, true));
+        assert!(!coder_completed(test_failed, false));
+        let malformed = "```json\n{\"status\":\"completed\",\"tests\":{}}\n```";
+        assert!(!coder_completed(malformed, true));
         let failed = "```json\n{\"status\":\"failed\",\"tests\":{\"status\":\"not_run\"}}\n```";
         assert!(!coder_completed(failed, true));
     }
@@ -1658,6 +1672,11 @@ mod tests {
         assert_eq!(lines[1], "Status: completed");
         assert_eq!(lines[2], "Summary: Done with changes");
         assert_eq!(lines[3], "2 files changed · tests: pass");
+        let without_tests = "```json\n{\"status\":\"completed\",\"summary\":\"Done\",\"filesChanged\":[\"a.rs\"]}\n```";
+        let text = digest("head", without_tests, &[], Some(file));
+        assert!(text.contains("Status: completed"));
+        assert!(text.contains("1 files changed"));
+        assert!(!text.contains("tests:"));
     }
 
     #[test]

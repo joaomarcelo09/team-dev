@@ -121,7 +121,7 @@ the task; if it times out, investigate the blocker before dispatching another co
 
 **Gates.** The reviewer checks behavior, security, secrets, and patterns against the task and
 approved scope. In independent mode the coder writes test coverage but does not run tests locally;
-a completed result may report tests `not_run`. Move directly from Working to Review and start the
+a completed result need not include a `tests` field. Move directly from Working to Review and start the
 reviewer. The Git-coder runs the pipeline after push and handles its result. In team mode the coder
 runs tests; only after they pass move to Testing, record `test_result` pass, then move to Review.
 If implementation is incomplete or blocked, inspect the result and resume the same coder using
@@ -243,7 +243,7 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
      `.team/worktrees/jgt-n` on `jgt/jgt-n`; pass `--task-id JGT-n` to the reviewer too).
   5. **Testing and review.** If implementation is incomplete, leave the card in Working, investigate
      and resume that coder with a follow-up brief. In independent mode, the coder writes coverage
-     but does not execute tests; `tests.status=not_run` is expected. Move directly to Review. In
+     but does not execute tests; a completed result may omit `tests`. Move directly to Review. In
      team mode only, require passing local tests, move to Testing, and record `test_result` pass:
      `task_update test_result={"status": "pass", "worker": "<coder hub id>", "summary", "failures": []}`
      (`worker` = hub id of the last coder; summary from `tests`).
