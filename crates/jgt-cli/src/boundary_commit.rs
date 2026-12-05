@@ -297,9 +297,9 @@ fn verify(
 }
 
 /// Persistent advisory lock serializes this executor; Git's own CAS detects external writers.
-struct RepoLock(fs::File);
+pub(crate) struct RepoLock(fs::File);
 impl RepoLock {
-    fn take(dir: &Path) -> Result<Self> {
+    pub(crate) fn take(dir: &Path) -> Result<Self> {
         let common = PathBuf::from(git(
             dir,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -311,7 +311,7 @@ impl RepoLock {
             .open(common.join("jgt-boundary.lock"))?;
         ensure!(
             unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-            "another boundary commit command is running"
+            "another snapshot or boundary commit command is running"
         );
         Ok(Self(file))
     }

@@ -5,18 +5,17 @@
 //! branch, real index and worktree untouched. Only the git-coder later commits the plan.
 
 use crate::tasks::Board;
-use anyhow::{Context, Result, bail};
-use jgt_core::Task;
-use jgt_core::api::ReviewBoundaryResponse;
-#[cfg(test)]
-use jgt_core::TaskStatus;
+use anyhow::{Context, Result, bail, ensure};
+use jgt_core::{Session, Task, TaskStatus};
+use jgt_core::api::{ActorRequest, ReviewBoundaryResponse, SessionsResponse};
 use jgt_core::commit_plan::{
     commit_plan, commit_tree, epoch_base, epoch_prefix, epoch_rounds, epochs, head_commit,
     plan_prefix, refs, target, tree,
 };
 use std::{
+    io::Write,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 #[derive(clap::Args)]
@@ -42,6 +41,9 @@ pub struct SnapshotArgs {
     /// Verify that the planned rounds have already been committed, without creating commits.
     #[arg(long, conflicts_with_all = ["diff", "begin", "plan"])]
     pub verify_commits: bool,
+    /// Fast-forward an untouched first round to a full commit ID on the fetched default branch.
+    #[arg(long, conflicts_with_all = ["round", "diff", "begin", "plan", "verify_commits", "base_commit"])]
+    pub refresh_base: Option<String>,
     /// With --diff: only the changed files and line counts.
     #[arg(long, requires = "diff")]
     pub stat: bool,
@@ -204,6 +206,11 @@ fn begin_in_epoch(
 /// Begin or resume a source round. A second coder in the same unfinished round gets the same
 /// boundary; a reset after a committed plan starts a new epoch and a new commit number.
 pub(crate) fn begin_round(dir: &Path, key: &str, source_round: i64) -> Result<i64> {
+    let _lock = crate::boundary_commit::RepoLock::take(dir)?;
+    begin_round_locked(dir, key, source_round)
+}
+
+fn begin_round_locked(dir: &Path, key: &str, source_round: i64) -> Result<i64> {
     if source_round < 1 {
         bail!("rounds start at 1");
     }
@@ -323,6 +330,7 @@ pub(crate) fn save(dir: &Path, key: &str, source_round: i64) -> Result<String> {
 }
 
 fn save_round(dir: &Path, key: &str, source_round: i64, allow_empty: bool) -> Result<String> {
+    let _lock = crate::boundary_commit::RepoLock::take(dir)?;
     let current = epochs(dir, key)?.last().copied();
     let current_round = current
         .map(|epoch| epoch_rounds(dir, key, epoch))
@@ -338,7 +346,7 @@ fn save_round(dir: &Path, key: &str, source_round: i64, allow_empty: bool) -> Re
         _ => true,
     };
     if needs_begin {
-        begin_round(dir, key, source_round)?;
+        begin_round_locked(dir, key, source_round)?;
     }
     let epoch = epochs(dir, key)?.last().copied().ok_or_else(|| {
         anyhow::anyhow!("{key} has no commit plan start boundary; start the coding round before saving verification")
@@ -552,6 +560,119 @@ pub(crate) fn repositories(workspace: &Path, dir: &Path) -> Result<Vec<PathBuf>>
     Ok(repos)
 }
 
+/// Refresh only a clean task branch with a single open initial round. Keep the original
+/// epoch so a failed ref transaction can be retried with the same explicitly selected commit.
+fn refresh_base(dir: &Path, key: &str, branch: &str, requested: &str) -> Result<(i64, String)> {
+    for name in ["GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"] {
+        ensure!(std::env::var_os(name).is_none(), "unset {name} before refreshing the snapshot");
+    }
+    let _lock = crate::boundary_commit::RepoLock::take(dir)?;
+    let branch_ref = format!("refs/heads/{branch}");
+    let checked_out = || git(dir, None, &["symbolic-ref", "HEAD"]);
+    ensure!(checked_out()? == branch_ref, "the bound task branch is not checked out");
+    let head = head_commit(dir)?;
+    ensure!(
+        requested.len() == head.len()
+            && requested.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "supply a full lowercase commit ID"
+    );
+    ensure!(git(dir, None, &["cat-file", "-t", requested])? == "commit", "the requested base must be a commit");
+    let upstream = git(dir, None, &["symbolic-ref", "refs/remotes/origin/HEAD"])?;
+    let default = upstream.strip_prefix("refs/remotes/origin/")
+        .context("origin HEAD does not point to an origin branch")?;
+    ensure!(branch != default && !matches!(branch, "main" | "master"), "cannot refresh the default branch");
+    git(dir, None, &["merge-base", "--is-ancestor", requested, &upstream])
+        .context("the requested base is not on the fetched origin default branch")?;
+
+    let epoch = epochs(dir, key)?.last().copied().context("the task has no snapshot epoch")?;
+    let base = epoch_base(dir, key, epoch)?;
+    let rounds = epoch_rounds(dir, key, epoch)?;
+    let round = rounds.values().next().context("the snapshot has no open round")?;
+    let base_tree = commit_tree(dir, &base)?;
+    ensure!(
+        rounds.len() == 1 && round.source_round == 1 && round.end.is_none()
+            && round.start.as_deref() == Some(base_tree.as_str()),
+        "only an untouched first round without a saved end snapshot can be refreshed"
+    );
+    ensure!(head == base || head == requested, "task branch moved beyond its original base");
+    git(dir, None, &["merge-base", "--is-ancestor", &base, requested])
+        .context("the task history cannot fast-forward to that base")?;
+    for marker in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"] {
+        let path = git(dir, None, &["rev-parse", "--path-format=absolute", "--git-path", marker])?;
+        ensure!(!Path::new(&path).exists(), "finish the Git operation ({marker}) first");
+    }
+    let clean = || -> Result<bool> {
+        Ok(git(dir, None, &["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])?.is_empty())
+    };
+    ensure!(clean()? && tree(dir)? == commit_tree(dir, &head)?, "task worktree or index is dirty");
+    if base == requested {
+        return Ok((epoch, base));
+    }
+    if head == base {
+        ensure!(checked_out()? == branch_ref && head_commit(dir)? == base, "task branch changed before the fast-forward");
+        git(dir, None, &["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", requested])
+            .context("fast-forwarding the untouched task branch")?;
+    }
+    let new_tree = commit_tree(dir, requested)?;
+    ensure!(checked_out()? == branch_ref && head_commit(dir)? == requested
+        && clean()? && tree(dir)? == new_tree, "task branch or worktree changed during refresh");
+
+    let next = epoch + 1;
+    let old_prefix = round_prefix(key, epoch, round.number, 1);
+    let new_prefix = round_prefix(key, next, round.number, 1);
+    let old_epoch = epoch_prefix(key, epoch);
+    let new_epoch = epoch_prefix(key, next);
+    let absent = "0".repeat(requested.len());
+    let mut update = Command::new("git")
+        .arg("-C").arg(dir).args(["update-ref", "--stdin"])
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+    write!(update.stdin.take().context("snapshot ref transaction stdin")?,
+        "start\nverify {branch_ref} {requested}\nverify {old_epoch}base {base}\nverify {old_prefix}start {base_tree}\nverify {old_prefix}end {absent}\ncreate {new_epoch}base {requested}\ncreate {new_prefix}start {new_tree}\nprepare\ncommit\n")?;
+    let output = update.wait_with_output()?;
+    ensure!(output.status.success(), "could not publish the new snapshot epoch: {}", String::from_utf8_lossy(&output.stderr).trim());
+    Ok((next, requested.to_owned()))
+}
+
+async fn refresh_task_base(board: &Board, task: &Task, task_dir: &Path, repo: &Path, requested: &str) -> Result<()> {
+    if matches!(board.actor, ActorRequest::User) {
+        ensure!(!jgt_core::sandbox_token::is_present()
+            && !Path::new(jgt_core::sandbox::SANDBOX_MARKER).exists(),
+            "a sandboxed base refresh requires its registered Coordinator");
+    }
+    if let ActorRequest::Session { session } = &board.actor {
+        let caller: Session = board.client.get(&format!("/v1/sessions/{session}")).await?;
+        ensure!(caller.is_coordinator() && caller.status.is_connected()
+            && caller.cwd.as_deref().map(jgt_core::team::project_folder) == Some(board.workspace.as_str()),
+            "only the user or the active workspace Coordinator can refresh a task base");
+    }
+    ensure!(task.workspace == board.workspace && !task.archived
+        && task.status == TaskStatus::Working && task.snapshot_round() == 1
+        && task.test_result.is_none() && task.review_result.is_none() && task.review_history.is_empty(),
+        "the task must be in its first coding round before testing or review");
+    let workspace = Path::new(&board.workspace);
+    let name = task_dir.file_name().and_then(|name| name.to_str()).context("task worktree name")?;
+    jgt_core::team::check_worktree_name(name).map_err(anyhow::Error::msg)?;
+    let repo = review_repository(workspace, task_dir, repo)?;
+    let source = if crate::worktree::repo_root(workspace).is_some() {
+        workspace.to_path_buf()
+    } else {
+        workspace.join(repo.file_name().context("repository folder name")?)
+    };
+    let branch = jgt_core::task_branch::resolve(workspace, &source, &repo, name, &task.id, None)
+        .map_err(anyhow::Error::msg)?;
+    let task_dir = task_dir.canonicalize()?;
+    let sessions: SessionsResponse = board.client.get("/v1/sessions").await?;
+    ensure!(!sessions.sessions.iter().any(|worker| {
+        worker.is_worker() && worker.status.is_connected()
+            && (task.current_worker.as_deref() == Some(worker.external_id.as_str())
+                || worker.cwd.as_deref().is_some_and(|cwd| Path::new(cwd).starts_with(&task_dir)))
+    }), "wait for the active task worker to finish before refreshing");
+
+    let (epoch, base) = refresh_base(&repo, &task.key, &branch, requested)?;
+    println!("{} is ready on {branch} at {base} (snapshot epoch {epoch}, task cycle 1).", task.key);
+    Ok(())
+}
+
 pub async fn run(args: SnapshotArgs) -> Result<()> {
     let board = Board::new(args.workspace.clone()).await?;
     let task: Option<Task> = board.client.get(&board.path(&args.task, "")).await.ok();
@@ -568,6 +689,14 @@ pub async fn run(args: SnapshotArgs) -> Result<()> {
         .unwrap_or_else(|| task_worktree(Path::new(&board.workspace), task.as_ref(), &key));
     if !dir.is_dir() {
         bail!("{} does not exist; pass --worktree", dir.display());
+    }
+    if let Some(requested) = &args.refresh_base {
+        let task = task.as_ref().context("a Board task is required to refresh its base")?;
+        let workspace = Path::new(&board.workspace);
+        let task_dir = task_worktree(workspace, Some(task), &key);
+        let repos = repositories(workspace, &task_dir)?;
+        let repo = if args.worktree.is_none() && repos.len() == 1 { &repos[0] } else { &dir };
+        return refresh_task_base(&board, task, &task_dir, repo, requested).await;
     }
     if let Some(base) = &args.base_commit {
         let task = task.as_ref().context("a Board task is required for a review boundary")?;
@@ -713,6 +842,74 @@ mod tests {
     fn commit(dir: &Path, message: &str) {
         sh(dir, &["add", "-A"]);
         sh(dir, &["commit", "-qm", message]);
+    }
+
+    fn refresh_fixture(name: &str) -> (PathBuf, String, String) {
+        let dir = repo(name);
+        std::fs::write(dir.join("tracked"), "base").unwrap();
+        commit(&dir, "base");
+        let old = head_commit(&dir).unwrap();
+        begin_round(&dir, "JGT-7", 1).unwrap();
+        sh(&dir, &["checkout", "-qb", "main"]);
+        std::fs::write(dir.join("prerequisite"), "merged").unwrap();
+        commit(&dir, "merge prerequisite");
+        let new = head_commit(&dir).unwrap();
+        sh(&dir, &["update-ref", "refs/remotes/origin/main", &new]);
+        sh(&dir, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+        sh(&dir, &["checkout", "-q", "task"]);
+        (dir, old, new)
+    }
+
+    #[test]
+    fn base_refresh_fast_forwards_and_keeps_the_old_open_epoch() {
+        let (dir, old, new) = refresh_fixture("refresh");
+        let old_rounds = epoch_rounds(&dir, "JGT-7", 1).unwrap();
+        assert_eq!(refresh_base(&dir, "JGT-7", "task", &new).unwrap(), (2, new.clone()));
+        assert_eq!(head_commit(&dir).unwrap(), new);
+        assert_eq!(git(&dir, None, &["rev-parse", "refs/heads/main"]).unwrap(), new);
+        assert_eq!(git(&dir, None, &["status", "--porcelain"]).unwrap(), "");
+        assert_eq!(epoch_base(&dir, "JGT-7", 1).unwrap(), old);
+        assert_eq!(epoch_rounds(&dir, "JGT-7", 1).unwrap(), old_rounds);
+        assert_eq!(refresh_base(&dir, "JGT-7", "task", &new).unwrap(), (2, new.clone()));
+        assert_eq!(begin_round(&dir, "JGT-7", 1).unwrap(), 1);
+        std::fs::write(dir.join("tracked"), "task change").unwrap();
+        save(&dir, "JGT-7", 1).unwrap();
+        let plan = commit_plan(&dir, "JGT-7").unwrap();
+        assert_eq!(plan.base_commit, new);
+        assert_eq!(plan.rounds[0].start_tree, commit_tree(&dir, &new).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn base_refresh_rejects_dirty_saved_and_diverged_task_work() {
+        let (dir, old, new) = refresh_fixture("refresh-refuse");
+        std::fs::write(dir.join("tracked"), "changed").unwrap();
+        assert!(refresh_base(&dir, "JGT-7", "task", &new).is_err());
+        sh(&dir, &["add", "tracked"]);
+        std::fs::write(dir.join("tracked"), "base").unwrap();
+        assert!(refresh_base(&dir, "JGT-7", "task", &new).is_err());
+        assert_eq!(head_commit(&dir).unwrap(), old);
+        sh(&dir, &["restore", "--staged", "tracked"]);
+        std::fs::write(dir.join("untracked"), "keep me").unwrap();
+        assert!(refresh_base(&dir, "JGT-7", "task", &new).is_err());
+        save(&dir, "JGT-7", 1).unwrap();
+        commit(&dir, "task change");
+        assert!(refresh_base(&dir, "JGT-7", "task", &new).is_err());
+        assert_eq!(epochs(&dir, "JGT-7").unwrap(), [1]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn base_refresh_can_finish_after_the_branch_was_fast_forwarded() {
+        let (dir, old, new) = refresh_fixture("refresh-retry");
+        assert!(refresh_base(&dir, "JGT-7", "other", &new).is_err());
+        sh(&dir, &["update-ref", "refs/remotes/origin/main", &old]);
+        assert!(refresh_base(&dir, "JGT-7", "task", &new).is_err());
+        sh(&dir, &["update-ref", "refs/remotes/origin/main", &new]);
+        sh(&dir, &["merge", "--ff-only", &new]);
+        assert_eq!(epoch_base(&dir, "JGT-7", 1).unwrap(), old);
+        assert_eq!(refresh_base(&dir, "JGT-7", "task", &new).unwrap(), (2, new));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
