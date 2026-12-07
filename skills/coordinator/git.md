@@ -39,7 +39,7 @@ Before any commit, push, pull request or merge, run `jg-team-dev git-policy` fir
   the move, do not work the name out yourself.
 - Never on the default branch. Never force-push.
 
-Except for the review-boundary commit-only procedure below, Git state changes only through the `git-coder`, and only when:
+Outside the prerequisite fetch and review-boundary procedures below, Git state changes only through the `git-coder`, and only when:
 
 1. the reviewer approved the change, the card is past Review, and local tests passed in team mode (a
    default-team Git column, or independent To merge / Done); "review skipped: <why>" on the card
@@ -94,8 +94,19 @@ Never commit, merge or push on the default branch, never force-push (`--force`,
 not create. Treat `PR_LINK_REQUIRED` and bounded waiting as handoffs, not failed Git steps. For actual failures such as a rejected push, missing authentication or merge conflict, stop and report the completed steps and actionable blocker. Default-team approval requirements remain unchanged.
 
 If a coder stops because its base lacks merged prerequisites, fetch the
-trusted origin default branch and verify the prerequisite commits are ancestors of the full commit
-ID you intend to use. With the task still in its first Working cycle and no active worker, run
+trusted origin default branch using a fetch-only Git-coder on that task. Read the
+prerequisite-integration action in the Git-coder skill. Dispatch it with
+`jg-team-dev worker git-coder --task-id JGT-n --task "Fetch merged prerequisites" --brief-file <brief>`
+while the task remains in its first Working cycle and its coder is stopped. In the brief list the
+affected worktrees and instruct the Git-coder to run `jg-team-dev snapshot --task JGT-n --fetch-base`.
+Use one `--worktree "<repository worktree>"` per affected repository for a multi-repository task.
+This uses the Git-coder's trusted repository access even when SSH fails in the Coordinator or
+coder sandbox. Wait for the fetch result and verify the prerequisite merge commits are ancestors
+of the returned full base commit ID in each repository. If a prerequisite has not merged yet,
+follow the Board prerequisite flow. Report access failures from the Git-coder if the scoped fetch
+also fails.
+
+With the task still in its first Working cycle and no active worker, run
 `jg-team-dev snapshot --task JGT-n --refresh-base <full-commit-id>`. For a multi-repository
 task, select each affected repository with `--worktree "<repository worktree>"`. The branch must
 be eligible for a fast-forward, with a clean index and no saved end snapshot. If there is unfinished

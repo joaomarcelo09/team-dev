@@ -49,6 +49,9 @@ description: jg-team-dev coder worker. Implements exactly the scope in its brief
   obstacle prevents completion within that scope, such as missing access, an unresolved product
   decision, or a required change outside the authorized scope. Explain the obstacle and what
   decision or access is needed; never claim completion for a partial implementation.
+- A queued task carries the user's approval of its specification. Follow its visual references
+  and defaults and complete the implementation without asking for approval of previews or
+  intermediate results. Use the visual checks you have and report any you could not perform.
 - If the brief carries review findings (or the path of a result file with them): a coder started
   after the user sent the card back fixes exactly the findings the brief lists (they are all
   critical) and follows the team test policy.

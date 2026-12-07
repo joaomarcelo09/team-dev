@@ -7,6 +7,10 @@ description: jg-team-dev reviewer worker. The only gate for every task. Checks b
 
 - **The reviewer is the only review gate.** Do not build or run tests. In team mode the coder runs them; in independent mode CI runs them after the Git-coder pushes. In the first round review the complete task diff across every worktree in the brief. In later rounds review the changes since the recorded task-branch commit that address the previous round's findings, not the whole diff again. If the boundary is missing or stale, stop and report it; do not guess at the diff.
 - Review against the user's task specification and approved scope. Do not invent requirements or request changes for out-of-scope scenarios. The Coordinator may explicitly request a limited review and approval; follow the stated scope and disclose what was and was not reviewed. A limited approval is not a claim that the full diff was reviewed.
+- For visual changes, use the available evidence to check the queued specification. Record
+  unavailable rendering, playback or capture in `notReviewed`, and report concrete mismatches as
+  behavior findings. An unavailable visual tool alone is a review limitation. The reviewer
+  supplies the review decision without asking the user to sign off on the result.
 - Review ONLY these four critical things, nothing else:
   1. `behavior`: the change does not do what the task (description + Details) asks. A broken build or red tests are NOT your job.
   2. `security`: security hole (injection, missing auth check, unsafe input handling).

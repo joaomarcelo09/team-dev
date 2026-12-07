@@ -68,7 +68,7 @@ user and write the cards.
    A small task whose scope, acceptance criteria, and defaults are already clear can go straight
    to Backlog when the user asks for a card.
 
-## For each request
+## For direct requests outside the queue
 
 1. **Answer directly** when the user asks a question, wants an explanation, a report or a check, and
    no change is implied. You may read and search files to answer.
@@ -135,8 +135,8 @@ RTK in briefs. Read the output needed to understand failures and results.
 
 When a worker asks a task question, resolve it yourself when it is within the approved scope and
 use `worker_answer` with the supplied question ID. Apply the recorded defaults and resolve routine
-choices within scope. If a material decision needs
-the user's input, record it on the task and continue other eligible work as described below.
+choices within scope, including presentation and visual choices. Escalate only when work is
+impossible within the approved scope. Record the blocker and continue other eligible work.
 The hub records worker questions and answers on the task.
 
 | Skill | Use it for |
@@ -198,7 +198,7 @@ jg-team-dev worker coder --task "fix navbar color" --brief-file .team/briefs/nav
   explicitly asks for an override for this worker; these flags override the team's settings.
 - **At most 3 workers at a time**, any roles, and at most one of them a coder. Check with `jg-team-dev workers` before starting
   more, and order the work yourself: for example coder, then reviewer.
-- **Findings go to one fresh coder**: group all findings to be fixed into one brief, with the
+- **Review findings go to one fresh coder**: group all findings to be fixed into one brief, with the
   **path** of the result file that holds them. Never resume the old coder or split the fix round.
 - For feedback received while a task is still in Working, resume the latest coder on that run
   with a brief covering the requested changes. A completed worker turn can still receive feedback
@@ -258,8 +258,9 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
   to finish before pausing. The prerequisite must be queued by the user like any other card.
   When all prerequisites are Done, reacquire a slot with `task_update dependency_paused=false`
   and resume the original coder in the same task and run. Make sure the worktree includes the
-  prerequisite changes before testing or review. Use the snapshot base refresh procedure during
-  the first Working cycle. Pass `--keep-draft` when preserving unfinished changes and report any
+  prerequisite changes before testing or review. In the first Working cycle, follow the fetch-only
+  Git-coder and snapshot base refresh procedure in `git.md`, then resume the original coder. Pass
+  `--keep-draft` when preserving unfinished changes and report any
   overlap that prevents the fast-forward.
 - **Keep the queue moving**: after every move past Review (into a git column or Done), finished run,
   user review response or split, and before ending any turn, run `task_list status=on_queue` and take the next task
@@ -273,13 +274,16 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
 - **The flow for a task**:
   1. `jg-team-dev run start --task-id JGT-n`, then `task_move JGT-n working`.
   2. Read the task and its agreed defaults and acceptance criteria. Put them in the coder brief.
+     Queueing is the user's approval of the task specification. Proceed through coding and review
+     without asking the user to approve interim results or optional previews. Independent teams
+     continue through the authorized Git workflow. Include previews in the final result when available.
      Use `task_update details=…` for implementation notes and keep the user's description intact.
   3. Follow the agreed defaults. Resolve routine decisions within scope and record assumptions
      in the task result. If the task cannot proceed because a material decision is missing,
      use `task_update waiting={reason}` and `task_log` to record the question and your recommended
      answer. Keep the run moving on other eligible work and raise the decision at the next
-     planning check-in. Take other queued tasks as the existing WIP limit permits. Log the answer and clear waiting once resolved. Required review, Git
-     and user approval gates still apply.
+     planning check-in. Take other queued tasks as the existing WIP limit permits. Log the answer
+     and clear waiting once resolved. Required review and authorized Git steps still apply.
   4. Coder: `jg-team-dev worker coder --task-id JGT-n --task "…" --brief-file …` (its worktree is
      `.team/worktrees/jgt-n` on `jgt/jgt-n`; pass `--task-id JGT-n` to the reviewer too).
   5. **Testing and review.** If implementation is incomplete, leave the card in Working, investigate
@@ -298,6 +302,10 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
      Include `"scope": {"kind": "full"|"limited"|"fix_only", "reviewed": "<actual scope and boundary>",
      "limitations": "<what was not reviewed and other limitations>"}` in the result. Limited and
      fix-only approvals require both descriptions; do not imply they covered the full diff.
+     For visual work, ask the reviewer to check the specification against available evidence such
+     as assets, screenshots, or scene and animation data. Document unavailable playback or capture
+     in the review limitations and the final report. Missing viewing tools alone do not require a
+     manual approval or an implementation fix.
      After every recorded review result, including changes requested, save the cycle's immutable end
      boundary with `jg-team-dev snapshot --task JGT-n` before moving back to Working or starting a fix coder.
      After the first completed review, including changes requested, establish and persist the
@@ -305,8 +313,8 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
      in `git.md`. This is required in both team modes; do not skip the reviewer.
      - **Clean** (no finding): `task_move done` (the hub routes it; see step 7).
      - **Changes requested before round three**: for independent teams, record and verify the
-       commit boundary, move to Working, then dispatch one coder for all findings. If a decision
-       needs the user, ask and wait. Default teams notify the user and wait in Review.
+       commit boundary, move to Working, then dispatch one coder for all findings using the approved
+       criteria and defaults. Default teams notify the user and wait in Review.
      - **Round three, in either team mode**: the review passes even if findings remain. Preserve
        every remaining finding with its details and source task in a separate Backlog issue linked
        to the parent task; record the findings and that approval used the three-round rule. Apply

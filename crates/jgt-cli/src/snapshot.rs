@@ -44,6 +44,9 @@ pub struct SnapshotArgs {
     /// Fast-forward a first round to a full commit ID on the fetched default branch.
     #[arg(long, conflicts_with_all = ["round", "diff", "begin", "plan", "verify_commits", "base_commit"])]
     pub refresh_base: Option<String>,
+    /// Fetch the task repository's origin default branch as its Git-coder and print the commit ID.
+    #[arg(long, conflicts_with_all = ["round", "diff", "begin", "plan", "verify_commits", "refresh_base"])]
+    pub fetch_base: bool,
     /// With --refresh-base: keep unstaged and untracked draft changes that do not overlap upstream.
     #[arg(long, requires = "refresh_base")]
     pub keep_draft: bool,
@@ -570,6 +573,47 @@ fn draft_paths_overlap(left: &str, right: &str) -> bool {
         || right.strip_prefix(left).is_some_and(|suffix| suffix.starts_with('/'))
 }
 
+fn origin_default_branch(dir: &Path) -> Result<String> {
+    let upstream = git(dir, None, &["symbolic-ref", "refs/remotes/origin/HEAD"])?;
+    upstream.strip_prefix("refs/remotes/origin/")
+        .filter(|branch| !branch.is_empty())
+        .map(str::to_owned)
+        .context("origin HEAD does not point to an origin branch")
+}
+
+fn fetch_base(dir: &Path) -> Result<String> {
+    let default = origin_default_branch(dir)?;
+    let upstream = format!("refs/remotes/origin/{default}");
+    let refspec = format!("refs/heads/{default}:{upstream}");
+    git(dir, None, &[
+        "-c", "fetch.pruneTags=false",
+        "fetch", "--no-tags", "--no-prune", "--no-recurse-submodules", "--no-auto-maintenance",
+        "--no-write-fetch-head",
+        "--refmap=", "origin", &refspec,
+    ]).context("fetching the origin default branch with the Git-coder's credentials")?;
+    git(dir, None, &["rev-parse", "--verify", &format!("{upstream}^{{commit}}")])
+}
+
+async fn fetch_task_base(board: &Board, task: &Task, task_dir: &Path, repo: &Path) -> Result<()> {
+    let ActorRequest::Session { session } = &board.actor else {
+        bail!("start a Git-coder for this task to fetch its base");
+    };
+    let worker: Session = board.client.get(&format!("/v1/sessions/{session}")).await?;
+    let task_dir = task_dir.canonicalize()?;
+    ensure!(
+        worker.role.as_deref() == Some(jgt_core::team::GIT_CODER)
+            && worker.status.is_connected()
+            && worker.cwd.as_deref().map(Path::new) == Some(&task_dir)
+            && std::env::var(jgt_core::team::TASK_ENV).as_deref() == Ok(task.id.as_str())
+            && task.workspace == board.workspace && !task.archived
+            && task.status == TaskStatus::Working && task.snapshot_round() == 1,
+        "base fetch requires the Git-coder assigned to the task's first Working round"
+    );
+    let repo = review_repository(Path::new(&board.workspace), &task_dir, repo)?;
+    println!("{}", fetch_base(&repo)?);
+    Ok(())
+}
+
 /// Keep the original epoch so a failed ref transaction can be retried with the same commit.
 fn refresh_base(dir: &Path, key: &str, branch: &str, requested: &str, keep_draft: bool) -> Result<(i64, String)> {
     for name in ["GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"] {
@@ -586,9 +630,8 @@ fn refresh_base(dir: &Path, key: &str, branch: &str, requested: &str, keep_draft
         "supply a full lowercase commit ID"
     );
     ensure!(git(dir, None, &["cat-file", "-t", requested])? == "commit", "the requested base must be a commit");
-    let upstream = git(dir, None, &["symbolic-ref", "refs/remotes/origin/HEAD"])?;
-    let default = upstream.strip_prefix("refs/remotes/origin/")
-        .context("origin HEAD does not point to an origin branch")?;
+    let default = origin_default_branch(dir)?;
+    let upstream = format!("refs/remotes/origin/{default}");
     ensure!(branch != default && !matches!(branch, "main" | "master"), "cannot refresh the default branch");
     git(dir, None, &["merge-base", "--is-ancestor", requested, &upstream])
         .context("the requested base is not on the fetched origin default branch")?;
@@ -729,13 +772,16 @@ pub async fn run(args: SnapshotArgs) -> Result<()> {
     if !dir.is_dir() {
         bail!("{} does not exist; pass --worktree", dir.display());
     }
-    if let Some(requested) = &args.refresh_base {
-        let task = task.as_ref().context("a Board task is required to refresh its base")?;
+    if args.fetch_base || args.refresh_base.is_some() {
+        let task = task.as_ref().context("a Board task is required to fetch or refresh its base")?;
         let workspace = Path::new(&board.workspace);
         let task_dir = task_worktree(workspace, Some(task), &key);
         let repos = repositories(workspace, &task_dir)?;
         let repo = if args.worktree.is_none() && repos.len() == 1 { &repos[0] } else { &dir };
-        return refresh_task_base(&board, task, &task_dir, repo, requested, args.keep_draft).await;
+        if let Some(requested) = &args.refresh_base {
+            return refresh_task_base(&board, task, &task_dir, repo, requested, args.keep_draft).await;
+        }
+        return fetch_task_base(&board, task, &task_dir, repo).await;
     }
     if let Some(base) = &args.base_commit {
         let task = task.as_ref().context("a Board task is required for a review boundary")?;
@@ -897,6 +943,39 @@ mod tests {
         sh(&dir, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
         sh(&dir, &["checkout", "-q", "task"]);
         (dir, old, new)
+    }
+
+    #[test]
+    fn base_fetch_updates_only_the_origin_default_tracking_ref() {
+        let remote = repo("fetch-remote");
+        std::fs::write(remote.join("file"), "base").unwrap();
+        commit(&remote, "base");
+        sh(&remote, &["branch", "release"]);
+        let dir = repo("fetch-local");
+        sh(&dir, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        sh(&dir, &["fetch", "-q", "origin"]);
+        sh(&dir, &["checkout", "-q", "origin/release"]);
+        sh(&dir, &["checkout", "-qb", "local-task"]);
+        sh(&dir, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release"]);
+        begin_round(&dir, "JGT-7", 1).unwrap();
+        let old = head_commit(&dir).unwrap();
+        std::fs::write(remote.join("file"), "unrelated branch").unwrap();
+        commit(&remote, "other branch");
+        sh(&remote, &["checkout", "-q", "release"]);
+        std::fs::write(remote.join("prerequisite"), "merged").unwrap();
+        commit(&remote, "prerequisite");
+        sh(&remote, &["tag", "new-tag"]);
+        let new = head_commit(&remote).unwrap();
+        std::fs::write(dir.join("draft"), "unfinished").unwrap();
+        assert_eq!(fetch_base(&dir).unwrap(), new);
+        assert_eq!(head_commit(&dir).unwrap(), old);
+        assert_eq!(target(&dir, "refs/remotes/origin/task").unwrap(), Some(old.clone()));
+        assert_eq!(epoch_base(&dir, "JGT-7", 1).unwrap(), old);
+        assert!(target(&dir, "refs/tags/new-tag").unwrap().is_none());
+        assert_eq!(std::fs::read_to_string(dir.join("draft")).unwrap(), "unfinished");
+        assert!(!dir.join("prerequisite").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(remote).unwrap();
     }
 
     #[test]
