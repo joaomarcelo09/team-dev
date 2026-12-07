@@ -41,9 +41,12 @@ pub struct SnapshotArgs {
     /// Verify that the planned rounds have already been committed, without creating commits.
     #[arg(long, conflicts_with_all = ["diff", "begin", "plan"])]
     pub verify_commits: bool,
-    /// Fast-forward an untouched first round to a full commit ID on the fetched default branch.
+    /// Fast-forward a first round to a full commit ID on the fetched default branch.
     #[arg(long, conflicts_with_all = ["round", "diff", "begin", "plan", "verify_commits", "base_commit"])]
     pub refresh_base: Option<String>,
+    /// With --refresh-base: keep unstaged and untracked draft changes that do not overlap upstream.
+    #[arg(long, requires = "refresh_base")]
+    pub keep_draft: bool,
     /// With --diff: only the changed files and line counts.
     #[arg(long, requires = "diff")]
     pub stat: bool,
@@ -560,9 +563,15 @@ pub(crate) fn repositories(workspace: &Path, dir: &Path) -> Result<Vec<PathBuf>>
     Ok(repos)
 }
 
-/// Refresh only a clean task branch with a single open initial round. Keep the original
-/// epoch so a failed ref transaction can be retried with the same explicitly selected commit.
-fn refresh_base(dir: &Path, key: &str, branch: &str, requested: &str) -> Result<(i64, String)> {
+/// Git treats file/directory collisions as overlaps as well as exact path matches.
+fn draft_paths_overlap(left: &str, right: &str) -> bool {
+    left == right
+        || left.strip_prefix(right).is_some_and(|suffix| suffix.starts_with('/'))
+        || right.strip_prefix(left).is_some_and(|suffix| suffix.starts_with('/'))
+}
+
+/// Keep the original epoch so a failed ref transaction can be retried with the same commit.
+fn refresh_base(dir: &Path, key: &str, branch: &str, requested: &str, keep_draft: bool) -> Result<(i64, String)> {
     for name in ["GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"] {
         ensure!(std::env::var_os(name).is_none(), "unset {name} before refreshing the snapshot");
     }
@@ -592,7 +601,7 @@ fn refresh_base(dir: &Path, key: &str, branch: &str, requested: &str) -> Result<
     ensure!(
         rounds.len() == 1 && round.source_round == 1 && round.end.is_none()
             && round.start.as_deref() == Some(base_tree.as_str()),
-        "only an untouched first round without a saved end snapshot can be refreshed"
+        "only a first round without a saved end snapshot can be refreshed"
     );
     ensure!(head == base || head == requested, "task branch moved beyond its original base");
     git(dir, None, &["merge-base", "--is-ancestor", &base, requested])
@@ -604,18 +613,48 @@ fn refresh_base(dir: &Path, key: &str, branch: &str, requested: &str) -> Result<
     let clean = || -> Result<bool> {
         Ok(git(dir, None, &["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])?.is_empty())
     };
-    ensure!(clean()? && tree(dir)? == commit_tree(dir, &head)?, "task worktree or index is dirty");
+    let untracked = || git(dir, None, &["ls-files", "--others", "--exclude-standard", "-z"]);
+    let tracked_diff = || git(dir, None, &["diff", "--binary", "--no-renames", "--no-ext-diff",
+        "--no-textconv", "--ignore-submodules=none", "HEAD", "--"]);
+    let index_clean = || git(dir, None, &["diff", "--cached", "--quiet", "--ignore-submodules=none", "HEAD", "--"]);
+    let draft = if keep_draft {
+        index_clean().context("unstage or save staged work before refreshing a draft")?;
+        let untracked_paths = untracked()?;
+        if head == base && base != requested {
+            let tracked_paths = git(dir, None, &["diff", "--name-only", "--no-renames", "-z",
+                "--ignore-submodules=none", "HEAD", "--"])?;
+            let incoming = git(dir, None, &["diff", "--name-only", "--no-renames", "-z",
+                "--ignore-submodules=none", &base, requested, "--"])?;
+            let draft_paths: Vec<_> = tracked_paths.split('\0').chain(untracked_paths.split('\0'))
+                .filter(|path| !path.is_empty()).collect();
+            for path in incoming.split('\0').filter(|path| !path.is_empty()) {
+                ensure!(!draft_paths.iter().any(|draft| draft_paths_overlap(draft, path)),
+                    "upstream and the draft overlap at {path:?}; integrate this change separately before refreshing");
+            }
+        }
+        Some((tracked_diff()?, untracked_paths))
+    } else {
+        ensure!(clean()? && tree(dir)? == commit_tree(dir, &head)?, "task worktree or index is dirty");
+        None
+    };
     if base == requested {
         return Ok((epoch, base));
     }
     if head == base {
         ensure!(checked_out()? == branch_ref && head_commit(dir)? == base, "task branch changed before the fast-forward");
-        git(dir, None, &["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", requested])
-            .context("fast-forwarding the untouched task branch")?;
+        git(dir, None, &["-c", "submodule.recurse=false", "merge", "--ff-only", "--no-autostash",
+            "--no-overwrite-ignore", requested]).context("fast-forwarding the task branch")?;
     }
     let new_tree = commit_tree(dir, requested)?;
-    ensure!(checked_out()? == branch_ref && head_commit(dir)? == requested
-        && clean()? && tree(dir)? == new_tree, "task branch or worktree changed during refresh");
+    ensure!(checked_out()? == branch_ref && head_commit(dir)? == requested,
+        "task branch changed during refresh");
+    if let Some((tracked, paths)) = draft {
+        index_clean().context("task index changed during refresh")?;
+        ensure!(tracked_diff()? == tracked && untracked()? == paths,
+            "task draft changed during refresh; inspect the worktree before publishing a new epoch");
+    } else {
+        ensure!(clean()? && tree(dir)? == new_tree, "task worktree changed during refresh");
+    }
 
     let next = epoch + 1;
     let old_prefix = round_prefix(key, epoch, round.number, 1);
@@ -633,7 +672,7 @@ fn refresh_base(dir: &Path, key: &str, branch: &str, requested: &str) -> Result<
     Ok((next, requested.to_owned()))
 }
 
-async fn refresh_task_base(board: &Board, task: &Task, task_dir: &Path, repo: &Path, requested: &str) -> Result<()> {
+async fn refresh_task_base(board: &Board, task: &Task, task_dir: &Path, repo: &Path, requested: &str, keep_draft: bool) -> Result<()> {
     if matches!(board.actor, ActorRequest::User) {
         ensure!(!jgt_core::sandbox_token::is_present()
             && !Path::new(jgt_core::sandbox::SANDBOX_MARKER).exists(),
@@ -668,7 +707,7 @@ async fn refresh_task_base(board: &Board, task: &Task, task_dir: &Path, repo: &P
                 || worker.cwd.as_deref().is_some_and(|cwd| Path::new(cwd).starts_with(&task_dir)))
     }), "wait for the active task worker to finish before refreshing");
 
-    let (epoch, base) = refresh_base(&repo, &task.key, &branch, requested)?;
+    let (epoch, base) = refresh_base(&repo, &task.key, &branch, requested, keep_draft)?;
     println!("{} is ready on {branch} at {base} (snapshot epoch {epoch}, task cycle 1).", task.key);
     Ok(())
 }
@@ -696,7 +735,7 @@ pub async fn run(args: SnapshotArgs) -> Result<()> {
         let task_dir = task_worktree(workspace, Some(task), &key);
         let repos = repositories(workspace, &task_dir)?;
         let repo = if args.worktree.is_none() && repos.len() == 1 { &repos[0] } else { &dir };
-        return refresh_task_base(&board, task, &task_dir, repo, requested).await;
+        return refresh_task_base(&board, task, &task_dir, repo, requested, args.keep_draft).await;
     }
     if let Some(base) = &args.base_commit {
         let task = task.as_ref().context("a Board task is required for a review boundary")?;
@@ -864,13 +903,13 @@ mod tests {
     fn base_refresh_fast_forwards_and_keeps_the_old_open_epoch() {
         let (dir, old, new) = refresh_fixture("refresh");
         let old_rounds = epoch_rounds(&dir, "JGT-7", 1).unwrap();
-        assert_eq!(refresh_base(&dir, "JGT-7", "task", &new).unwrap(), (2, new.clone()));
+        assert_eq!(refresh_base(&dir, "JGT-7", "task", &new, false).unwrap(), (2, new.clone()));
         assert_eq!(head_commit(&dir).unwrap(), new);
         assert_eq!(git(&dir, None, &["rev-parse", "refs/heads/main"]).unwrap(), new);
         assert_eq!(git(&dir, None, &["status", "--porcelain"]).unwrap(), "");
         assert_eq!(epoch_base(&dir, "JGT-7", 1).unwrap(), old);
         assert_eq!(epoch_rounds(&dir, "JGT-7", 1).unwrap(), old_rounds);
-        assert_eq!(refresh_base(&dir, "JGT-7", "task", &new).unwrap(), (2, new.clone()));
+        assert_eq!(refresh_base(&dir, "JGT-7", "task", &new, false).unwrap(), (2, new.clone()));
         assert_eq!(begin_round(&dir, "JGT-7", 1).unwrap(), 1);
         std::fs::write(dir.join("tracked"), "task change").unwrap();
         save(&dir, "JGT-7", 1).unwrap();
@@ -881,20 +920,58 @@ mod tests {
     }
 
     #[test]
+    fn base_refresh_keeps_disjoint_unstaged_and_untracked_draft_files() {
+        let (dir, old, new) = refresh_fixture("refresh-draft");
+        std::fs::write(dir.join("tracked"), "draft tracked").unwrap();
+        std::fs::write(dir.join("new file"), "draft untracked").unwrap();
+        assert_eq!(refresh_base(&dir, "JGT-7", "task", &new, true).unwrap(), (2, new.clone()));
+        assert_eq!(refresh_base(&dir, "JGT-7", "task", &new, true).unwrap(), (2, new.clone()));
+        assert_eq!(epoch_base(&dir, "JGT-7", 1).unwrap(), old);
+        assert_eq!(std::fs::read_to_string(dir.join("tracked")).unwrap(), "draft tracked");
+        assert_eq!(std::fs::read_to_string(dir.join("new file")).unwrap(), "draft untracked");
+        assert_eq!(std::fs::read_to_string(dir.join("prerequisite")).unwrap(), "merged");
+        assert_eq!(git(&dir, None, &["status", "--porcelain"]).unwrap(), " M tracked\n?? \"new file\"");
+        assert_eq!(begin_round(&dir, "JGT-7", 1).unwrap(), 1);
+        save(&dir, "JGT-7", 1).unwrap();
+        let plan = commit_plan(&dir, "JGT-7").unwrap();
+        assert_eq!(plan.base_commit, new);
+        assert_eq!(plan.rounds[0].start_tree, commit_tree(&dir, &new).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn base_refresh_draft_refuses_staged_work_and_incoming_path_collisions() {
+        let (dir, old, new) = refresh_fixture("refresh-draft-collision");
+        std::fs::create_dir(dir.join("prerequisite")).unwrap();
+        let child = dir.join("prerequisite/draft");
+        std::fs::write(&child, "keep me").unwrap();
+        assert!(refresh_base(&dir, "JGT-7", "task", &new, true).unwrap_err().to_string().contains("overlap"));
+        assert_eq!(std::fs::read_to_string(child).unwrap(), "keep me");
+        std::fs::write(dir.join("tracked"), "my staged change").unwrap();
+        sh(&dir, &["add", "tracked"]);
+        let before = git(&dir, None, &["write-tree"]).unwrap();
+        assert!(refresh_base(&dir, "JGT-7", "task", &new, true).unwrap_err().to_string().contains("staged"));
+        assert_eq!(git(&dir, None, &["write-tree"]).unwrap(), before);
+        assert_eq!(head_commit(&dir).unwrap(), old);
+        assert_eq!(epochs(&dir, "JGT-7").unwrap(), [1]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn base_refresh_rejects_dirty_saved_and_diverged_task_work() {
         let (dir, old, new) = refresh_fixture("refresh-refuse");
         std::fs::write(dir.join("tracked"), "changed").unwrap();
-        assert!(refresh_base(&dir, "JGT-7", "task", &new).is_err());
+        assert!(refresh_base(&dir, "JGT-7", "task", &new, false).is_err());
         sh(&dir, &["add", "tracked"]);
         std::fs::write(dir.join("tracked"), "base").unwrap();
-        assert!(refresh_base(&dir, "JGT-7", "task", &new).is_err());
+        assert!(refresh_base(&dir, "JGT-7", "task", &new, false).is_err());
         assert_eq!(head_commit(&dir).unwrap(), old);
         sh(&dir, &["restore", "--staged", "tracked"]);
         std::fs::write(dir.join("untracked"), "keep me").unwrap();
-        assert!(refresh_base(&dir, "JGT-7", "task", &new).is_err());
+        assert!(refresh_base(&dir, "JGT-7", "task", &new, false).is_err());
         save(&dir, "JGT-7", 1).unwrap();
         commit(&dir, "task change");
-        assert!(refresh_base(&dir, "JGT-7", "task", &new).is_err());
+        assert!(refresh_base(&dir, "JGT-7", "task", &new, false).is_err());
         assert_eq!(epochs(&dir, "JGT-7").unwrap(), [1]);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -902,13 +979,13 @@ mod tests {
     #[test]
     fn base_refresh_can_finish_after_the_branch_was_fast_forwarded() {
         let (dir, old, new) = refresh_fixture("refresh-retry");
-        assert!(refresh_base(&dir, "JGT-7", "other", &new).is_err());
+        assert!(refresh_base(&dir, "JGT-7", "other", &new, false).is_err());
         sh(&dir, &["update-ref", "refs/remotes/origin/main", &old]);
-        assert!(refresh_base(&dir, "JGT-7", "task", &new).is_err());
+        assert!(refresh_base(&dir, "JGT-7", "task", &new, false).is_err());
         sh(&dir, &["update-ref", "refs/remotes/origin/main", &new]);
         sh(&dir, &["merge", "--ff-only", &new]);
         assert_eq!(epoch_base(&dir, "JGT-7", 1).unwrap(), old);
-        assert_eq!(refresh_base(&dir, "JGT-7", "task", &new).unwrap(), (2, new));
+        assert_eq!(refresh_base(&dir, "JGT-7", "task", &new, false).unwrap(), (2, new));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

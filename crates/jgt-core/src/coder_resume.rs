@@ -18,14 +18,19 @@ pub struct CoderResume {
     pub thread: String,
     pub model: String,
     pub effort: String,
+    /// The worker still had unfinished steps when its turn ended.
     pub resumable: bool,
 }
 
 fn default_role() -> String { "coder".into() }
 
 impl CoderResume {
+    pub fn needs_task_history(&self) -> bool {
+        !self.resumable && matches!(self.role.as_str(), "coder" | crate::team::GIT_CODER)
+    }
+
     /// Check the host-owned record against the live worker and its original launch scope.
-    pub fn matches(&self, parent: &crate::Session, worker: &crate::Session, task: Option<&crate::Task>, project: &Path, worktree: &Path, run: &Path) -> bool {
+    pub fn matches(&self, parent: &crate::Session, worker: &crate::Session, task: Option<&crate::Task>, project: &Path, worktree: &Path, run: &Path, events: &[crate::TaskEvent]) -> bool {
         let scope_matches = match (self.role.as_str(), task) {
             (crate::team::SPEC_BUILDER, None) => self.task.is_none() && worktree == project,
             ("coder" | "git-coder", Some(task)) => {
@@ -42,7 +47,13 @@ impl CoderResume {
             }
             _ => false,
         };
-        self.resumable && scope_matches && self.worker == worker.external_id
+        let eligible = self.resumable || task.is_some_and(|task| match self.role.as_str() {
+            "coder" => task.current_worker.is_none()
+                && latest_completed_turn(task, parent, worker, "coder", task.run_id.as_deref(), events),
+            crate::team::GIT_CODER => completed_git_handoff(task, parent, worker, events),
+            _ => false,
+        });
+        eligible && scope_matches && self.worker == worker.external_id
             && worker.role.as_deref() == Some(self.role.as_str()) && self.coordinator == parent.id
             && self.project == project && self.worktree == worktree && self.run == run
             && worker.parent_id.as_deref() == Some(&parent.id)
@@ -50,6 +61,51 @@ impl CoderResume {
             && worker.status == crate::SessionStatus::Disconnected
             && !worker.archived && worker.cwd.as_deref() == worktree.to_str()
     }
+}
+
+/// A completed push/PR turn can leave more authorized work for the same conversation.
+/// Board history identifies that handoff. It supplies no evidence or permission to merge.
+fn completed_git_handoff(task: &crate::Task, parent: &crate::Session, worker: &crate::Session, events: &[crate::TaskEvent]) -> bool {
+    use crate::TaskStatus;
+    let numbered_pr = task.pr_url.as_deref().and_then(|url| url.parse::<http::Uri>().ok())
+        .is_some_and(|uri| uri.scheme_str() == Some("https") && uri.host().is_some()
+            && ["/pull/", "/-/merge_requests/"].iter().any(|segment| {
+                uri.path().rsplit_once(segment)
+                    .is_some_and(|(_, number)| number.parse::<u64>().is_ok_and(|n| n > 0))
+            }));
+    task.status == TaskStatus::ToMerge && task.current_worker.is_none() && numbered_pr
+        && latest_completed_turn(task, parent, worker, crate::team::GIT_CODER, None, events)
+}
+
+fn latest_completed_turn(
+    task: &crate::Task,
+    parent: &crate::Session,
+    worker: &crate::Session,
+    role: &str,
+    run: Option<&str>,
+    events: &[crate::TaskEvent],
+) -> bool {
+    use crate::{Actor, TaskEventKind};
+
+    let relevant = |event: &&crate::TaskEvent| {
+        event.task_id == task.id && event.meta["skill"].as_str() == Some(role)
+    };
+    let started = events.iter().filter(relevant)
+        .filter(|event| event.kind == TaskEventKind::WorkerStarted)
+        .max_by_key(|event| event.id);
+    let Some(started) = started.filter(|event| {
+        event.meta["worker"].as_str() == Some(worker.external_id.as_str())
+            && matches!(&event.actor, Actor::Coordinator { session } if session == &parent.id)
+            && run.is_none_or(|run| event.meta["run"].as_str() == Some(run))
+    }) else {
+        return false;
+    };
+    events.iter().filter(relevant)
+        .filter(|event| event.kind == TaskEventKind::WorkerFinished && event.id > started.id
+            && event.meta["worker"].as_str() == Some(worker.external_id.as_str()))
+        .max_by_key(|event| event.id)
+        .is_some_and(|event| event.meta["ok"].as_bool() == Some(true)
+            && matches!(&event.actor, Actor::Worker { session } if session == &worker.id))
 }
 
 fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid coder continuation") }
@@ -149,7 +205,7 @@ mod tests {
             project:"/project".into(), worktree:"/project/.team/worktrees/jgt-1".into(),
             run:"/project/.team/runs/run".into(), round:1, thread:"thread".into(), model:"m".into(),
             effort:"low".into(), resumable:true };
-        let matches = |r: &CoderResume, t: &Task| r.matches(&parent, &worker, Some(t), &r.project, &r.worktree, &r.run);
+        let matches = |r: &CoderResume, t: &Task| r.matches(&parent, &worker, Some(t), &r.project, &r.worktree, &r.run, &[]);
         assert!(matches(&record, &task));
         task.review_rounds = 1;
         assert!(!matches(&record, &task));
@@ -159,15 +215,15 @@ mod tests {
         task.run_id = Some("run".into());
         let mut completed = record.clone(); completed.resumable = false;
         assert!(!matches(&completed, &task));
-        assert!(!record.matches(&parent, &worker, Some(&task), &record.project, Path::new("/project/other"), &record.run));
+        assert!(!record.matches(&parent, &worker, Some(&task), &record.project, Path::new("/project/other"), &record.run, &[]));
 
         let git_worker = session("worker", "git-coder", Some("parent"));
         let mut git_record = record.clone(); git_record.role = "git-coder".into();
         task.status = TaskStatus::ToMerge;
-        assert!(!record.matches(&parent, &git_worker, Some(&task), &record.project, &record.worktree, &record.run));
-        assert!(git_record.matches(&parent, &git_worker, Some(&task), &record.project, &record.worktree, &record.run));
-        assert!(!record.matches(&parent, &worker, Some(&task), &record.project, &record.worktree, &record.run));
+        assert!(!record.matches(&parent, &git_worker, Some(&task), &record.project, &record.worktree, &record.run, &[]));
+        assert!(git_record.matches(&parent, &git_worker, Some(&task), &record.project, &record.worktree, &record.run, &[]));
+        assert!(!record.matches(&parent, &worker, Some(&task), &record.project, &record.worktree, &record.run, &[]));
         task.status = TaskStatus::Done;
-        assert!(!git_record.matches(&parent, &git_worker, Some(&task), &record.project, &record.worktree, &record.run));
+        assert!(!git_record.matches(&parent, &git_worker, Some(&task), &record.project, &record.worktree, &record.run, &[]));
     }
 }

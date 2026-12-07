@@ -250,7 +250,7 @@ fn sandbox_coder_continuation_reuses_identity_and_rejects_duplicate_launches() {
     registration.parent = Some(parent.id.clone()); registration.harness = Harness::Codex;
     let worker = hub.register(&registration).unwrap();
     hub.end(&worker.id, &EndRequest { reason: "finished".into(), gone: false }).unwrap();
-    let record = jgt_core::coder_resume::CoderResume { worker:worker.external_id.clone(), role:"coder".into(), coordinator:parent.id.clone(), task:Some(task.id.clone()),
+    let mut record = jgt_core::coder_resume::CoderResume { worker:worker.external_id.clone(), role:"coder".into(), coordinator:parent.id.clone(), task:Some(task.id.clone()),
         project:project.clone(), worktree:worktree.clone(), run:project.join(".team/runs/check"), round:1,
         thread:"original-thread".into(), model:"model".into(), effort:"low".into(), resumable:true };
     jgt_core::coder_resume::save(&fixture.data, &record).unwrap();
@@ -262,6 +262,38 @@ fn sandbox_coder_continuation_reuses_identity_and_rejects_duplicate_launches() {
     assert!(plan.plan.args.windows(2).any(|args| args == ["--resume-thread", "original-thread"]));
     let wrong = WorkerStartRequest { cwd:".".into(), ..request.clone() };
     assert!(hub.worker_start_plan(&wrong).is_err());
+    record.resumable = false;
+    jgt_core::coder_resume::save(&fixture.data, &record).unwrap();
+    assert!(hub.worker_start_plan(&request).is_err(), "completed turn needs Board history");
+    let started = |external: &str, run: &str| {
+        hub.add_task_event(&task.id, None, &TaskEventRequest {
+            actor: as_session_for_test(&parent),
+            kind: TaskEventKind::WorkerStarted,
+            body: String::new(),
+            meta: serde_json::json!({"worker": external, "skill": "coder", "run": run}),
+        }).unwrap();
+    };
+    let finished = |ok| {
+        hub.add_task_event(&task.id, None, &TaskEventRequest {
+            actor: as_session_for_test(&worker),
+            kind: TaskEventKind::WorkerFinished,
+            body: String::new(),
+            meta: serde_json::json!({"worker": worker.external_id, "skill": "coder", "ok": ok}),
+        }).unwrap();
+    };
+    started(&worker.external_id, "other-run");
+    finished(true);
+    assert!(hub.worker_start_plan(&request).is_err(), "completed turn belongs to a different run");
+    started(&worker.external_id, "check");
+    finished(false);
+    assert!(hub.worker_start_plan(&request).is_err(), "completed record must match a successful turn");
+    started(&worker.external_id, "check");
+    finished(true);
+    set_status(&hub, &task.id, "review");
+    assert!(hub.worker_start_plan(&request).is_err(), "review must use its own flow");
+    set_status(&hub, &task.id, "working");
+    let plan = hub.worker_start_plan(&request).unwrap();
+    assert!(plan.plan.args.windows(2).any(|args| args == ["--resume-thread", "original-thread"]));
     hub.start_worker(&request).unwrap();
     assert!(hub.start_worker(&request).is_err());
     let grant = fs::read_dir(sandbox_token::dir(&fixture.data)).unwrap().flatten().filter_map(|e| e.file_name().into_string().ok())
@@ -270,6 +302,15 @@ fn sandbox_coder_continuation_reuses_identity_and_rejects_duplicate_launches() {
     registration.token = Some(token);
     let resumed = hub.register(&registration).unwrap();
     assert_eq!(resumed.id, worker.id);
+    hub.end(&worker.id, &EndRequest { reason: "finished".into(), gone: false }).unwrap();
+    started("other-coder", "check");
+    hub.add_task_event(&task.id, None, &TaskEventRequest {
+        actor: as_session_for_test(&parent),
+        kind: TaskEventKind::WorkerFinished,
+        body: String::new(),
+        meta: serde_json::json!({"worker": "other-coder", "skill": "coder", "ok": true}),
+    }).unwrap();
+    assert!(hub.worker_start_plan(&request).is_err(), "a later coder superseded the completed turn");
 }
 
 #[test]
@@ -311,6 +352,78 @@ fn sandbox_git_coder_continuation_reuses_identity_and_rejects_duplicate_launches
     registration.token = Some(token);
     let resumed = hub.register(&registration).unwrap();
     assert_eq!(resumed.id, worker.id);
+}
+
+
+#[test]
+fn completed_git_handoff_resumes_only_the_latest_worker_while_awaiting_merge() {
+    let fixture = Fixture::new();
+    let hub = fixture.open();
+    let project = fixture.project.canonicalize().unwrap();
+    let worktree = project.join(".team/worktrees/jgt-1");
+    fs::create_dir_all(&worktree).unwrap();
+    let token = coordinator_token(&fixture.data, &project);
+    let parent = hub.register(&register_req("handoff-parent", &project, Some("coordinator"), Some(token.clone()))).unwrap();
+    let task = fixture.task(&hub);
+    hub.db.board::<_, rusqlite::Error>(|b| b.c.execute(
+        "UPDATE tasks SET status='to_merge', run_id='check', pr_url='https://github.com/example/repo/pull/86' WHERE id=?1",
+        [&task.id],
+    )).unwrap();
+    let (grant, launch) = sandbox_token::issue_launch(&fixture.data, &project, Some("git-coder"), Some(&parent.id), Some("handoff-worker"), false).unwrap();
+    hub.db.board(|b| b.reserve_worker(&launch, None, None)).unwrap();
+    let credential = sandbox_token::worker_credential(&fixture.data, &grant, Harness::Codex).unwrap();
+    let mut registration = register_req("handoff-worker", &worktree, Some("git-coder"), Some(credential));
+    registration.parent = Some(parent.id.clone());
+    registration.harness = Harness::Codex;
+    let worker = hub.register(&registration).unwrap();
+    let log = |kind, actor, external: &str| {
+        hub.add_task_event(&task.id, None, &TaskEventRequest {
+            actor: ActorRequest::Session { session: actor }, kind, body: String::new(),
+            meta: serde_json::json!({"worker": external, "skill": "git-coder", "ok": true}),
+        }).unwrap();
+    };
+    hub.end(&worker.id, &EndRequest { reason: "finished".into(), gone: false }).unwrap();
+    let legacy_record = jgt_core::coder_resume::CoderResume {
+        worker: worker.external_id.clone(), role: "git-coder".into(), coordinator: parent.id.clone(),
+        task: Some(task.id.clone()), project: project.clone(), worktree: worktree.clone(),
+        run: project.join(".team/runs/check"), round: 1, thread: "handoff-thread".into(),
+        model: "model".into(), effort: "low".into(), resumable: false,
+    };
+    jgt_core::coder_resume::save(&fixture.data, &legacy_record).unwrap();
+    let req = WorkerStartRequest {
+        token, parent: parent.id.clone(), session_id: worker.external_id.clone(), resume_worker: Some(worker.id.clone()),
+        skill: "git-coder".into(), task: "Resume PR handoff".into(), brief_file: ".team/runs/check/brief".into(),
+        cwd: ".team/worktrees/jgt-1".into(), run_dir: ".team/runs/check".into(), worktree: Some("jgt-1".into()),
+        task_id: Some(task.id.clone()), review_round: None, model: None, effort: None,
+    };
+    assert!(hub.worker_start_plan(&req).is_err(), "closed record requires a matching handoff in task history");
+    for _ in 0..2 {
+        log(TaskEventKind::WorkerStarted, parent.id.clone(), &worker.external_id);
+        log(TaskEventKind::WorkerFinished, worker.id.clone(), &worker.external_id);
+        let set_pr = |url| {
+            hub.db.board::<_, rusqlite::Error>(|b| b.c.execute("UPDATE tasks SET pr_url=?2 WHERE id=?1", rusqlite::params![task.id, url])).unwrap();
+        };
+        set_pr("https://github.com/example/repo/pull/new/jgt/jgt-1");
+        assert!(hub.worker_start_plan(&req).is_err(), "a creation shortcut is not a recorded PR");
+        set_pr("https://github.com/example/repo/pull/86");
+        let plan = hub.worker_start_plan(&req).unwrap();
+        assert!(plan.plan.args.windows(2).any(|args| args == ["--resume-thread", "handoff-thread"]));
+        hub.start_worker(&req).unwrap();
+        assert!(hub.start_worker(&req).is_err(), "an unused continuation reservation excludes duplicates");
+        let unused = fs::read_dir(sandbox_token::dir(&fixture.data)).unwrap().flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .find(|name| sandbox_token::launch(&fixture.data, name).is_some_and(|l|
+                l.external_id.as_deref() == Some("handoff-worker") && l.resume && l.harness.is_none()))
+            .unwrap();
+        registration.token = Some(sandbox_token::worker_credential(&fixture.data, &unused, Harness::Codex).unwrap());
+        assert_eq!(hub.register(&registration).unwrap().id, worker.id);
+        hub.end(&worker.id, &EndRequest { reason: "finished".into(), gone: false }).unwrap();
+    }
+    set_status(&hub, &task.id, "done");
+    assert!(hub.worker_start_plan(&req).is_err());
+    set_status(&hub, &task.id, "to_merge");
+    log(TaskEventKind::WorkerStarted, parent.id.clone(), "new-git-worker");
+    assert!(hub.worker_start_plan(&req).is_err(), "a newer worker supersedes the completed handoff");
 }
 
 

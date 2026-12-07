@@ -200,6 +200,9 @@ jg-team-dev worker coder --task "fix navbar color" --brief-file .team/briefs/nav
   more, and order the work yourself: for example coder, then reviewer.
 - **Findings go to one fresh coder**: group all findings to be fixed into one brief, with the
   **path** of the result file that holds them. Never resume the old coder or split the fix round.
+- For feedback received while a task is still in Working, resume the latest coder on that run
+  with a brief covering the requested changes. A completed worker turn can still receive feedback
+  in the same coding round.
 - When a coder returns `complexity_discovered`, investigate and give that same coder the missing
   context in a continuation brief. Ask the user only when a decision needs their input.
 - When the user talks to a worker directly you get a summary, marked
@@ -255,8 +258,9 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
   to finish before pausing. The prerequisite must be queued by the user like any other card.
   When all prerequisites are Done, reacquire a slot with `task_update dependency_paused=false`
   and resume the original coder in the same task and run. Make sure the worktree includes the
-  prerequisite changes before testing or review. Use the snapshot base refresh procedure only
-  for an untouched first round and report any integration blocker on a worktree with task changes.
+  prerequisite changes before testing or review. Use the snapshot base refresh procedure during
+  the first Working cycle. Pass `--keep-draft` when preserving unfinished changes and report any
+  overlap that prevents the fast-forward.
 - **Keep the queue moving**: after every move past Review (into a git column or Done), finished run,
   user review response or split, and before ending any turn, run `task_list status=on_queue` and take the next task
   (WIP permitting; git columns do not count toward WIP). The hub reminder `N task(s) are on the queue`

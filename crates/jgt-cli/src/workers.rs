@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use jgt_core::{
     Harness, HubClient, Session, SessionStatus, Task, TaskEventKind,
     api::{
-        ActorRequest, PatchTaskRequest, SessionsResponse, TaskEventRequest, WorkerStartRequest,
+        ActorRequest, PatchTaskRequest, SessionsResponse, TaskEventRequest, TaskEventsResponse, WorkerStartRequest,
         WorkerStartResponse,
     },
     client::encode_query,
@@ -651,7 +651,14 @@ async fn start_on_host(
         let task = prepared.task.as_ref();
         let record = jgt_core::coder_resume::load(&paths::data_dir(), &worker.external_id)
             .context("no host-owned continuation record for this coder")?;
-        anyhow::ensure!(record.matches(&parent, &worker, task, &sandbox_project(&parent)?, &prepared.cwd.canonicalize()?, &prepared.run.dir.canonicalize()?), "the coder continuation does not match the current task, round, run or worktree");
+        let history = match task {
+            Some(task) if record.needs_task_history() => {
+                let response: TaskEventsResponse = client.get(&task_path(&parent, &task.id, "/events")?).await?;
+                response.events
+            }
+            _ => Vec::new(),
+        };
+        anyhow::ensure!(record.matches(&parent, &worker, task, &sandbox_project(&parent)?, &prepared.cwd.canonicalize()?, &prepared.run.dir.canonicalize()?, &history), "the coder continuation does not match the current task, round, run or worktree");
         Some(record)
     } else { None };
     let briefs = paths::data_dir().join("briefs");

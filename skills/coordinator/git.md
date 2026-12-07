@@ -93,16 +93,17 @@ Never commit, merge or push on the default branch, never force-push (`--force`,
 `--force-with-lease`, `+refspec`), never rewrite published history or delete branches the team did
 not create. Treat `PR_LINK_REQUIRED` and bounded waiting as handoffs, not failed Git steps. For actual failures such as a rejected push, missing authentication or merge conflict, stop and report the completed steps and actionable blocker. Default-team approval requirements remain unchanged.
 
-If a coder stops before making any changes because its base lacks merged prerequisites, fetch the
+If a coder stops because its base lacks merged prerequisites, fetch the
 trusted origin default branch and verify the prerequisite commits are ancestors of the full commit
 ID you intend to use. With the task still in its first Working cycle and no active worker, run
 `jg-team-dev snapshot --task JGT-n --refresh-base <full-commit-id>`. For a multi-repository
-task, select each affected repository with `--worktree "<repository worktree>"`. This procedure
-fast-forwards the bound task branch only if its index and worktree are clean and its latest epoch
-has no saved end snapshot. It retains the original snapshot refs and starts a new epoch in the
-same task cycle. If interrupted after the fast-forward, repeat the same command with the same
-commit ID. A failure blocks resumption until resolved through this procedure. After success,
-resume the same coder with the new base and prerequisite context.
+task, select each affected repository with `--worktree "<repository worktree>"`. The branch must
+be eligible for a fast-forward, with a clean index and no saved end snapshot. If there is unfinished
+work, add `--keep-draft` to preserve unstaged edits and untracked files. The command stops before
+the fast-forward when draft paths overlap incoming changes. It retains the original snapshot refs
+and starts a new epoch in the same task cycle. If interrupted after the fast-forward, repeat the
+same command with the same commit ID. After success, resume the same coder with the new base
+and prerequisite context.
 
 The task worker opens an immutable snapshot boundary before a coder starts. A second coder in the
 same unfinished task cycle reuses that boundary. After each cycle's review and any team-mode test results are
@@ -187,8 +188,9 @@ check the actual live policy and tools.
      to register or wait for the PR.
      If an older worker returns `PR_LINK_REQUIRED`, handle the shared handoff below before generic blocked
      handling. If merge is OFF and not yet approved, finish the authorized open-PR step and leave
-     the card at To merge; do not treat open-PR authorization as merge approval. Resume the handoff
-     when merge is authorized. A card routed to Done by default-team auto-routing is not proof that
+     the card at To merge. A worker result of `completed` can mean its authorized steps finished
+     while the PR is open. When merge is authorized, resume the latest Git-coder for the task with
+     the registered PR and reviewed head in the brief. Require a new pipeline and provider check. A card routed to Done by default-team auto-routing is not proof that
      the PR has merged; finish the returned Git steps and verify the matching PR before reporting Done.
      - For independent teams, Review routes to To merge for authorized Git work. Keep the card
        there while the PR is open or its pipeline state is being reported. Move it to Done only

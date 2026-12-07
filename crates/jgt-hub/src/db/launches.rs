@@ -188,8 +188,12 @@ impl Board<'_> {
             Some(id) => Some(self.task(id)?.ok_or_else(denied)?),
             None => None,
         };
+        let history = match task.as_ref() {
+            Some(task) if record.needs_task_history() => self.events(&task.id)?,
+            _ => Vec::new(),
+        };
         if !parent.status.is_connected() || !self.current_parent(Some(&parent.id), launch.project.to_str())?
-            || !record.matches(&parent, &worker, task.as_ref(), &launch.project, &record.worktree, &record.run)
+            || !record.matches(&parent, &worker, task.as_ref(), &launch.project, &record.worktree, &record.run, &history)
             || launch.external_id.as_deref() != Some(worker.external_id.as_str())
             || launch.role.as_deref() != worker.role.as_deref() {
             return Err(denied());

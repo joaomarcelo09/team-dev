@@ -1493,7 +1493,12 @@ impl Hub {
             };
             let record = jgt_core::coder_resume::load(&self.data_dir, &worker.external_id)
                 .map_err(|_| HubError::Forbidden("no host-owned continuation record for this coder".into()))?;
-            if !record.matches(parent, &worker, task.as_ref(), &project, &cwd, &run_dir) {
+            let history = match task.as_ref() {
+                Some(task) if record.needs_task_history() =>
+                    self.db.board(|b| b.events(&task.id))?,
+                _ => Vec::new(),
+            };
+            if !record.matches(parent, &worker, task.as_ref(), &project, &cwd, &run_dir, &history) {
                 return Err(HubError::Forbidden("worker continuation is unavailable or does not match the current task or run".into()));
             }
             Some(record)
