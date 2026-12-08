@@ -429,6 +429,8 @@ Use `JGT_RUNTIME_DIR` (keep it short: unix socket paths are limited to ~100 byte
 Files at runtime: database `~/.local/share/jg-team-dev/jg-team-dev.db`, socket
 `$XDG_RUNTIME_DIR/jg-team-dev/hub.sock`, config `~/.config/jg-team-dev/config.toml`.
 
+The hub persists a Coordinator's initial turn as running when it first becomes active and records its completion when the turn finishes. On older databases, an initial turn recorded as completed without a reply may actually have been unfinished; migration preserves the recorded completion, so queued input may be delivered early in that ambiguous case.
+
 ## License
 
 MIT

@@ -1487,6 +1487,65 @@ fn mirrored_idle_reply_keeps_initial_turn_with_pending_question() {
 }
 
 #[test]
+fn coordinator_initial_turn_completes_without_mirrored_reply() {
+    let hub = hub();
+    let session = register(&hub, Harness::ClaudeCode, "initial-turn", None);
+    hub.claim_coordinator(&session.id).unwrap();
+    hub.set_state(&session.id, &StateRequest { status: SessionStatus::Active, last_reply: None }).unwrap();
+    let conversation = hub.db.open_conversation("/tmp/project", &session.id, "desktop").unwrap();
+    let initial = hub.db.conversation_turns(&conversation.id).unwrap()[0].clone();
+    let queued = hub.send_from_user(&session.id, "next").unwrap();
+    let next = hub.db.turn_for_legacy_message(&conversation.id, queued.id).unwrap().unwrap();
+    assert_eq!(initial.status, "running");
+    assert!(!hub.db.claim_turn(&conversation.id, next.id).unwrap());
+    hub.set_state(&session.id, &StateRequest { status: SessionStatus::Idle, last_reply: Some("finished".into()) }).unwrap();
+    hub.set_state(&session.id, &StateRequest { status: SessionStatus::Active, last_reply: None }).unwrap();
+    assert_eq!(hub.db.conversation_turn(&conversation.id, initial.id).unwrap().unwrap().status, "completed");
+    assert!(hub.db.claim_turn(&conversation.id, next.id).unwrap());
+}
+
+#[test]
+fn coordinator_initial_turn_completes_without_final_reply() {
+    let hub = hub();
+    let session = register(&hub, Harness::ClaudeCode, "initial-no-reply", None);
+    hub.claim_coordinator(&session.id).unwrap();
+    hub.set_state(&session.id, &StateRequest { status: SessionStatus::Active, last_reply: None }).unwrap();
+    let conversation = hub.db.open_conversation("/tmp/project", &session.id, "desktop").unwrap();
+    let initial = hub.db.conversation_turns(&conversation.id).unwrap()[0].clone();
+    let queued = hub.send_from_user(&session.id, "next").unwrap();
+    let next = hub.db.turn_for_legacy_message(&conversation.id, queued.id).unwrap().unwrap();
+    assert!(!hub.db.claim_turn(&conversation.id, next.id).unwrap());
+    hub.set_state(&session.id, &StateRequest { status: SessionStatus::Idle, last_reply: None }).unwrap();
+    assert_eq!(hub.db.conversation_turn(&conversation.id, initial.id).unwrap().unwrap().status, "completed");
+    assert!(hub.db.claim_turn(&conversation.id, next.id).unwrap());
+    hub.set_state(&session.id, &StateRequest { status: SessionStatus::Active, last_reply: None }).unwrap();
+    let message = hub.agent_message(&session.id, &AgentMessageRequest { kind: MessageKind::Text, body: "next turn".into(), meta: serde_json::Value::Null }).unwrap();
+    let history = hub.db.desktop_messages(&session.id, &conversation.id, None, 100).unwrap();
+    assert_eq!(history.iter().find(|m| m.message.id == message.id).unwrap().turn_id, Some(next.id));
+}
+
+#[test]
+fn coordinator_idle_without_reply_preserves_pending_question() {
+    let hub = hub();
+    let session = register(&hub, Harness::ClaudeCode, "initial-question", None);
+    hub.claim_coordinator(&session.id).unwrap();
+    hub.set_state(&session.id, &StateRequest { status: SessionStatus::Active, last_reply: None }).unwrap();
+    let conversation = hub.db.open_conversation("/tmp/project", &session.id, "desktop").unwrap();
+    let initial = hub.db.conversation_turns(&conversation.id).unwrap()[0].clone();
+    let queued = hub.send_from_user(&session.id, "next").unwrap();
+    let next = hub.db.turn_for_legacy_message(&conversation.id, queued.id).unwrap().unwrap();
+    let question = hub.ask(&session.id, &QuestionRequest { kind: MessageKind::Question, prompt: "Continue?".into(), options: vec![], meta: serde_json::Value::Null, timeout_secs: Some(60) }).unwrap();
+    hub.set_state(&session.id, &StateRequest { status: SessionStatus::Idle, last_reply: None }).unwrap();
+    assert_eq!(hub.db.conversation_turn(&conversation.id, initial.id).unwrap().unwrap().status, "running");
+    assert!(!hub.db.claim_turn(&conversation.id, next.id).unwrap());
+    hub.answer(&question.id, "yes").unwrap();
+    hub.set_state(&session.id, &StateRequest { status: SessionStatus::Active, last_reply: None }).unwrap();
+    hub.set_state(&session.id, &StateRequest { status: SessionStatus::Idle, last_reply: None }).unwrap();
+    assert_eq!(hub.db.conversation_turn(&conversation.id, initial.id).unwrap().unwrap().status, "completed");
+    assert!(hub.db.claim_turn(&conversation.id, next.id).unwrap());
+}
+
+#[test]
 fn final_reply_is_mirrored_only_for_turns_started_from_the_app() {
     let hub = hub();
     let s = register(&hub, Harness::ClaudeCode, "s1", None);

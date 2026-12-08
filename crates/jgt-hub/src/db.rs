@@ -13,7 +13,7 @@ use jgt_core::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{path::Path, sync::Mutex};
 
-pub(crate) const SCHEMA_VERSION: i64 = 34;
+pub(crate) const SCHEMA_VERSION: i64 = 35;
 pub(crate) const LEGACY_COORDINATOR_HANDOFF: &str = "handed off to workspace scheduler";
 
 const PIPELINE_ROUNDS_SCHEMA: &str = r#"
@@ -284,7 +284,8 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (31, launches::EXECUTOR_SCHEMA),
     (32, launches::SUPERVISOR_SCHEMA),
     (33, conversations::CLAIM_OWNER_SCHEMA),
-    (34, conversations::PENDING_QUESTION_TRIGGER),
+    (34, conversations::ACTIVE_INITIAL_TURNS),
+    (35, conversations::PENDING_QUESTION_TRIGGER),
 ];
 
 /// Columns selected for a `Session`, including the computed counters.
@@ -552,14 +553,28 @@ impl Db {
             conn.execute_batch(launches::EXECUTOR_SCHEMA)?;
             conn.execute_batch(launches::SUPERVISOR_SCHEMA)?;
             conn.execute_batch(conversations::CLAIM_OWNER_SCHEMA)?;
+            conn.execute_batch(conversations::ACTIVE_INITIAL_TURNS)?;
             conn.execute_batch(conversations::PENDING_QUESTION_TRIGGER)?;
             ensure_task_display_metadata(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         } else if version < SCHEMA_VERSION {
             for (to, sql) in MIGRATIONS.iter().filter(|(to, _)| *to > version) {
-                if matches!(*to, 32 | 33) {
+                if *to == 35 {
                     let tx = conn.unchecked_transaction()?;
+                    tx.execute_batch(conversations::ACTIVE_INITIAL_TURNS)?;
                     tx.execute_batch(sql)?;
+                    tx.pragma_update(None, "user_version", to)?;
+                    tx.commit()?;
+                    continue;
+                } else if matches!(*to, 32 | 33) {
+                    let tx = conn.unchecked_transaction()?;
+                    let (table, column) = if *to == 32 { ("sandbox_launches", "supervisor") } else { ("conversation_turns", "claim_owner") };
+                    let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)", params![table, column], |row| row.get(0))?;
+                    if !exists {
+                        tx.execute_batch(sql)?;
+                    } else if *to == 33 {
+                        tx.execute_batch(sql.strip_prefix("\nALTER TABLE conversation_turns ADD COLUMN claim_owner TEXT;\n").unwrap())?;
+                    }
                     tx.pragma_update(None, "user_version", to)?;
                     tx.commit()?;
                     continue;
@@ -572,9 +587,12 @@ impl Db {
                     tx.pragma_update(None, "user_version", to)?;
                     tx.commit()?;
                     continue;
-                } else if *to == 29 {
+                } else if *to == 29 || *to == 30 {
                     let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversation_turns') WHERE name = 'interrupted')", [], |row| row.get(0))?;
                     if !exists {
+                        conn.execute_batch("ALTER TABLE conversation_turns ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0;")?;
+                    }
+                    if *to == 30 {
                         conn.execute_batch(sql)?;
                     }
                 } else if *to == 23 {
