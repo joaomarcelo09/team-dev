@@ -1375,7 +1375,7 @@ mod tests {
     #[test]
     fn secret_checks_reject_sensitive_files_and_literal_values() {
         assert!(!secret_line("settings.txt", "API_KEY=example-placeholder"));
-        assert!(secret_line("settings.txt", "TOKEN='a9B7c5D3e1F0g2H4'"));
+        assert!(secret_line("settings.txt", "TOKEN=aaaaaaaaaaaaaaaa"));
         for line in [
             "TOKEN=process.env.API_TOKEN",
             "PASSWORD=your_password",
@@ -1390,7 +1390,7 @@ mod tests {
             assert!(secret_line("settings.yaml", line));
         }
         for line in [
-            "tokens_in: \"a9B7c5D3e1F0g2H4\",",
+            "tokens_in: \"aaaaaaaaaaaaaaaa\"",
             "tokens_out: \"outcome.tokens_out\",",
             "tokens_in = outcome.tokens_in;",
             "api_token: outcome.tokens_out,",
