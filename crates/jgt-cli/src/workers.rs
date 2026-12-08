@@ -379,6 +379,19 @@ async fn prepare_worker_start(
     if let Some(task) = &task {
         anyhow::ensure!(task.blocked_by.is_empty(), "{} is blocked by {}", task.key, task.blocked_by.join(", "));
         anyhow::ensure!(!task.dependency_paused, "{} must reacquire a WIP slot before continuing", task.key);
+        if args.skill == "reviewer" {
+            anyhow::ensure!(
+                task.status == jgt_core::TaskStatus::Review,
+                "{} is in {}. Move the card to Review through the Board before starting its reviewer.",
+                task.key,
+                task.status.label()
+            );
+            anyhow::ensure!(
+                task.review_result.is_none(),
+                "{} already has a result for this review round. Follow that result on the Board.",
+                task.key
+            );
+        }
     }
     if args.skill == "coder" {
         let all: SessionsResponse = client
@@ -2082,6 +2095,25 @@ mod tests {
             1,
             "the brief is in the run"
         );
+
+        let task = Task::new(
+            project.to_str().unwrap(),
+            177,
+            "Gameplay review",
+            jgt_core::TaskStatus::Working,
+        );
+        let socket = dir.join("working.sock");
+        let hub = fake_hub(&socket, vec![serde_json::to_string(&task).unwrap()]).await;
+        let mut args = args;
+        args.task_id = Some(task.key);
+        let err = request_worker_start(&HubClient::new(socket), &args, "Review it.", &parent, "the-token")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Move the card to Review through the Board"));
+        let requests = hub.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /v1/tasks/JGT-177?"));
+        assert_eq!(std::fs::read_dir(project.join(".team/runs")).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

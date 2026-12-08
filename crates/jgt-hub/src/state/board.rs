@@ -169,6 +169,35 @@ fn task_worktree_branch(task: &Task, expected: &str) -> HubResult<String> {
     Ok(branch.clone())
 }
 
+fn verify_review_only_worktrees(task: &Task) -> HubResult<()> {
+    use jgt_core::commit_plan::{commit_tree, epoch_base, epoch_rounds, epochs, head_commit};
+    let rejected = || HubError::Conflict("review-only work requires a clean task branch at its original snapshot base".into());
+    for (path, _) in task_worktrees(task)? {
+        let epoch = *epochs(&path, &task.key).map_err(|_| rejected())?.last().ok_or_else(rejected)?;
+        let base = epoch_base(&path, &task.key, epoch).map_err(|_| rejected())?;
+        let rounds = epoch_rounds(&path, &task.key, epoch).map_err(|_| rejected())?;
+        let tree = commit_tree(&path, &base).map_err(|_| rejected())?;
+        if head_commit(&path).map_err(|_| rejected())? != base
+            || rounds.len() != 1
+            || !rounds.values().all(|round| round.source_round == 1
+                && round.start.as_deref() == Some(tree.as_str())
+                && round.end.as_deref().is_none_or(|end| end == tree))
+        {
+            return Err(rejected());
+        }
+        let git = |args: &[&str]| {
+            std::process::Command::new("git").arg("-C").arg(&path).args(args).output()
+                .map_err(|_| rejected())
+        };
+        let merged = git(&["merge-base", "--is-ancestor", &base, "refs/remotes/origin/HEAD"])?;
+        let status = git(&["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])?;
+        if !merged.status.success() || !status.status.success() || !status.stdout.is_empty() {
+            return Err(rejected());
+        }
+    }
+    Ok(())
+}
+
 fn boundary_matches_worktree(task: &Task, boundary: &ReviewBoundary) -> HubResult<()> {
     let repos = task_worktrees(task)?;
     if boundary.repositories.is_empty() && repos.len() != 1 {
@@ -1278,6 +1307,9 @@ impl Hub {
             )));
         }
         let actor = Self::writer_actor(resolved_actor)?;
+        if let Some(evidence) = req.reason.as_deref().and_then(|reason| reason.trim().strip_prefix("review-only:")) {
+            return self.move_review_only(&task, &actor, req, evidence.trim(), config.team.wip_limit(Path::new(&task.workspace)));
+        }
         // A CI repair is the only team-initiated route back from To merge. The provider
         // observation is made outside the database lock and rechecked in the transaction.
         let ci_fix_start = team_type == TeamType::Independent
@@ -1781,6 +1813,64 @@ impl Hub {
         })
     }
 
+    fn move_review_only(&self, task: &Task, actor: &Actor, req: &MoveTaskRequest, evidence: &str, wip_limit: u8) -> HubResult<MoveResponse> {
+        use jgt_core::ReviewScopeKind;
+        use TaskStatus::{Done, Review, ToMerge};
+        if evidence.is_empty() || !matches!(req.to, Done | Review) {
+            return Err(HubError::BadRequest("review-only moves need an evidence summary or a reason to reopen, and a target of Review or Done".into()));
+        }
+        let mut changes = Changes::default();
+        self.db.board(|b| {
+            let mut task = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
+            ensure_task_can_run(&task)?;
+            let from = task.status;
+            if !matches!(from, Review | ToMerge) || task.archived || task.current_worker.is_some()
+                || task.snapshot_round() != 1 || task.pr_url.is_some() || !task.repository_prs.is_empty()
+            {
+                return Err(HubError::Conflict("review-only moves require an idle first round in Review or To merge without a pull request".into()));
+            }
+            let cycle = b.review_cycle(&task.id)?;
+            if b.review_boundary(&task.id, cycle, 1)?.is_some()
+                || b.task_merge_binding(&task.id)?.is_some_and(|binding| binding.reviewed_tree.is_some())
+            {
+                return Err(HubError::Conflict("this task has a reviewed Git boundary".into()));
+            }
+            let review = task.review_result.as_ref()
+                .ok_or_else(|| HubError::Conflict("review-only moves need a recorded review".into()))?;
+            if req.to == Done && (task.waiting.is_some()
+                || review.decision != ReviewDecision::Approved || !review.findings.is_empty()
+                || review.scope.as_ref().is_none_or(|scope| scope.kind != ReviewScopeKind::Full || scope.reviewed.trim().is_empty()))
+            {
+                return Err(HubError::Conflict("review-only completion needs a full approved review covering the task's acceptance evidence".into()));
+            }
+            if req.to == Review && from == ToMerge && b.count_in_progress(&task.workspace, &task.id)? >= i64::from(wip_limit) {
+                return Err(HubError::Conflict("free a WIP slot before returning the task to Review".into()));
+            }
+            verify_review_only_worktrees(&task)?;
+            self.apply_move(b, &mut task, req.to, actor, &mut changes)?;
+            b.save(&task)?;
+            b.place(&task.id, &task.workspace, req.to, req.position)?;
+            b.clear_task_merge_binding(&task.id)?;
+            changes.log(b, &task.id, TaskEventKind::Moved, actor, evidence, json!({
+                "from": from, "to": req.to, "reason": req.reason, "review_only": true, "review_cycle": cycle,
+            }))?;
+            if req.to == Done {
+                for id in b.dependent_ids(&task.id)? {
+                    changes.task(&id);
+                }
+            }
+            Ok::<_, HubError>(())
+        })?;
+        self.publish(changes);
+        Ok(MoveResponse {
+            task: self.task(&task.id, None)?,
+            coordinator: None,
+            queued: false,
+            git_steps: Vec::new(),
+            branch: None,
+        })
+    }
+
     /// Posts a `notify` message in the Coordinator's chat for a task reaching Done or getting
     /// *Waiting for you*: it shows in the chat, and the notifier turns it into a desktop
     /// notification like any other (no second notification path).
@@ -1948,7 +2038,7 @@ impl Hub {
             // Moving an archived task brings it back on the Board.
             task.archived = false;
         }
-        if from == Done || (from.is_git_stage() && !to.is_past_review()) {
+        if from == Done || (from.is_git_stage() && !to.is_past_review()) || (from == Review && to == Review) {
             // Reopened: a fresh start (decision 3).
             task.review_rounds = 0;
             b.c.execute("DELETE FROM task_completed_reviews WHERE task_id = ?1", [&task.id])?;
@@ -1959,6 +2049,9 @@ impl Hub {
             task.review_result = None;
             task.waiting = None;
             task.done_at = None;
+            if from == Review && to == Review {
+                b.c.execute("UPDATE sandbox_launches SET retired = 1 WHERE task_id = ?1", [&task.id])?;
+            }
         }
         if from == Review && to == Working {
             // Only a completed review starts another review-fix round. Retesting an

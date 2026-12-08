@@ -116,6 +116,28 @@ and starts a new epoch in the same task cycle. If interrupted after the fast-for
 same command with the same commit ID. After success, resume the same coder with the new base
 and prerequisite context.
 
+## Review-only tasks
+
+Use this for a card whose approved scope calls for reviewing an existing merged candidate and
+recording evidence without changing project files. Create the task worktree from the trusted
+default branch and record its initial boundary with `jg-team-dev snapshot --task JGT-n --begin`.
+Move the card to Review, brief the reviewer on the exact candidate revision and required evidence,
+and record the review with its actual scope. Keep evidence in the task log or run artifacts.
+
+Once all acceptance checks are evidenced and the reviewer records a full approval with no
+findings, use `task_move` to Done with `reason="review-only: <candidate revision and evidence recorded>"`.
+The hub checks that the task worktrees are clean at their saved bases and there is no commit
+boundary or PR for this task. This move returns no Git steps.
+
+If a limited result was recorded, keep the missing scenarios visible. When evidence becomes
+available, use `task_move` to Review with `reason="review-only: <why another review is needed>"`.
+Use the same move for a review-only card routed into To merge before any Git work happened.
+The hub preserves the prior result in the activity log and opens a fresh review cycle. A task
+whose specification requires human live-gameplay observations needs those observations before
+completion. This flow does not apply when there are implementation changes to ship.
+
+## Review boundary commits
+
 The task worker opens an immutable snapshot boundary before a coder starts. A second coder in the
 same unfinished task cycle reuses that boundary. After each cycle's review and any team-mode test results are
 recorded (including a review that requests changes), save its end boundary before moving the card

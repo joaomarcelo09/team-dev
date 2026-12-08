@@ -236,7 +236,10 @@ they do not verify a merge.
 
 Existing independent-team cards in hidden To commit, To push or To open PR columns stay there.
 Ignore them: do not migrate or delete them, and do not dispatch Git steps for them. The hub checks
-every gate: **a refusal (409 or 403) is final.** Report it to the user; never work around it.
+every gate. Stop the refused action and read the current task and error. Use the supported Board
+transition to satisfy an unmet prerequisite when the task is ready. Do not repeat the refused
+request against the same state. Report the blocker when the Board or available evidence cannot
+satisfy the prerequisite.
 
 **Independent CI failure:** When the Git-coder returns `pipeline.status=failed`, use the report path
 from its result and move the card from To merge to Working with `reason: "ci failure: <reportPath>"`.
@@ -286,6 +289,8 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
      and clear waiting once resolved. Required review and authorized Git steps still apply.
   4. Coder: `jg-team-dev worker coder --task-id JGT-n --task "…" --brief-file …` (its worktree is
      `.team/worktrees/jgt-n` on `jgt/jgt-n`; pass `--task-id JGT-n` to the reviewer too).
+     For an evidence-only review of an existing merged candidate, follow **Review-only tasks** in
+     `git.md` in place of starting a coder or routing the result through Git.
   5. **Testing and review.** If implementation is incomplete, leave the card in Working, investigate
      and resume that coder with a follow-up brief. In independent mode, the coder writes coverage
      but does not execute tests; a completed result may omit `tests`. Move directly to Review. In
@@ -293,7 +298,10 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
      `task_update test_result={"status": "pass", "worker": "<coder hub id>", "summary", "failures": []}`
      (`worker` = hub id of the last coder; summary from `tests`).
      In either mode, `task_move review`, then start the reviewer with the task specification, approved scope, round,
-     all coder results and worktrees. The first review covers the complete task diff; later reviews
+     all coder results and worktrees. This order also applies to a queued review-only card. Verify the
+     card is in Review after the move. For a review-only card that names an existing candidate, include
+     its exact revision and the evidence to check instead of assuming the task worktree has the
+     candidate. The first review covers the complete task diff; later reviews
      cover fixes for the previous findings since the recorded task-branch commit. If requesting a
      limited review, explicitly state its scope and limitations in the brief. Record `review_result`
      (`worker` = reviewer's hub id):

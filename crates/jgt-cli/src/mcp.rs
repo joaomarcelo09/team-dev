@@ -243,7 +243,7 @@ pub struct TaskMoveArgs {
     pub key: String,
     /// The column: backlog, on_queue, working, testing, review, to_commit, to_push, to_open_pr, to_merge or done.
     pub to: String,
-    /// Why, for the task's activity log.
+    /// Why, for the activity log. Use "review-only: <evidence or reopening reason>" for a verified task with no Git work.
     #[serde(default)]
     pub reason: Option<String>,
     #[schemars(description = "Internal: filled in automatically by the client. Leave empty.")]
@@ -952,9 +952,9 @@ impl JgtMcp {
         testing, review, to_commit, to_push, to_open_pr, to_merge or done (done from Review is routed by git policy: \
         the card stops in the column of the first git step that is OFF). The answer lists the git steps to run now \
         (commit, push, open_pr, merge_pr) and the task's branch. \
-        The hub checks the gates; a refusal is final, so report it. \
-        Review->Done: Done is accepted only for an approved review; \
-        the hub files a follow-up in Backlog with a priority it sets itself."
+        Use reason 'review-only: <summary>' to complete a clean review-only task with a full approval \
+        or return an eligible review-only task to Review. The hub checks the gates. Read the refusal \
+        and the current task before taking any supported corrective action."
     )]
     async fn task_move(
         &self,

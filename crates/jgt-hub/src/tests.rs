@@ -3058,6 +3058,16 @@ mod board {
             decision: ReviewDecision,
             findings: Vec<FindingInput>,
         ) -> Result<Task, HubError> {
+            self.review_with_scope(t, decision, findings, None)
+        }
+
+        fn review_with_scope(
+            &self,
+            t: &Task,
+            decision: ReviewDecision,
+            findings: Vec<FindingInput>,
+            scope: Option<jgt_core::ReviewScope>,
+        ) -> Result<Task, HubError> {
             let reviewer = if self.hub.config().team.team_type_in(self.hub.data_dir(), std::path::Path::new(&self.ws))
                 == TeamType::Independent {
                 let ext = ulid::Ulid::generate().to_string();
@@ -3080,7 +3090,7 @@ mod board {
                 actor: self.coordinator(),
                 test: None,
                     review: Some(ReviewResultInput {
-                scope: None,
+                        scope,
                         decision,
                         worker: reviewer.id,
                         findings,
@@ -6705,6 +6715,55 @@ mod board {
             );
         }
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn review_only_reopens_misrouted_card_and_requires_complete_evidence_to_finish() {
+        use jgt_core::{ReviewScope, ReviewScopeKind};
+        let folder = temp_project("review-only");
+        let t = team_in(folder.to_str().unwrap());
+        set_team_type(&t, TeamType::Independent);
+        let task = t.working("Review merged candidate");
+        let head = boundary_fixture(&task, 1);
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git").arg("-C").arg(&folder)
+                .args(args).status().unwrap().success());
+        };
+        git(&["update-ref", "refs/remotes/origin/main", &head]);
+        git(&["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+        let prefix = jgt_core::commit_plan::epoch_prefix(&task.key, 1);
+        git(&["update-ref", "-d", &format!("{prefix}rounds/000001-000001/end")]);
+        t.mv(&task, Review).unwrap();
+        let scope = |kind, limitations: &str| Some(ReviewScope {
+            kind, reviewed: format!("candidate {head}"), limitations: limitations.into(),
+        });
+        t.review_with_scope(&task, ReviewDecision::Approved, vec![],
+            scope(ReviewScopeKind::Limited, "live observations still required")).unwrap();
+        let routed = t.mv_full(&task, Done).unwrap();
+        assert_eq!(routed.task.status, ToMerge);
+        let evidence = "review-only: candidate and gameplay observations recorded";
+        assert!(conflict(t.mv_with_reason(&task, Done, evidence)).contains("full approved review"));
+        forbidden(t.hub.move_task(&task.id, None, &MoveTaskRequest {
+            actor: ActorRequest::Session { session: t.coder.id.clone() },
+            to: Review, position: None, reason: Some(evidence.into()),
+        }));
+        let reopened = t.mv_with_reason(&task, Review, "review-only: finish observing gameplay").unwrap();
+        assert_eq!(reopened.task.status, Review);
+        assert!(reopened.task.review_result.is_none());
+        assert!(reopened.git_steps.is_empty());
+        t.review_with_scope(&task, ReviewDecision::Approved, vec![], scope(ReviewScopeKind::Full, "")).unwrap();
+        let draft = folder.join(".team/worktrees").join(task.key.to_lowercase()).join("draft");
+        std::fs::write(&draft, "unreviewed work").unwrap();
+        assert!(conflict(t.mv_with_reason(&task, Done, evidence)).contains("clean task branch"));
+        assert_eq!(t.get(&task).status, Review);
+        std::fs::remove_file(draft).unwrap();
+        let done = t.mv_with_reason(&task, Done, evidence).unwrap();
+        assert_eq!(done.task.status, Done);
+        assert!(done.git_steps.is_empty() && done.branch.is_none());
+        let events = t.events(&task);
+        assert!(events.iter().any(|e| e.meta["review_only"] == true && e.meta["to"] == "done"));
+        assert_eq!(events.iter().filter(|e| e.kind == TaskEventKind::ReviewResult).count(), 2);
+        let _ = std::fs::remove_dir_all(folder);
     }
 
     #[test]
