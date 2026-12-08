@@ -105,6 +105,35 @@ BEGIN
 END;
 "#;
 
+pub(super) const LEGACY_ASSOCIATIONS: &str = r#"
+INSERT OR IGNORE INTO conversation_legacy_messages (message_id, turn_id)
+    SELECT m.id, COALESCE(
+        (SELECT t.id FROM conversation_turns t JOIN messages input ON input.id=t.legacy_message_id
+         WHERE t.conversation_id='desktop:' || m.session_id AND input.direction='to_agent'
+           AND input.id<m.id AND input.delivery!='queued' AND input.delivery!='undeliverable'
+           AND COALESCE(input.delivered_at, input.created_at)<=m.created_at
+         ORDER BY COALESCE(input.delivered_at, input.created_at) DESC, input.id DESC LIMIT 1),
+        (SELECT t.id FROM conversation_turns t WHERE t.conversation_id='desktop:' || m.session_id
+         AND t.legacy_message_id<=m.id ORDER BY t.legacy_message_id DESC LIMIT 1))
+    FROM messages m WHERE m.direction='from_agent'
+      AND EXISTS (SELECT 1 FROM conversation_turns t WHERE t.conversation_id='desktop:' || m.session_id AND t.legacy_message_id<=m.id);
+UPDATE conversation_turns SET status='running' WHERE status='completed'
+    AND id IN (SELECT x.turn_id FROM conversation_legacy_messages x JOIN questions q ON q.message_id=x.message_id
+        JOIN messages input ON input.id=conversation_turns.legacy_message_id
+        WHERE q.status='pending' AND input.direction='to_agent' AND input.delivery NOT IN ('queued','undeliverable'));
+DROP TRIGGER IF EXISTS desktop_conversation_reply;
+CREATE TRIGGER desktop_conversation_reply AFTER INSERT ON messages
+WHEN NEW.direction = 'from_agent'
+BEGIN
+    INSERT OR IGNORE INTO conversation_legacy_messages (message_id, turn_id)
+        SELECT NEW.id, id FROM conversation_turns
+        WHERE conversation_id='desktop:' || NEW.session_id AND status='running'
+        ORDER BY id DESC LIMIT 1;
+    UPDATE conversation_turns SET status='completed'
+        WHERE NEW.kind='reply' AND conversation_id='desktop:' || NEW.session_id AND status='running';
+END;
+"#;
+
 fn conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
     Ok(Conversation { id: row.get(0)?, workspace: row.get(1)?, kind: row.get(2)?, session_id: row.get(3)?, created_at: row.get(4)?, harness_thread: row.get(5)? })
 }
@@ -229,7 +258,7 @@ impl Db {
                 let now = now_ms();
                 tx.execute("INSERT INTO messages (session_id,direction,kind,body,delivery,created_at,delivered_at) VALUES (?1,'from_agent','text',?2,'delivered',?3,?3)", params![session,body,now])?;
                 let message_id = tx.last_insert_rowid();
-                tx.execute("INSERT INTO conversation_legacy_messages (message_id,turn_id) VALUES (?1,?2)", params![message_id,turn_id])?;
+                tx.execute("INSERT OR REPLACE INTO conversation_legacy_messages (message_id,turn_id) VALUES (?1,?2)", params![message_id,turn_id])?;
                 tx.execute("UPDATE messages SET kind='reply' WHERE id=?1", [message_id])?;
             }
             tx.commit()?;
@@ -289,7 +318,7 @@ impl Db {
             let meta = req.meta.to_string();
             tx.execute("INSERT INTO messages (session_id,direction,kind,body,meta,delivery,created_at,delivered_at) VALUES (?1,'from_agent',?2,?3,?4,'delivered',?5,?5)", params![session,req.kind.as_str(),req.prompt,meta,now])?;
             let message_id = tx.last_insert_rowid();
-            tx.execute("INSERT INTO conversation_legacy_messages (message_id,turn_id) VALUES (?1,?2)", params![message_id,turn_id])?;
+            tx.execute("INSERT OR REPLACE INTO conversation_legacy_messages (message_id,turn_id) VALUES (?1,?2)", params![message_id,turn_id])?;
             tx.execute("INSERT INTO questions (id,session_id,message_id,kind,prompt,options,status,created_at,expires_at) VALUES (?1,?2,?3,?4,?5,?6,'pending',?7,?8)", params![question_id,session,message_id,req.kind.as_str(),req.prompt,options,now,now.saturating_add((timeout.min(i64::MAX as u64 / 1000) as i64)*1000)])?;
             let question = tx.query_row("SELECT id,session_id,message_id,kind,prompt,options,answer,status,created_at,answered_at,expires_at FROM questions WHERE id=?1", [&question_id], super::question_from_row)?;
             tx.commit()?;
@@ -398,6 +427,46 @@ mod tests {
         assert_eq!(history[1].message.question.as_ref().unwrap().id, "q");
         assert_eq!(db.conversation_turns(&desktop.id).unwrap()[0].status, "queued");
         assert_eq!(db.queued("s").unwrap().len(), 1);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_active_turn_associations_survive_migration_and_restart() {
+        let dir = std::env::temp_dir().join(format!("jgt-legacy-association-{}", ulid::Ulid::generate()));
+        let path = dir.join("hub.db");
+        let db = Db::open(&path).unwrap();
+        create_session(&db, "s");
+        let desktop = db.open_conversation("/workspace", "s", "desktop").unwrap();
+        let first = db.insert_message("s", jgt_core::Direction::ToAgent, MessageKind::Text, "first", &serde_json::Value::Null, jgt_core::Delivery::Queued).unwrap();
+        let first_turn = db.turn_for_legacy_message(&desktop.id, first.id).unwrap().unwrap();
+        assert!(db.claim_turn(&desktop.id, first_turn.id).unwrap());
+        let second = db.insert_message("s", jgt_core::Direction::ToAgent, MessageKind::Text, "second", &serde_json::Value::Null, jgt_core::Delivery::Queued).unwrap();
+        let second_turn = db.turn_for_legacy_message(&desktop.id, second.id).unwrap().unwrap();
+        let prompt = db.insert_message("s", jgt_core::Direction::FromAgent, MessageKind::Permission, "allow?", &serde_json::Value::Null, jgt_core::Delivery::Delivered).unwrap();
+        db.with(|c| { c.execute("INSERT INTO questions (id,session_id,message_id,kind,prompt,options,status,created_at) VALUES ('q','s',?1,'permission','allow?','[]','pending',?2)", params![prompt.id, prompt.created_at])?; Ok(()) }).unwrap();
+        let history = db.desktop_messages("s", &desktop.id, None, 100).unwrap();
+        assert_eq!(history.iter().find(|m| m.message.id == prompt.id).unwrap().turn_id, Some(first_turn.id));
+        assert!(!db.desktop_answer(&desktop.id, second_turn.id, "q", "yes").unwrap());
+        drop(db);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("DELETE FROM conversation_legacy_messages; PRAGMA user_version=26;").unwrap();
+        drop(conn);
+        let db = Db::open(&path).unwrap();
+        let history = db.desktop_messages("s", &desktop.id, None, 100).unwrap();
+        assert_eq!(history.iter().find(|m| m.message.id == prompt.id).unwrap().turn_id, Some(first_turn.id));
+        assert!(!db.desktop_answer(&desktop.id, second_turn.id, "q", "yes").unwrap());
+        assert!(db.desktop_answer(&desktop.id, first_turn.id, "q", "yes").unwrap());
+        let reply = db.insert_message("s", jgt_core::Direction::FromAgent, MessageKind::Reply, "done", &serde_json::Value::Null, jgt_core::Delivery::Delivered).unwrap();
+        db.desktop_read(&desktop.id, second_turn.id, "s").unwrap();
+        assert!(db.message(reply.id).unwrap().unwrap().read_at.is_none());
+        db.desktop_read(&desktop.id, first_turn.id, "s").unwrap();
+        assert!(db.message(reply.id).unwrap().unwrap().read_at.is_some());
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        let history = db.desktop_messages("s", &desktop.id, None, 100).unwrap();
+        assert_eq!(history.iter().find(|m| m.message.id == reply.id).unwrap().turn_id, Some(first_turn.id));
+        assert_eq!(db.conversation_turn(&desktop.id, second_turn.id).unwrap().unwrap().status, "queued");
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }

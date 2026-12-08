@@ -75,6 +75,9 @@ pub(super) async fn authorize_host(
     request: Request,
     next: Next,
 ) -> Response {
+    if matches!(request.uri().path().split('/').collect::<Vec<_>>().as_slice(), ["", "v1", "sessions", _, "conversations", ..]) {
+        return authorize_launch(hub, request, next, false).await;
+    }
     if let Some(header) = request.headers().get(jgt_core::sandbox_token::HEADER) {
         let Some(launch) = header
             .to_str()
@@ -85,8 +88,7 @@ pub(super) async fn authorize_host(
         };
         // Default teams retain the host API for ordinary operations. Registration and
         // worker starts still authenticate the Coordinator that issued the request.
-        if request.uri().path().contains("/conversations")
-            || !launch.host
+        if !launch.host
             || matches!(
                 request.uri().path(),
                 "/v1/sessions/register" | "/v1/workers/start"
