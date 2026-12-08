@@ -13,7 +13,7 @@ use jgt_core::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{path::Path, sync::Mutex};
 
-pub(crate) const SCHEMA_VERSION: i64 = 34;
+pub(crate) const SCHEMA_VERSION: i64 = 35;
 pub(crate) const LEGACY_COORDINATOR_HANDOFF: &str = "handed off to workspace scheduler";
 
 const PIPELINE_ROUNDS_SCHEMA: &str = r#"
@@ -285,6 +285,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (32, launches::SUPERVISOR_SCHEMA),
     (33, conversations::CLAIM_OWNER_SCHEMA),
     (34, conversations::ACTIVE_INITIAL_TURNS),
+    (35, conversations::PENDING_QUESTION_TRIGGER),
 ];
 
 /// Columns selected for a `Session`, including the computed counters.
@@ -553,11 +554,19 @@ impl Db {
             conn.execute_batch(launches::SUPERVISOR_SCHEMA)?;
             conn.execute_batch(conversations::CLAIM_OWNER_SCHEMA)?;
             conn.execute_batch(conversations::ACTIVE_INITIAL_TURNS)?;
+            conn.execute_batch(conversations::PENDING_QUESTION_TRIGGER)?;
             ensure_task_display_metadata(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         } else if version < SCHEMA_VERSION {
             for (to, sql) in MIGRATIONS.iter().filter(|(to, _)| *to > version) {
-                if matches!(*to, 32 | 33) {
+                if *to == 35 {
+                    let tx = conn.unchecked_transaction()?;
+                    tx.execute_batch(conversations::ACTIVE_INITIAL_TURNS)?;
+                    tx.execute_batch(sql)?;
+                    tx.pragma_update(None, "user_version", to)?;
+                    tx.commit()?;
+                    continue;
+                } else if matches!(*to, 32 | 33) {
                     let tx = conn.unchecked_transaction()?;
                     let (table, column) = if *to == 32 { ("sandbox_launches", "supervisor") } else { ("conversation_turns", "claim_owner") };
                     let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)", params![table, column], |row| row.get(0))?;
