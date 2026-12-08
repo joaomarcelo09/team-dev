@@ -681,11 +681,9 @@ impl Hub {
             .filter(|r| !r.is_empty())
         {
             self.mirror_reply(&session, reply)?;
-            if session.is_coordinator() && req.status == SessionStatus::Idle {
-                self.db.complete_desktop_turns(id)?;
-            }
         }
         if session.is_coordinator() && req.status == SessionStatus::Idle {
+            self.db.complete_desktop_turns(id)?;
             self.remind_queue_if_idle(&session)?;
         }
         self.bump();
