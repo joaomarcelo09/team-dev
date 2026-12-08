@@ -85,7 +85,8 @@ pub(super) async fn authorize_host(
         };
         // Default teams retain the host API for ordinary operations. Registration and
         // worker starts still authenticate the Coordinator that issued the request.
-        if !launch.host
+        if request.uri().path().contains("/conversations")
+            || !launch.host
             || matches!(
                 request.uri().path(),
                 "/v1/sessions/register" | "/v1/workers/start"
@@ -99,6 +100,8 @@ pub(super) async fn authorize_host(
     // inbox delivery and reports for a scoped reviewer require its session credential here too.
     let parts: Vec<_> = request.uri().path().split('/').collect();
     let agent_target = match (request.method().as_str(), parts.as_slice()) {
+        ("POST", ["", "v1", "sessions", id, "conversations", _, "turns", _, "claim" | "ack" | "reply" | "fail" | "questions"]) => Some(id),
+        ("POST", ["", "v1", "sessions", id, "conversations", _, "memory"]) => Some(id),
         (
             "POST",
             [
@@ -188,6 +191,7 @@ async fn authorize_launch(
         }
         let segments: Vec<_> = path.split('/').collect();
         let allowed = match (request.method().as_str(), segments.as_slice()) {
+            (_, ["", "v1", "sessions", id, "conversations", ..]) => session.is_coordinator() && *id == session.id,
             ("GET", ["", "v1", "sessions", id, "wait"]) => *id == session.id,
             ("GET", _) => true,
             ("PATCH", ["", "v1", "sessions", id]) => *id == session.id || session.is_coordinator(),

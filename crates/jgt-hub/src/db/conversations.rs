@@ -1,0 +1,485 @@
+use super::{Db, now_ms};
+use jgt_core::{Question, api::{Conversation, ConversationMessage, ConversationTurn as Turn}};
+use rusqlite::{OptionalExtension, params};
+
+pub(super) const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY,
+    workspace TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('desktop', 'terminal')),
+    session_id TEXT UNIQUE,
+    created_at INTEGER NOT NULL,
+    harness_thread TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS terminal_conversation ON conversations(workspace) WHERE kind = 'terminal';
+CREATE TABLE IF NOT EXISTS conversation_turns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    legacy_message_id INTEGER UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed')),
+    acknowledged INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS conversation_turn_order ON conversation_turns(conversation_id, id);
+CREATE TABLE IF NOT EXISTS conversation_legacy_messages (
+    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    turn_id INTEGER NOT NULL REFERENCES conversation_turns(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS conversation_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    turn_id INTEGER NOT NULL REFERENCES conversation_turns(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL,
+    meta TEXT NOT NULL DEFAULT '{}',
+    delivery TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    delivered_at INTEGER,
+    read_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS conversation_message_order ON conversation_messages(conversation_id, id);
+CREATE TABLE IF NOT EXISTS conversation_questions (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    turn_id INTEGER NOT NULL REFERENCES conversation_turns(id) ON DELETE CASCADE,
+    message_id INTEGER NOT NULL REFERENCES conversation_messages(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    options TEXT NOT NULL,
+    answer TEXT,
+    status TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    answered_at INTEGER,
+    expires_at INTEGER
+);
+INSERT OR IGNORE INTO conversations (id, workspace, kind, session_id, created_at)
+    SELECT 'desktop:' || id, COALESCE(sandbox_project,cwd,''), 'desktop', id, created_at FROM sessions WHERE role = 'coordinator';
+INSERT OR IGNORE INTO conversation_turns (conversation_id, legacy_message_id, status, acknowledged, created_at)
+    SELECT 'desktop:' || s.id, m.id,
+        CASE WHEN EXISTS(SELECT 1 FROM questions q WHERE q.session_id=s.id AND q.status='pending' AND q.message_id<COALESCE((SELECT MIN(id) FROM messages WHERE session_id=s.id AND direction='to_agent'),9223372036854775807)) THEN 'running' ELSE 'completed' END,
+        1, m.created_at FROM sessions s JOIN messages m ON m.id=(SELECT MIN(id) FROM messages WHERE session_id=s.id)
+    WHERE s.role='coordinator' AND m.direction != 'to_agent';
+INSERT OR IGNORE INTO conversation_turns (conversation_id, legacy_message_id, status, acknowledged, created_at)
+    SELECT 'desktop:' || m.session_id, m.id, CASE WHEN m.delivery = 'queued' THEN 'queued'
+        WHEN EXISTS(SELECT 1 FROM questions q WHERE q.session_id=m.session_id AND q.status='pending' AND q.message_id>=m.id
+            AND q.message_id<COALESCE((SELECT MIN(nxt.id) FROM messages nxt WHERE nxt.session_id=m.session_id AND nxt.direction='to_agent' AND nxt.id>m.id),9223372036854775807)) THEN 'running'
+        WHEN m.id=(SELECT MAX(latest.id) FROM messages latest WHERE latest.session_id=m.session_id AND latest.direction='to_agent' AND latest.delivery!='queued')
+            AND NOT EXISTS(SELECT 1 FROM messages reply WHERE reply.session_id=m.session_id AND reply.id>m.id AND reply.direction='from_agent' AND reply.kind='reply') THEN 'running'
+        ELSE 'completed' END,
+        CASE WHEN m.delivery = 'queued' THEN 0 ELSE 1 END, m.created_at
+    FROM messages m JOIN sessions s ON s.id = m.session_id
+    WHERE s.role = 'coordinator' AND m.direction = 'to_agent' ORDER BY m.id;
+CREATE TRIGGER IF NOT EXISTS desktop_conversation_role AFTER UPDATE OF role ON sessions
+WHEN NEW.role = 'coordinator'
+BEGIN
+    INSERT OR IGNORE INTO conversations (id, workspace, kind, session_id, created_at)
+        VALUES ('desktop:' || NEW.id, COALESCE(NEW.sandbox_project,NEW.cwd,''), 'desktop', NEW.id, NEW.created_at);
+    INSERT OR IGNORE INTO conversation_turns (conversation_id, legacy_message_id, status, acknowledged, created_at)
+        SELECT 'desktop:' || NEW.id, m.id, CASE WHEN EXISTS(SELECT 1 FROM questions q WHERE q.session_id=NEW.id AND q.status='pending' AND q.message_id<COALESCE((SELECT MIN(id) FROM messages WHERE session_id=NEW.id AND direction='to_agent'),9223372036854775807)) THEN 'running' ELSE 'completed' END, 1, m.created_at
+        FROM messages m WHERE m.id=(SELECT MIN(id) FROM messages WHERE session_id=NEW.id) AND m.direction!='to_agent';
+    INSERT OR IGNORE INTO conversation_turns (conversation_id, legacy_message_id, status, acknowledged, created_at)
+        SELECT 'desktop:' || NEW.id, id, CASE WHEN delivery = 'queued' THEN 'queued' ELSE 'completed' END,
+            CASE WHEN delivery = 'queued' THEN 0 ELSE 1 END, created_at
+        FROM messages WHERE session_id = NEW.id AND direction = 'to_agent' ORDER BY id;
+END;
+CREATE TRIGGER IF NOT EXISTS desktop_conversation_message AFTER INSERT ON messages
+WHEN NEW.direction = 'to_agent' AND EXISTS (SELECT 1 FROM sessions WHERE id = NEW.session_id AND role = 'coordinator')
+BEGIN
+    INSERT OR IGNORE INTO conversations (id, workspace, kind, session_id, created_at)
+        SELECT 'desktop:' || id, COALESCE(sandbox_project,cwd,''), 'desktop', id, created_at FROM sessions WHERE id = NEW.session_id;
+    INSERT INTO conversation_turns (conversation_id, legacy_message_id, status, acknowledged, created_at)
+        VALUES ('desktop:' || NEW.session_id, NEW.id, CASE WHEN NEW.delivery = 'queued' THEN 'queued' ELSE 'running' END, 0, NEW.created_at);
+END;
+CREATE TRIGGER IF NOT EXISTS desktop_conversation_reply AFTER INSERT ON messages
+WHEN NEW.direction = 'from_agent' AND NEW.kind = 'reply'
+BEGIN
+    UPDATE conversation_turns SET status='completed' WHERE conversation_id='desktop:' || NEW.session_id AND status='running';
+END;
+CREATE TRIGGER IF NOT EXISTS desktop_conversation_delivery AFTER UPDATE OF delivery ON messages
+WHEN NEW.direction = 'to_agent' AND OLD.delivery != NEW.delivery
+BEGIN
+    UPDATE conversation_turns SET acknowledged=1, status = CASE NEW.delivery WHEN 'queued' THEN 'queued' WHEN 'undeliverable' THEN 'failed' ELSE 'running' END
+        WHERE legacy_message_id = NEW.id;
+END;
+"#;
+
+fn conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
+    Ok(Conversation { id: row.get(0)?, workspace: row.get(1)?, kind: row.get(2)?, session_id: row.get(3)?, created_at: row.get(4)?, harness_thread: row.get(5)? })
+}
+
+fn turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
+    Ok(Turn { id: row.get(0)?, conversation_id: row.get(1)?, status: row.get(2)?, acknowledged: row.get(3)?, created_at: row.get(4)? })
+}
+
+impl Db {
+    pub fn open_conversation(&self, workspace: &str, session: &str, kind: &str) -> anyhow::Result<Conversation> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            tx.execute("UPDATE conversations SET workspace=?2 WHERE session_id=?1 AND kind='desktop'", params![session, workspace])?;
+            if kind == "desktop" {
+                tx.execute("INSERT OR IGNORE INTO conversations (id,workspace,kind,session_id,created_at) VALUES (?1,?2,'desktop',?3,?4)", params![format!("desktop:{session}"), workspace, session, now_ms()])?;
+            } else {
+                tx.execute("INSERT OR IGNORE INTO conversations (id,workspace,kind,created_at) VALUES (?1,?2,'terminal',?3)", params![ulid::Ulid::generate().to_string(), workspace, now_ms()])?;
+            }
+            let result = if kind == "desktop" {
+                tx.query_row("SELECT id,workspace,kind,session_id,created_at,harness_thread FROM conversations WHERE session_id=?1 AND kind='desktop'", [session], conversation)?
+            } else {
+                tx.query_row("SELECT id,workspace,kind,session_id,created_at,harness_thread FROM conversations WHERE workspace=?1 AND kind='terminal'", [workspace], conversation)?
+            };
+            tx.commit()?;
+            Ok(result)
+        })
+    }
+
+    pub fn conversation(&self, id: &str) -> anyhow::Result<Option<Conversation>> {
+        self.with(|c| c.query_row("SELECT id,workspace,kind,session_id,created_at,harness_thread FROM conversations WHERE id=?1", [id], conversation).optional())
+    }
+
+    pub fn conversation_turn(&self, id: &str, turn_id: i64) -> anyhow::Result<Option<Turn>> {
+        self.with(|c| c.query_row("SELECT id,conversation_id,status,acknowledged,created_at FROM conversation_turns WHERE conversation_id=?1 AND id=?2", params![id,turn_id], turn).optional())
+    }
+
+    pub fn conversation_turns(&self, id: &str) -> anyhow::Result<Vec<Turn>> {
+        self.with(|c| {
+            let mut stmt = c.prepare("SELECT id,conversation_id,status,acknowledged,created_at FROM conversation_turns WHERE conversation_id=?1 ORDER BY id")?;
+            stmt.query_map([id], turn)?.collect()
+        })
+    }
+
+    pub fn terminal_send(&self, id: &str, session: &str, body: &str) -> anyhow::Result<Turn> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let now = now_ms();
+            tx.execute("INSERT INTO conversation_turns (conversation_id,status,created_at) VALUES (?1,'queued',?2)", params![id,now])?;
+            let turn_id = tx.last_insert_rowid();
+            tx.execute("INSERT INTO conversation_messages (conversation_id,turn_id,session_id,direction,kind,body,delivery,created_at) VALUES (?1,?2,?3,'to_agent','text',?4,'queued',?5)", params![id,turn_id,session,body,now])?;
+            let result = tx.query_row("SELECT id,conversation_id,status,acknowledged,created_at FROM conversation_turns WHERE id=?1", [turn_id], turn)?;
+            tx.commit()?;
+            Ok(result)
+        })
+    }
+
+    pub fn claim_turn(&self, id: &str, turn_id: i64) -> anyhow::Result<bool> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let changed = tx.execute("UPDATE conversation_turns SET status='running' WHERE id=?2 AND conversation_id=?1 AND status='queued' AND NOT EXISTS (SELECT 1 FROM conversation_turns other JOIN conversations oc ON oc.id=other.conversation_id JOIN conversations target ON target.id=?1 WHERE oc.workspace=target.workspace AND (oc.kind='terminal' OR EXISTS(SELECT 1 FROM sessions active_session WHERE active_session.id=oc.session_id AND active_session.status!='ended')) AND (other.status='running' OR (other.status='queued' AND other.id<?2)))", params![id,turn_id])?;
+            if changed == 1 {
+                tx.execute("UPDATE conversation_messages SET delivery='delivered',delivered_at=?3 WHERE conversation_id=?1 AND turn_id=?2 AND direction='to_agent' AND delivery='queued'", params![id,turn_id,now_ms()])?;
+                tx.execute("UPDATE messages SET delivery='delivered',delivered_at=?3 WHERE id=(SELECT legacy_message_id FROM conversation_turns WHERE conversation_id=?1 AND id=?2) AND delivery='queued'", params![id,turn_id,now_ms()])?;
+                tx.execute("UPDATE conversation_turns SET acknowledged=0 WHERE conversation_id=?1 AND id=?2", params![id,turn_id])?;
+            }
+            tx.commit()?;
+            Ok(changed == 1)
+        })
+    }
+
+    pub fn ack_turn(&self, id: &str, turn_id: i64) -> anyhow::Result<bool> {
+        self.with(|c| Ok(c.execute("UPDATE conversation_turns SET acknowledged=1 WHERE conversation_id=?1 AND id=?2 AND status='running'", params![id,turn_id])? == 1))
+    }
+
+    pub fn terminal_reply(&self, id: &str, turn_id: i64, session: &str, body: &str) -> anyhow::Result<bool> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let changed = tx.execute("UPDATE conversation_turns SET status='completed' WHERE conversation_id=?1 AND id=?2 AND status='running' AND NOT EXISTS (SELECT 1 FROM conversation_questions WHERE conversation_id=?1 AND turn_id=?2 AND status='pending' AND (expires_at IS NULL OR expires_at>?3))", params![id,turn_id,now_ms()])?;
+            if changed == 1 {
+                let now = now_ms();
+                tx.execute("INSERT INTO conversation_messages (conversation_id,turn_id,session_id,direction,kind,body,delivery,created_at,delivered_at) VALUES (?1,?2,?3,'from_agent','reply',?4,'delivered',?5,?5)", params![id,turn_id,session,body,now])?;
+            }
+            tx.commit()?;
+            Ok(changed == 1)
+        })
+    }
+
+    pub fn terminal_read(&self, id: &str, turn_id: i64) -> anyhow::Result<()> {
+        self.with(|c| { c.execute("UPDATE conversation_messages SET read_at=?3,delivery='read' WHERE conversation_id=?1 AND turn_id=?2 AND direction='from_agent' AND read_at IS NULL", params![id,turn_id,now_ms()])?; Ok(()) })
+    }
+
+    pub fn terminal_messages(&self, id: &str, before: Option<i64>, limit: i64) -> anyhow::Result<Vec<ConversationMessage>> {
+        self.with(|c| {
+            c.execute("UPDATE conversation_questions SET status='expired' WHERE conversation_id=?1 AND status='pending' AND expires_at IS NOT NULL AND expires_at<=?2", params![id,now_ms()])?;
+            let mut stmt = c.prepare("SELECT m.id,m.session_id,m.direction,m.kind,m.body,m.meta,m.delivery,m.created_at,m.delivered_at,m.read_at,m.turn_id FROM conversation_messages m WHERE m.conversation_id=?1 AND (?2 IS NULL OR m.id<?2) ORDER BY m.id DESC LIMIT ?3")?;
+            let mut messages: Vec<ConversationMessage> = stmt.query_map(params![id,before,limit], |row| {
+                let message = super::message_from_row(row)?;
+                Ok(ConversationMessage { turn_id: Some(row.get(10)?), message })
+            })?.collect::<rusqlite::Result<_>>()?;
+            messages.reverse();
+            for item in &mut messages {
+                item.message.question = c.query_row("SELECT id,session_id,message_id,kind,prompt,options,answer,status,created_at,answered_at,expires_at FROM (SELECT q.id,m.session_id,q.message_id,q.kind,q.prompt,q.options,q.answer,q.status,q.created_at,q.answered_at,q.expires_at FROM conversation_questions q JOIN conversation_messages m ON m.id=q.message_id) WHERE message_id=?1", [item.message.id], super::question_from_row).optional()?;
+            }
+            Ok(messages)
+        })
+    }
+    pub fn desktop_messages(&self, session: &str, id: &str, before: Option<i64>, limit: i64) -> anyhow::Result<Vec<ConversationMessage>> {
+        let messages = self.messages(session, before, limit)?;
+        self.with(|c| {
+            messages.into_iter().map(|message| {
+                let turn_id: Option<i64> = c.query_row("SELECT COALESCE((SELECT x.turn_id FROM conversation_legacy_messages x JOIN conversation_turns t ON t.id=x.turn_id WHERE x.message_id=?2 AND t.conversation_id=?1), (SELECT id FROM conversation_turns WHERE conversation_id=?1 AND legacy_message_id<=?2 ORDER BY legacy_message_id DESC LIMIT 1))", params![id,message.id], |row| row.get(0))?;
+                Ok(ConversationMessage { turn_id, message })
+            }).collect()
+        })
+    }
+
+    pub fn desktop_reply(&self, id: &str, turn_id: i64, session: &str, body: &str) -> anyhow::Result<bool> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let changed = tx.execute("UPDATE conversation_turns SET status='completed' WHERE conversation_id=?1 AND id=?2 AND status='running' AND NOT EXISTS (SELECT 1 FROM questions q WHERE q.session_id=?3 AND q.status='pending' AND (q.expires_at IS NULL OR q.expires_at>?4) AND COALESCE((SELECT turn_id FROM conversation_legacy_messages WHERE message_id=q.message_id), (SELECT id FROM conversation_turns WHERE conversation_id=?1 AND legacy_message_id<=q.message_id ORDER BY legacy_message_id DESC LIMIT 1))=?2)", params![id,turn_id,session,now_ms()])?;
+            if changed == 1 {
+                let now = now_ms();
+                tx.execute("INSERT INTO messages (session_id,direction,kind,body,delivery,created_at,delivered_at) VALUES (?1,'from_agent','text',?2,'delivered',?3,?3)", params![session,body,now])?;
+                let message_id = tx.last_insert_rowid();
+                tx.execute("INSERT INTO conversation_legacy_messages (message_id,turn_id) VALUES (?1,?2)", params![message_id,turn_id])?;
+                tx.execute("UPDATE messages SET kind='reply' WHERE id=?1", [message_id])?;
+            }
+            tx.commit()?;
+            Ok(changed == 1)
+        })
+    }
+
+    pub fn desktop_read(&self, id: &str, turn_id: i64, session: &str) -> anyhow::Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE messages SET read_at=?4,delivery='read' WHERE session_id=?3 AND direction='from_agent' AND read_at IS NULL AND COALESCE((SELECT turn_id FROM conversation_legacy_messages WHERE message_id=messages.id), (SELECT id FROM conversation_turns WHERE conversation_id=?1 AND legacy_message_id<=messages.id ORDER BY legacy_message_id DESC LIMIT 1))=?2", params![id,turn_id,session,now_ms()])?;
+            Ok(())
+        })
+    }
+
+    pub fn terminal_question(&self, id: &str, turn_id: i64, session: &str, req: &jgt_core::api::QuestionRequest, timeout: u64) -> anyhow::Result<Option<Question>> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM conversation_turns WHERE conversation_id=?1 AND id=?2 AND status='running')", params![id,turn_id], |row| row.get(0))?;
+            if !valid { return Ok(None); }
+            let now = now_ms();
+            let question_id = ulid::Ulid::generate().to_string();
+            let options = serde_json::to_string(&req.options).unwrap_or_else(|_| "[]".into());
+            let meta = req.meta.to_string();
+            tx.execute("INSERT INTO conversation_messages (conversation_id,turn_id,session_id,direction,kind,body,meta,delivery,created_at,delivered_at) VALUES (?1,?2,?3,'from_agent',?4,?5,?6,'delivered',?7,?7)", params![id,turn_id,session,req.kind.as_str(),req.prompt,meta,now])?;
+            let message_id = tx.last_insert_rowid();
+            tx.execute("INSERT INTO conversation_questions (id,conversation_id,turn_id,message_id,kind,prompt,options,status,created_at,expires_at) VALUES (?1,?2,?3,?4,?5,?6,?7,'pending',?8,?9)", params![question_id,id,turn_id,message_id,req.kind.as_str(),req.prompt,options,now,now.saturating_add((timeout.min(i64::MAX as u64 / 1000) as i64)*1000)])?;
+            let question = tx.query_row("SELECT q.id,m.session_id,q.message_id,q.kind,q.prompt,q.options,q.answer,q.status,q.created_at,q.answered_at,q.expires_at FROM conversation_questions q JOIN conversation_messages m ON m.id=q.message_id WHERE q.id=?1", [&question_id], super::question_from_row)?;
+            tx.commit()?;
+            Ok(Some(question))
+        })
+    }
+
+    pub fn terminal_answer(&self, id: &str, turn_id: i64, question_id: &str, answer: &str) -> anyhow::Result<bool> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let now = now_ms();
+            let changed = tx.execute("UPDATE conversation_questions SET status='answered',answer=?4,answered_at=?5 WHERE conversation_id=?1 AND turn_id=?2 AND id=?3 AND status='pending' AND (expires_at IS NULL OR expires_at>?5)", params![id,turn_id,question_id,answer,now])?;
+            if changed == 1 {
+                tx.execute("UPDATE conversation_messages SET read_at=COALESCE(read_at,?2),delivery='read' WHERE id=(SELECT message_id FROM conversation_questions WHERE id=?1)", params![question_id,now])?;
+            }
+            tx.commit()?;
+            Ok(changed == 1)
+        })
+    }
+    pub fn turn_for_legacy_message(&self, id: &str, message_id: i64) -> anyhow::Result<Option<Turn>> {
+        self.with(|c| c.query_row("SELECT id,conversation_id,status,acknowledged,created_at FROM conversation_turns WHERE conversation_id=?1 AND legacy_message_id=?2", params![id,message_id], turn).optional())
+    }
+
+    pub fn desktop_question(&self, id: &str, turn_id: i64, session: &str, req: &jgt_core::api::QuestionRequest, timeout: u64) -> anyhow::Result<Option<Question>> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM conversation_turns WHERE conversation_id=?1 AND id=?2 AND status='running')", params![id,turn_id], |row| row.get(0))?;
+            if !valid { return Ok(None); }
+            let now = now_ms();
+            let question_id = ulid::Ulid::generate().to_string();
+            let options = serde_json::to_string(&req.options).unwrap_or_else(|_| "[]".into());
+            let meta = req.meta.to_string();
+            tx.execute("INSERT INTO messages (session_id,direction,kind,body,meta,delivery,created_at,delivered_at) VALUES (?1,'from_agent',?2,?3,?4,'delivered',?5,?5)", params![session,req.kind.as_str(),req.prompt,meta,now])?;
+            let message_id = tx.last_insert_rowid();
+            tx.execute("INSERT INTO conversation_legacy_messages (message_id,turn_id) VALUES (?1,?2)", params![message_id,turn_id])?;
+            tx.execute("INSERT INTO questions (id,session_id,message_id,kind,prompt,options,status,created_at,expires_at) VALUES (?1,?2,?3,?4,?5,?6,'pending',?7,?8)", params![question_id,session,message_id,req.kind.as_str(),req.prompt,options,now,now.saturating_add((timeout.min(i64::MAX as u64 / 1000) as i64)*1000)])?;
+            let question = tx.query_row("SELECT id,session_id,message_id,kind,prompt,options,answer,status,created_at,answered_at,expires_at FROM questions WHERE id=?1", [&question_id], super::question_from_row)?;
+            tx.commit()?;
+            Ok(Some(question))
+        })
+    }
+
+    pub fn desktop_answer(&self, id: &str, turn_id: i64, question_id: &str, answer: &str) -> anyhow::Result<bool> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let now = now_ms();
+            let changed = tx.execute("UPDATE questions SET status='answered',answer=?4,answered_at=?5 WHERE id=?3 AND status='pending' AND session_id=(SELECT session_id FROM conversations WHERE id=?1 AND kind='desktop') AND (expires_at IS NULL OR expires_at>?5) AND COALESCE((SELECT turn_id FROM conversation_legacy_messages WHERE message_id=questions.message_id), (SELECT id FROM conversation_turns WHERE conversation_id=?1 AND legacy_message_id<=questions.message_id ORDER BY legacy_message_id DESC LIMIT 1))=?2", params![id,turn_id,question_id,answer,now])?;
+            if changed == 1 {
+                tx.execute("UPDATE messages SET read_at=COALESCE(read_at,?2),delivery='read' WHERE id=(SELECT message_id FROM questions WHERE id=?1)", params![question_id,now])?;
+            }
+            tx.commit()?;
+            Ok(changed == 1)
+        })
+    }
+    pub fn take_desktop_unacked(&self, session: &str, retain: bool) -> anyhow::Result<Vec<i64>> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let ids = {
+                let mut stmt = tx.prepare("SELECT legacy_message_id FROM conversation_turns WHERE conversation_id=?1 AND acknowledged=0 AND status='running' AND legacy_message_id IS NOT NULL ORDER BY id")?;
+                stmt.query_map([format!("desktop:{session}")], |row| row.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?
+            };
+            if !retain {
+                tx.execute("UPDATE conversation_turns SET acknowledged=1 WHERE conversation_id=?1 AND acknowledged=0 AND status='running'", [format!("desktop:{session}")])?;
+            }
+            tx.commit()?;
+            Ok(ids)
+        })
+    }
+
+    pub fn ack_desktop_unacked(&self, session: &str) -> anyhow::Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE conversation_turns SET acknowledged=1 WHERE conversation_id=?1 AND status='running'", [format!("desktop:{session}")])?;
+            Ok(())
+        })
+    }
+}
+
+
+impl Db {
+    pub fn set_conversation_memory(&self, id: &str, thread: Option<&str>) -> anyhow::Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE conversations SET harness_thread=?2 WHERE id=?1", params![id,thread])?;
+            Ok(())
+        })
+    }
+    pub fn complete_desktop_turns(&self, session: &str) -> anyhow::Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE conversation_turns SET status='completed' WHERE conversation_id=?1 AND status='running'", [format!("desktop:{session}")])?;
+            Ok(())
+        })
+    }
+    pub fn fail_conversation_turn(&self, id: &str, turn_id: i64) -> anyhow::Result<bool> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let changed = tx.execute("UPDATE conversation_turns SET status='failed' WHERE conversation_id=?1 AND id=?2 AND status IN ('queued','running')", params![id,turn_id])?;
+            if changed == 1 {
+                tx.execute("UPDATE conversation_messages SET delivery='undeliverable' WHERE conversation_id=?1 AND turn_id=?2 AND direction='to_agent' AND delivery='queued'", params![id,turn_id])?;
+                tx.execute("UPDATE messages SET delivery='undeliverable' WHERE id=(SELECT legacy_message_id FROM conversation_turns WHERE conversation_id=?1 AND id=?2) AND delivery='queued'", params![id,turn_id])?;
+                tx.execute("UPDATE conversation_questions SET status='expired' WHERE conversation_id=?1 AND turn_id=?2 AND status='pending'", params![id,turn_id])?;
+                tx.execute("UPDATE questions SET status='expired' WHERE session_id=(SELECT session_id FROM conversations WHERE id=?1 AND kind='desktop') AND status='pending' AND COALESCE((SELECT turn_id FROM conversation_legacy_messages WHERE message_id=questions.message_id), (SELECT id FROM conversation_turns WHERE conversation_id=?1 AND legacy_message_id<=questions.message_id ORDER BY legacy_message_id DESC LIMIT 1))=?2", params![id,turn_id])?;
+            }
+            tx.commit()?;
+            Ok(changed == 1)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jgt_core::{MessageKind, api::QuestionRequest};
+    use rusqlite::Connection;
+
+    fn create_session(db: &Db, id: &str) {
+        db.with(|c| {
+            c.execute("INSERT INTO sessions (id,harness,external_id,cwd,status,role,created_at,updated_at,last_seen_at) VALUES (?1,'claude-code',?1,'/workspace','active','coordinator',1,1,1)", [id])?;
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn migration_preserves_desktop_messages_queue_and_approval() {
+        let dir = std::env::temp_dir().join(format!("jgt-conversation-migration-{}", ulid::Ulid::generate()));
+        let path = dir.join("hub.db");
+        let db = Db::open(&path).unwrap();
+        drop(db);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TRIGGER desktop_conversation_role; DROP TRIGGER desktop_conversation_message; DROP TRIGGER desktop_conversation_delivery; DROP TRIGGER desktop_conversation_reply;
+            DROP TABLE conversation_questions; DROP TABLE conversation_messages; DROP TABLE conversation_legacy_messages; DROP TABLE conversation_turns; DROP TABLE conversations;
+            INSERT INTO sessions (id,harness,external_id,cwd,status,role,created_at,updated_at,last_seen_at) VALUES ('s','claude-code','s','/workspace','active','coordinator',1,1,1);
+            INSERT INTO messages (id,session_id,direction,kind,body,delivery,created_at) VALUES (1,'s','to_agent','text','pending','queued',2);
+            INSERT INTO messages (id,session_id,direction,kind,body,delivery,created_at) VALUES (2,'s','from_agent','permission','approve','delivered',3);
+            INSERT INTO questions (id,session_id,message_id,kind,prompt,options,status,created_at) VALUES ('q','s',2,'permission','approve','[]','pending',3);
+            PRAGMA user_version=25;").unwrap();
+        drop(conn);
+        let db = Db::open(&path).unwrap();
+        let desktop = db.open_conversation("/workspace", "s", "desktop").unwrap();
+        let history = db.desktop_messages("s", &desktop.id, None, 1000).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].message.body, "pending");
+        assert_eq!(history[1].message.question.as_ref().unwrap().id, "q");
+        assert_eq!(db.conversation_turns(&desktop.id).unwrap()[0].status, "queued");
+        assert_eq!(db.queued("s").unwrap().len(), 1);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unacknowledged_desktop_delivery_survives_restart() {
+        let dir = std::env::temp_dir().join(format!("jgt-conversation-unacked-{}", ulid::Ulid::generate()));
+        let path = dir.join("hub.db");
+        let db = Db::open(&path).unwrap();
+        create_session(&db, "s");
+        let message = db.insert_message("s", jgt_core::Direction::ToAgent, MessageKind::Text, "pending", &serde_json::Value::Null, jgt_core::Delivery::Queued).unwrap();
+        assert_eq!(db.take_queued_with_ack("s", true).unwrap()[0].id, message.id);
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.take_desktop_unacked("s", true).unwrap(), vec![message.id]);
+        assert_eq!(db.take_desktop_unacked("s", false).unwrap(), vec![message.id]);
+        assert!(db.take_desktop_unacked("s", false).unwrap().is_empty());
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn desktop_and_terminal_claims_follow_workspace_acceptance_order() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        create_session(&db, "s");
+        let desktop = db.open_conversation("/workspace", "s", "desktop").unwrap();
+        let terminal = db.open_conversation("/workspace", "s", "terminal").unwrap();
+        let message = db.insert_message("s", jgt_core::Direction::ToAgent, MessageKind::Text, "desktop", &serde_json::Value::Null, jgt_core::Delivery::Queued).unwrap();
+        let desktop_turn = db.turn_for_legacy_message(&desktop.id, message.id).unwrap().unwrap();
+        let terminal_turn = db.terminal_send(&terminal.id, "s", "terminal").unwrap();
+        assert!(!db.claim_turn(&terminal.id, terminal_turn.id).unwrap());
+        assert_eq!(db.take_queued("s").unwrap().len(), 1);
+        assert!(!db.claim_turn(&terminal.id, terminal_turn.id).unwrap());
+        assert!(db.desktop_reply(&desktop.id, desktop_turn.id, "s", "done").unwrap());
+        assert!(db.claim_turn(&terminal.id, terminal_turn.id).unwrap());
+        let next = db.insert_message("s", jgt_core::Direction::ToAgent, MessageKind::Text, "later", &serde_json::Value::Null, jgt_core::Delivery::Queued).unwrap();
+        assert!(db.take_queued("s").unwrap().is_empty());
+        assert!(db.fail_conversation_turn(&terminal.id, terminal_turn.id).unwrap());
+        assert_eq!(db.take_queued("s").unwrap()[0].id, next.id);
+    }
+
+    #[test]
+    fn conversation_turns_and_approvals_remain_scoped_after_restart() {
+        let dir = std::env::temp_dir().join(format!("jgt-conversation-restart-{}", ulid::Ulid::generate()));
+        let path = dir.join("hub.db");
+        let db = Db::open(&path).unwrap();
+        create_session(&db, "s");
+        let desktop = db.open_conversation("/workspace", "s", "desktop").unwrap();
+        let terminal = db.open_conversation("/workspace", "s", "terminal").unwrap();
+        assert_eq!(terminal.id, db.open_conversation("/workspace", "s", "terminal").unwrap().id);
+        db.set_conversation_memory(&terminal.id, Some("terminal-thread")).unwrap();
+        let first = db.terminal_send(&terminal.id, "s", "first").unwrap();
+        let second = db.terminal_send(&terminal.id, "s", "second").unwrap();
+        assert!(!db.claim_turn(&desktop.id, first.id).unwrap());
+        assert!(!db.claim_turn(&terminal.id, second.id).unwrap());
+        assert!(db.claim_turn(&terminal.id, first.id).unwrap());
+        assert!(!db.ack_turn(&terminal.id, second.id).unwrap());
+        assert!(db.ack_turn(&terminal.id, first.id).unwrap());
+        let req = QuestionRequest { kind: MessageKind::Permission, prompt: "allow?".into(), options: vec!["yes".into()], meta: serde_json::Value::Null, timeout_secs: Some(3600) };
+        let question = db.terminal_question(&terminal.id, first.id, "s", &req, 3600).unwrap().unwrap();
+        assert!(!db.terminal_answer(&terminal.id, second.id, &question.id, "yes").unwrap());
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.conversation(&terminal.id).unwrap().unwrap().harness_thread.as_deref(), Some("terminal-thread"));
+        assert_eq!(db.conversation_turn(&terminal.id, first.id).unwrap().unwrap().status, "running");
+        assert!(db.conversation_turn(&terminal.id, first.id).unwrap().unwrap().acknowledged);
+        let history = db.terminal_messages(&terminal.id, None, 1000).unwrap();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[2].message.question.as_ref().unwrap().id, question.id);
+        assert!(db.terminal_answer(&terminal.id, first.id, &question.id, "yes").unwrap());
+        assert!(db.terminal_reply(&terminal.id, first.id, "s", "done").unwrap());
+        assert!(db.claim_turn(&terminal.id, second.id).unwrap());
+        db.terminal_read(&terminal.id, first.id).unwrap();
+        let history = db.terminal_messages(&terminal.id, None, 1000).unwrap();
+        assert!(history.iter().filter(|m| m.turn_id == Some(first.id) && m.message.direction == jgt_core::Direction::FromAgent).all(|m| m.message.read_at.is_some()));
+        assert!(db.desktop_messages("s", &desktop.id, None, 1000).unwrap().is_empty());
+        create_session(&db, "replacement");
+        db.with(|c| { c.execute("DELETE FROM sessions WHERE id='s'", [])?; Ok(()) }).unwrap();
+        assert_eq!(db.open_conversation("/workspace", "replacement", "terminal").unwrap().id, terminal.id);
+        assert_eq!(db.terminal_messages(&terminal.id, None, 1000).unwrap().len(), 4);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+

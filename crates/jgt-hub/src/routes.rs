@@ -1,6 +1,7 @@
 //! HTTP API (see PLAN.md §7).
 
 mod launch_auth;
+mod conversations;
 pub(crate) use launch_auth::SandboxPeer;
 use launch_auth::{RequestSession, SandboxOrigin, authorize_host, check_actor, denied, require_sandbox_token};
 
@@ -59,6 +60,7 @@ pub fn router(hub: SharedHub) -> Router {
 
 fn shared_routes(hub: SharedHub) -> Router {
     Router::new()
+        .merge(conversations::routes())
         .route("/v1/health", get(health))
         .route("/v1/config", get(config))
         .route("/v1/config/reload", post(reload_config))

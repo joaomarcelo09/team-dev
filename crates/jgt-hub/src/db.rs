@@ -2,6 +2,7 @@
 //! small, and a single-user desktop hub never needs more.
 
 mod launches;
+pub(crate) mod conversations;
 use launches::LAUNCH_SCHEMA;
 
 use anyhow::Result;
@@ -12,7 +13,7 @@ use jgt_core::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{path::Path, sync::Mutex};
 
-pub(crate) const SCHEMA_VERSION: i64 = 25;
+pub(crate) const SCHEMA_VERSION: i64 = 26;
 
 const PIPELINE_ROUNDS_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS task_pipeline_rounds (
@@ -274,6 +275,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (23, "ALTER TABLE task_pipeline_rounds ADD COLUMN active INTEGER NOT NULL DEFAULT 0;"),
     (24, "UPDATE tasks SET round_limit = 3 WHERE round_limit = 1;"),
     (25, TASK_DEPENDENCIES_SCHEMA),
+    (26, conversations::SCHEMA),
 ];
 
 /// Columns selected for a `Session`, including the computed counters.
@@ -533,6 +535,7 @@ impl Db {
             conn.execute_batch(REVIEW_BOUNDARY_SCHEMA)?;
             conn.execute_batch(PIPELINE_ROUNDS_SCHEMA)?;
             conn.execute_batch(TASK_DEPENDENCIES_SCHEMA)?;
+            conn.execute_batch(conversations::SCHEMA)?;
             ensure_task_display_metadata(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         } else if version < SCHEMA_VERSION {
@@ -1146,13 +1149,22 @@ impl Db {
 
     /// Marks every queued message for the session delivered and returns them.
     pub fn take_queued(&self, session_id: &str) -> Result<Vec<Message>> {
+        self.take_queued_with_ack(session_id, false)
+    }
+
+    pub fn take_queued_with_ack(&self, session_id: &str, unacked: bool) -> Result<Vec<Message>> {
         let now = now_ms();
         let ids: Vec<i64> = self.with(|c| {
             let tx = c.unchecked_transaction()?;
             let ids = {
                 let mut stmt = tx.prepare(
-                    "SELECT id FROM messages WHERE session_id = ?1 AND direction = 'to_agent'
-                     AND delivery = 'queued' ORDER BY id",
+                    "SELECT m.id FROM messages m WHERE m.session_id = ?1 AND m.direction = 'to_agent'
+                     AND m.delivery = 'queued' AND (
+                       NOT EXISTS (SELECT 1 FROM conversations d JOIN conversations terminal ON terminal.workspace=d.workspace AND terminal.kind='terminal' WHERE d.session_id=?1 AND d.kind='desktop')
+                       OR EXISTS (SELECT 1 FROM conversation_turns t JOIN conversations d ON d.id=t.conversation_id
+                         WHERE t.legacy_message_id=m.id AND t.status='queued'
+                         AND NOT EXISTS (SELECT 1 FROM conversation_turns other JOIN conversations c ON c.id=other.conversation_id
+                           WHERE c.workspace=d.workspace AND (c.kind='terminal' OR EXISTS(SELECT 1 FROM sessions active_session WHERE active_session.id=c.session_id AND active_session.status!='ended')) AND (other.status='running' OR (other.status='queued' AND other.id<t.id))))) ORDER BY m.id",
                 )?;
                 stmt.query_map([session_id], |r| r.get(0))?
                     .collect::<rusqlite::Result<Vec<i64>>>()?
@@ -1162,6 +1174,9 @@ impl Db {
                     "UPDATE messages SET delivery = 'delivered', delivered_at = ?2 WHERE id = ?1",
                     params![id, now],
                 )?;
+                if unacked {
+                    tx.execute("UPDATE conversation_turns SET acknowledged=0 WHERE legacy_message_id=?1", [id])?;
+                }
             }
             tx.commit()?;
             Ok(ids)

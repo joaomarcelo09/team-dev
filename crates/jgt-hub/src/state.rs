@@ -432,7 +432,7 @@ impl Hub {
         let _ = self.events.send(event);
     }
 
-    fn bump(&self) {
+    pub(crate) fn bump(&self) {
         self.changes.send_modify(|v| *v = v.wrapping_add(1));
     }
 
@@ -442,13 +442,13 @@ impl Hub {
         }
     }
 
-    fn emit_message(&self, message: &Message) {
+    pub(crate) fn emit_message(&self, message: &Message) {
         self.emit(Event::Message {
             message: message.clone(),
         });
     }
 
-    fn emit_question(&self, question: &Question) {
+    pub(crate) fn emit_question(&self, question: &Question) {
         self.emit(Event::Question {
             question: question.clone(),
         });
@@ -681,6 +681,9 @@ impl Hub {
             .filter(|r| !r.is_empty())
         {
             self.mirror_reply(&session, reply)?;
+            if session.is_coordinator() && req.status == SessionStatus::Idle {
+                self.db.complete_desktop_turns(id)?;
+            }
         }
         if session.is_coordinator() && req.status == SessionStatus::Idle {
             self.remind_queue_if_idle(&session)?;
@@ -927,6 +930,10 @@ impl Hub {
 
     /// Hands queued messages to the agent, after any a `chat_wait` handed out unconfirmed.
     pub fn take(&self, id: &str) -> HubResult<Vec<Message>> {
+        self.take_with_ack(id, false)
+    }
+
+    fn take_with_ack(&self, id: &str, unacked_delivery: bool) -> HubResult<Vec<Message>> {
         let session = self.session(id)?;
         if session.status == SessionStatus::Ended {
             return Ok(vec![]);
@@ -937,11 +944,21 @@ impl Hub {
             .unwrap_or_else(|e| e.into_inner())
             .remove(id)
             .unwrap_or_default();
+        let mut unacked = unacked;
+        if session.is_coordinator() {
+            for message in self.db.take_desktop_unacked(id, unacked_delivery)? {
+                if !unacked.contains(&message) { unacked.push(message); }
+            }
+        }
         let mut messages = unacked
             .into_iter()
             .filter_map(|m| self.db.message(m).transpose())
             .collect::<Result<Vec<_>>>()?;
-        let queued = self.db.take_queued(id)?;
+        let queued = if unacked_delivery && session.is_coordinator() {
+            self.db.take_queued_with_ack(id, true)?
+        } else {
+            self.db.take_queued(id)?
+        };
         if !queued.is_empty() {
             self.db.set_awaiting_reply(id, true)?;
             for m in &queued {
@@ -955,7 +972,8 @@ impl Hub {
 
     /// The agent received what its last `chat_wait` returned: stop handing those messages out.
     pub fn ack(&self, id: &str) -> HubResult<()> {
-        self.session(id)?;
+        let session = self.session(id)?;
+        if session.is_coordinator() { self.db.ack_desktop_unacked(id)?; }
         self.unacked
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1011,13 +1029,15 @@ impl Hub {
                         return Err(HubError::Forbidden("session launch is no longer active".into()));
                     }
                 }
-                let messages = self.take(id)?;
+                let messages = self.take_with_ack(id, unacked)?;
                 if unacked && !messages.is_empty() {
-                    let ids = messages.iter().map(|m| m.id).collect();
-                    self.unacked
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(id.to_string(), ids);
+                    let ids: Vec<i64> = messages.iter().map(|m| m.id).collect();
+                    if !session.is_coordinator() {
+                        self.unacked
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(id.to_string(), ids);
+                    }
                 }
                 Ok((!messages.is_empty()).then_some(messages))
             })

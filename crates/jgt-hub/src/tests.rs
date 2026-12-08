@@ -12,6 +12,7 @@ use jgt_core::{
 use std::time::Duration;
 
 mod reviewer_launch;
+mod conversations;
 
 /// The hub tests' registry folder: a per-process temp dir, emptied once per run, so tests never
 /// touch the user's data directory.
