@@ -4,6 +4,7 @@
 mod launches;
 pub(crate) mod conversations;
 use launches::LAUNCH_SCHEMA;
+pub(crate) use conversations::insert_worker_conversation_message;
 
 use anyhow::Result;
 use jgt_core::{
@@ -13,7 +14,7 @@ use jgt_core::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{path::Path, sync::Mutex};
 
-pub(crate) const SCHEMA_VERSION: i64 = 34;
+pub(crate) const SCHEMA_VERSION: i64 = 35;
 pub(crate) const LEGACY_COORDINATOR_HANDOFF: &str = "handed off to workspace scheduler";
 
 const PIPELINE_ROUNDS_SCHEMA: &str = r#"
@@ -285,6 +286,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (32, launches::SUPERVISOR_SCHEMA),
     (33, conversations::CLAIM_OWNER_SCHEMA),
     (34, conversations::ACTIVE_INITIAL_TURNS),
+    (35, launches::WORKER_ORIGIN_SCHEMA),
 ];
 
 /// Columns selected for a `Session`, including the computed counters.
@@ -553,6 +555,7 @@ impl Db {
             conn.execute_batch(launches::SUPERVISOR_SCHEMA)?;
             conn.execute_batch(conversations::CLAIM_OWNER_SCHEMA)?;
             conn.execute_batch(conversations::ACTIVE_INITIAL_TURNS)?;
+            conn.execute_batch(launches::WORKER_ORIGIN_SCHEMA)?;
             ensure_task_display_metadata(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         } else if version < SCHEMA_VERSION {
@@ -1353,7 +1356,8 @@ impl Db {
         let n = self.with(|c| {
             c.execute(
                 "UPDATE questions SET answer = ?2, status = 'answered', answered_at = ?3
-                 WHERE id = ?1 AND status = 'pending'",
+                 WHERE id = ?1 AND status = 'pending' AND (expires_at IS NULL OR expires_at > ?3)
+                 AND NOT EXISTS (SELECT 1 FROM conversation_legacy_messages m JOIN conversation_turns t ON t.id=m.turn_id WHERE m.message_id=questions.message_id AND (t.status!='running' OR t.interrupted=1))",
                 params![id, answer, now],
             )
         })?;

@@ -659,6 +659,9 @@ async fn start_on_host(
     parent: Session,
 ) -> Result<()> {
     let prepared = prepare_worker_start(client, &args, &brief, &parent).await?;
+    if let (Ok(conversation), Ok(turn)) = (std::env::var("JGT_EXECUTOR_CONVERSATION"), std::env::var("JGT_EXECUTOR_TURN")) {
+        let _: () = client.post(&format!("/v1/sessions/{}/conversations/{conversation}/turns/{turn}/workers", parent.id), &jgt_core::api::SendRequest { text: prepared.id.clone() }).await?;
+    }
     let continuation = if let Some(worker_id) = &args.resume {
         let worker: Session = client.get(&format!("/v1/sessions/{worker_id}")).await?;
         let task = prepared.task.as_ref();
@@ -1049,13 +1052,12 @@ trait StartReport {
 struct HubReport<'a> {
     client: &'a HubClient,
     parent: &'a str,
+    worker: &'a str,
 }
 
 impl StartReport for HubReport<'_> {
     async fn relay(&self, text: &str) -> Result<()> {
-        team::relay(self.client, self.parent, None, text)
-            .await
-            .map_err(anyhow::Error::msg)
+        team::relay(self.client, self.parent, Some(self.worker), text).await.map_err(anyhow::Error::msg)
     }
 
     async fn log(&self, task: &str, body: String, meta: Value) -> Result<()> {
@@ -1256,6 +1258,7 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
                 &HubReport {
                     client: &client,
                     parent: &args.parent,
+                    worker: &args.session_id,
                 },
                 &args,
                 &title,
@@ -1537,7 +1540,7 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
     team::relay(
         &client,
         &args.parent,
-        worker.as_ref().map(|w| w.id.as_str()),
+        Some(worker.as_ref().map(|w| w.id.as_str()).unwrap_or(&args.session_id)),
         &text,
     )
         .await

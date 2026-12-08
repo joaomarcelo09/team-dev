@@ -269,7 +269,7 @@ async fn authorize_launch(
                 session.is_coordinator() && *id == session.id
             }
             ("POST", ["", "v1", "sessions", id, "relay"]) => {
-                session.parent_id.as_deref() == Some(*id)
+                hub.worker_can_relay(&session, id).unwrap_or(false)
             }
             ("POST", ["", "v1", "sessions", id, "worker-question"]) => *id == session.id && session.is_worker(),
             ("POST", ["", "v1", "worker-questions", _, "answer"]) => session.is_coordinator(),
@@ -305,9 +305,9 @@ fn executor_request_allowed(method: &str, path: &str, session: &str, conversatio
         ("GET", ["", "v1", "config" | "sessions"]) | ("GET", ["", "v1", "sessions", _]) => true,
         ("POST", ["", "v1", "sessions", id, "messages" | "reset" | "take"]) => *id == session,
         ("GET", ["", "v1", "sandbox", "git-policy"]) => true,
-        ("GET", ["", "v1", "sessions", id, "wait"]) => *id == session && conversation == format!("desktop:{session}"),
+        ("GET", ["", "v1", "sessions", id, "wait"]) => *id == session,
         ("GET", ["", "v1", "sessions", id, "conversations", conv, "messages" | "turns"]) => *id == session && *conv == conversation,
-        ("POST", ["", "v1", "sessions", id, "conversations", conv, "turns", requested, "ack" | "questions"]) => *id == session && *conv == conversation && requested.parse::<i64>() == Ok(turn),
+        ("POST", ["", "v1", "sessions", id, "conversations", conv, "turns", requested, "ack" | "questions" | "workers"]) => *id == session && *conv == conversation && requested.parse::<i64>() == Ok(turn),
         ("GET", ["", "v1", "sessions", id, "conversations", conv, "turns", requested, "questions", _]) => *id == session && *conv == conversation && requested.parse::<i64>() == Ok(turn),
         ("GET" | "POST" | "PATCH", ["", "v1", "tasks", ..]) => true,
         ("POST", ["", "v1", "workers", "start"]) => true,
@@ -327,6 +327,9 @@ mod executor_tests {
         assert!(!executor_request_allowed("POST", "/v1/sessions/s/conversations/c/turns/7/executor", "s", "c", 7));
         assert!(!executor_request_allowed("POST", "/v1/sessions/s/conversations/reconcile", "s", "c", 7));
         assert!(!executor_request_allowed("POST", "/v1/sessions/s/conversations/c/turns/8/reply", "s", "c", 7));
+        assert!(executor_request_allowed("POST", "/v1/sessions/s/conversations/c/turns/7/workers", "s", "c", 7));
+        assert!(!executor_request_allowed("POST", "/v1/sessions/s/conversations/c/turns/8/workers", "s", "c", 7));
+        assert!(!executor_request_allowed("POST", "/v1/sessions/s/conversations/other/turns/7/workers", "s", "c", 7));
         assert!(!executor_request_allowed("POST", "/v1/sessions/s/conversations/other/turns/7/reply", "s", "c", 7));
         assert!(executor_request_allowed("POST", "/v1/sessions/s/messages", "s", "c", 7));
         assert!(!executor_request_allowed("POST", "/v1/sessions/other/messages", "s", "c", 7));

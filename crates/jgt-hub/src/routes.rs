@@ -391,7 +391,7 @@ async fn relay(
 ) -> ApiResult<jgt_core::Message> {
     if session.is_none()
         && let Some(sender) = &req.from_session
-        && hub.session(sender)?.sandbox_project.is_some()
+        && hub.db.session(sender)?.is_some_and(|s| s.sandbox_project.is_some())
     {
         return Err(denied());
     }
@@ -411,9 +411,9 @@ async fn take(
     if let Some(Extension(origin)) = origin
         && origin.0.executor_parent.is_some()
     {
-        let (conversation, _, _) = hub.db.board::<_, rusqlite::Error>(|b| b.conversation_executor(&origin.0.id))?.ok_or_else(denied)?;
+        let (conversation, turn, _) = hub.db.board::<_, rusqlite::Error>(|b| b.conversation_executor(&origin.0.id))?.ok_or_else(denied)?;
         if conversation != format!("desktop:{id}") {
-            return Ok(Json(MessagesResponse { messages: vec![] }));
+            return Ok(Json(MessagesResponse { messages: hub.db.take_terminal_worker_messages(&conversation, turn)? }));
         }
     }
     Ok(Json(MessagesResponse { messages: hub.take(&id)? }))

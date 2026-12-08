@@ -229,6 +229,23 @@ fn turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
     Ok(Turn { id: row.get(0)?, conversation_id: row.get(1)?, status: row.get(2)?, acknowledged: row.get(3)?, created_at: row.get(4)? })
 }
 
+pub(crate) fn insert_worker_conversation_message(
+    c: &rusqlite::Connection, worker: &str, coordinator: &str, body: &str, meta: &serde_json::Value,
+) -> rusqlite::Result<Option<(jgt_core::Message, Conversation, Turn)>> {
+    let target: Option<Conversation> = c.query_row(
+        "SELECT c.id,c.workspace,c.kind,c.session_id,c.created_at,c.harness_thread FROM worker_conversation_origins o JOIN conversations c ON c.id=o.conversation_id JOIN sessions s ON s.id=?2 JOIN sessions owner ON owner.id=o.coordinator_id WHERE o.worker_external_id=?1 AND (o.coordinator_id=?2 OR (owner.status='ended' AND owner.ended_reason LIKE 'retired:%')) AND c.kind='terminal' AND COALESCE(s.sandbox_project,s.cwd)=c.workspace ORDER BY o.rowid DESC LIMIT 1",
+        params![worker,coordinator], conversation,
+    ).optional()?;
+    let Some(target) = target else { return Ok(None); };
+    let now = now_ms();
+    c.execute("INSERT INTO conversation_turns (conversation_id,status,created_at) VALUES (?1,'queued',?2)", params![target.id,now])?;
+    let turn_id = c.last_insert_rowid();
+    c.execute("INSERT INTO conversation_messages (conversation_id,turn_id,session_id,direction,kind,body,meta,delivery,created_at) VALUES (?1,?2,?3,'to_agent','text',?4,?5,'queued',?6)", params![target.id,turn_id,coordinator,body,meta.to_string(),now])?;
+    let message = c.query_row("SELECT id,session_id,direction,kind,body,meta,delivery,created_at,delivered_at,read_at FROM conversation_messages WHERE id=?1", [c.last_insert_rowid()], super::message_from_row)?;
+    let turn = c.query_row("SELECT id,conversation_id,status,acknowledged,created_at FROM conversation_turns WHERE id=?1", [turn_id], turn)?;
+    Ok(Some((message, target, turn)))
+}
+
 impl Db {
     pub fn open_conversation(&self, workspace: &str, session: &str, kind: &str) -> anyhow::Result<Conversation> {
         self.with(|c| {
@@ -236,6 +253,8 @@ impl Db {
             tx.execute("UPDATE conversations SET workspace=?2 WHERE session_id=?1 AND kind='desktop'", params![session, workspace])?;
             if kind == "desktop" {
                 tx.execute("INSERT OR IGNORE INTO conversations (id,workspace,kind,session_id,created_at) VALUES (?1,?2,'desktop',?3,?4)", params![format!("desktop:{session}"), workspace, session, now_ms()])?;
+                tx.execute("UPDATE messages SET session_id=?2 WHERE id IN (SELECT t.legacy_message_id FROM conversation_turns t JOIN conversations c ON c.id=t.conversation_id JOIN sessions s ON s.id=c.session_id WHERE c.workspace=?1 AND c.kind='desktop' AND s.status='ended' AND s.ended_reason LIKE 'retired:%' AND t.status='queued')", params![workspace,session])?;
+                tx.execute("UPDATE conversation_turns SET conversation_id=?2 WHERE status='queued' AND conversation_id IN (SELECT c.id FROM conversations c JOIN sessions s ON s.id=c.session_id WHERE c.workspace=?1 AND c.kind='desktop' AND s.status='ended' AND s.ended_reason LIKE 'retired:%')", params![workspace,format!("desktop:{session}")])?;
             } else {
                 tx.execute("INSERT OR IGNORE INTO conversations (id,workspace,kind,created_at) VALUES (?1,?2,'terminal',?3)", params![ulid::Ulid::generate().to_string(), workspace, now_ms()])?;
             }
@@ -291,6 +310,21 @@ impl Db {
 
     pub fn terminal_input(&self, id: &str, turn_id: i64) -> anyhow::Result<Option<String>> {
         self.with(|c| c.query_row("SELECT m.body FROM conversation_messages m JOIN conversation_turns t ON t.id=m.turn_id AND t.conversation_id=m.conversation_id WHERE m.conversation_id=?1 AND m.turn_id=?2 AND m.direction='to_agent' AND t.status='running' AND t.interrupted=0 ORDER BY m.id LIMIT 1", params![id,turn_id], |row| row.get(0)).optional())
+    }
+
+    pub fn take_terminal_worker_messages(&self, id: &str, active: i64) -> anyhow::Result<Vec<jgt_core::Message>> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let mut stmt = tx.prepare("SELECT m.id,m.session_id,m.direction,m.kind,m.body,m.meta,m.delivery,m.created_at,m.delivered_at,m.read_at FROM conversation_messages m JOIN conversation_turns t ON t.id=m.turn_id WHERE m.conversation_id=?1 AND m.delivery='queued' AND t.status='queued' AND json_extract(m.meta,'$.relay_from') IS NOT NULL AND EXISTS(SELECT 1 FROM conversation_turns a WHERE a.id=?2 AND a.conversation_id=?1 AND a.status='running' AND a.interrupted=0) ORDER BY t.id")?;
+            let messages: Vec<jgt_core::Message> = stmt.query_map(params![id,active], super::message_from_row)?.collect::<rusqlite::Result<_>>()?;
+            drop(stmt);
+            for message in &messages {
+                tx.execute("UPDATE conversation_turns SET status='completed',acknowledged=1 WHERE id=(SELECT turn_id FROM conversation_messages WHERE id=?1) AND status='queued'", [message.id])?;
+                tx.execute("UPDATE conversation_messages SET delivery='delivered',delivered_at=?2 WHERE id=?1 AND delivery='queued'", params![message.id,now_ms()])?;
+            }
+            tx.commit()?;
+            Ok(messages)
+        })
     }
 
     pub fn desktop_claim_message(&self, id: &str, turn_id: i64) -> anyhow::Result<Option<jgt_core::Message>> {
@@ -471,7 +505,7 @@ impl Db {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
             let now = now_ms();
-            let changed = tx.execute("UPDATE conversation_questions SET status='answered',answer=?4,answered_at=?5 WHERE conversation_id=?1 AND turn_id=?2 AND id=?3 AND status='pending' AND (expires_at IS NULL OR expires_at>?5)", params![id,turn_id,question_id,answer,now])?;
+            let changed = tx.execute("UPDATE conversation_questions SET status='answered',answer=?4,answered_at=?5 WHERE conversation_id=?1 AND turn_id=?2 AND id=?3 AND status='pending' AND (expires_at IS NULL OR expires_at>?5) AND EXISTS (SELECT 1 FROM conversation_turns WHERE conversation_id=?1 AND id=?2 AND status='running' AND interrupted=0)", params![id,turn_id,question_id,answer,now])?;
             if changed == 1 {
                 tx.execute("UPDATE conversation_messages SET read_at=COALESCE(read_at,?2),delivery='read' WHERE id=(SELECT message_id FROM conversation_questions WHERE id=?1)", params![question_id,now])?;
             }
@@ -517,7 +551,7 @@ impl Db {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
             let now = now_ms();
-            let changed = tx.execute("UPDATE questions SET status='answered',answer=?4,answered_at=?5 WHERE id=?3 AND status='pending' AND session_id=(SELECT session_id FROM conversations WHERE id=?1 AND kind='desktop') AND (expires_at IS NULL OR expires_at>?5) AND COALESCE((SELECT turn_id FROM conversation_legacy_messages WHERE message_id=questions.message_id), (SELECT id FROM conversation_turns WHERE conversation_id=?1 AND legacy_message_id<=questions.message_id ORDER BY legacy_message_id DESC LIMIT 1))=?2", params![id,turn_id,question_id,answer,now])?;
+            let changed = tx.execute("UPDATE questions SET status='answered',answer=?4,answered_at=?5 WHERE id=?3 AND status='pending' AND session_id=(SELECT session_id FROM conversations WHERE id=?1 AND kind='desktop') AND (expires_at IS NULL OR expires_at>?5) AND EXISTS (SELECT 1 FROM conversation_turns WHERE conversation_id=?1 AND id=?2 AND status='running' AND interrupted=0) AND COALESCE((SELECT turn_id FROM conversation_legacy_messages WHERE message_id=questions.message_id), (SELECT id FROM conversation_turns WHERE conversation_id=?1 AND legacy_message_id<=questions.message_id ORDER BY legacy_message_id DESC LIMIT 1))=?2", params![id,turn_id,question_id,answer,now])?;
             if changed == 1 {
                 tx.execute("UPDATE messages SET read_at=COALESCE(read_at,?2),delivery='read' WHERE id=(SELECT message_id FROM questions WHERE id=?1)", params![question_id,now])?;
             }
@@ -624,7 +658,25 @@ impl Db {
 
     #[cfg(test)]
     pub fn interrupt_desktop_turn(&self, session: &str) -> anyhow::Result<()> {
+        self.interrupt_coordinator_turns(session)
+    }
+
+    pub fn interrupt_coordinator_turns(&self, session: &str) -> anyhow::Result<()> {
         self.with(|c| interrupt_coordinator(c, session))
+    }
+
+    pub fn reset_turns(&self, session: &str) -> anyhow::Result<()> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let now = now_ms();
+            let text = "The Coordinator was reset before this turn finished. Send the request again to continue.";
+            tx.execute("INSERT INTO conversation_messages (conversation_id,turn_id,session_id,direction,kind,body,delivery,created_at,delivered_at) SELECT t.conversation_id,t.id,?1,'from_agent','notify',?2,'delivered',?3,?3 FROM conversation_turns t JOIN conversations c ON c.id=t.conversation_id JOIN conversations d ON d.workspace=c.workspace AND d.session_id=?1 AND d.kind='desktop' WHERE c.kind='terminal' AND t.status='running' AND t.interrupted=0", params![session,text,now])?;
+            tx.execute("INSERT INTO messages (session_id,direction,kind,body,delivery,created_at,delivered_at) SELECT ?1,'from_agent','notify',?2,'delivered',?3,?3 WHERE EXISTS(SELECT 1 FROM conversation_turns WHERE conversation_id='desktop:' || ?1 AND status='running' AND interrupted=0)", params![session,text,now])?;
+            interrupt_coordinator(&tx, session)?;
+            tx.execute("UPDATE conversations SET harness_thread=NULL WHERE kind='terminal' AND workspace=(SELECT workspace FROM conversations WHERE session_id=?1 AND kind='desktop')", [session])?;
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     pub fn set_turn_memory(&self, id: &str, turn: i64, owner: &str, thread: Option<&str>) -> anyhow::Result<bool> {
@@ -1230,6 +1282,135 @@ mod tests {
         assert!(db.take_queued("s").unwrap().is_empty());
         assert!(db.fail_conversation_turn(&terminal.id, terminal_turn.id).unwrap());
         assert_eq!(db.take_queued("s").unwrap()[0].id, next.id);
+    }
+
+    #[test]
+    fn worker_origin_survives_reopening_the_database() {
+        let dir = std::env::temp_dir().join(format!("jgt-worker-origin-{}", ulid::Ulid::generate()));
+        let path = dir.join("hub.db");
+        let db = Db::open(&path).unwrap();
+        create_session(&db, "s");
+        let terminal = db.open_conversation("/workspace", "s", "terminal").unwrap();
+        let turn = db.terminal_send(&terminal.id, "s", "start worker").unwrap();
+        db.with(|c| { c.execute("INSERT INTO worker_conversation_origins (launch_id,worker_external_id,coordinator_id,conversation_id,turn_id) VALUES ('l','w','s',?1,?2)", params![terminal.id,turn.id])?; Ok(()) }).unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        let (_, origin, relay) = db.board::<_, rusqlite::Error>(|b| super::insert_worker_conversation_message(b.c, "w", "s", "delayed", &serde_json::json!({"relay_from":"w"}))).unwrap().unwrap();
+        assert_eq!(origin.id, terminal.id);
+        assert_eq!(relay.status, "queued");
+        assert_eq!(db.terminal_messages(&terminal.id, None, 100).unwrap().last().unwrap().message.body, "delayed");
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn active_turn_only_takes_worker_events_from_its_own_conversation() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        create_session(&db, "s");
+        let terminal = db.open_conversation("/workspace", "s", "terminal").unwrap();
+        let desktop = db.open_conversation("/workspace", "s", "desktop").unwrap();
+        let active = db.terminal_send(&terminal.id, "s", "active").unwrap();
+        assert!(db.claim_turn(&terminal.id, active.id).unwrap());
+        db.with(|c| { c.execute("INSERT INTO worker_conversation_origins (launch_id,worker_external_id,coordinator_id,conversation_id,turn_id) VALUES ('l','w','s',?1,?2)", params![terminal.id,active.id])?; Ok(()) }).unwrap();
+        let (_, _, event) = db.board::<_, rusqlite::Error>(|b| super::insert_worker_conversation_message(b.c, "w", "s", "result", &serde_json::json!({"relay_from":"worker"}))).unwrap().unwrap();
+        assert!(db.take_terminal_worker_messages(&desktop.id, active.id).unwrap().is_empty());
+        assert_eq!(db.take_terminal_worker_messages(&terminal.id, active.id).unwrap()[0].body, "result");
+        assert!(db.take_terminal_worker_messages(&terminal.id, active.id).unwrap().is_empty());
+        assert_eq!(db.conversation_turn(&terminal.id, event.id).unwrap().unwrap().status, "completed");
+        assert_eq!(db.conversation_turn(&terminal.id, active.id).unwrap().unwrap().status, "running");
+    }
+
+    #[test]
+    fn reset_handoff_preserves_queued_turn_order_and_old_history() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        create_session(&db, "s");
+        let desktop = db.open_conversation("/workspace", "s", "desktop").unwrap();
+        let terminal = db.open_conversation("/workspace", "s", "terminal").unwrap();
+        let active = db.terminal_send(&terminal.id, "s", "active").unwrap();
+        assert!(db.claim_turn(&terminal.id, active.id).unwrap());
+        db.set_conversation_memory(&terminal.id, Some("old-thread")).unwrap();
+        let req = QuestionRequest { kind: MessageKind::Permission, prompt: "allow?".into(), options: vec![], meta: serde_json::Value::Null, timeout_secs: Some(60) };
+        let question = db.terminal_question(&terminal.id, active.id, "s", &req, 60).unwrap().unwrap();
+        let queued = db.insert_message("s", jgt_core::Direction::ToAgent, MessageKind::Text, "queued desktop", &serde_json::Value::Null, jgt_core::Delivery::Queued).unwrap();
+        let queued_turn = db.turn_for_legacy_message(&desktop.id, queued.id).unwrap().unwrap();
+        let later = db.terminal_send(&terminal.id, "s", "queued terminal").unwrap();
+        db.reset_turns("s").unwrap();
+        db.with(|c| { c.execute("UPDATE sessions SET status='ended',ended_reason='retired: replacement' WHERE id='s'", [])?; Ok(()) }).unwrap();
+        create_session(&db, "replacement");
+        let replacement = db.open_conversation("/workspace", "replacement", "desktop").unwrap();
+        assert_eq!(db.conversation_turn(&terminal.id, active.id).unwrap().unwrap().status, "interrupted");
+        assert!(db.conversation(&terminal.id).unwrap().unwrap().harness_thread.is_none());
+        assert!(!db.terminal_answer(&terminal.id, active.id, &question.id, "Allow").unwrap());
+        assert!(db.terminal_messages(&terminal.id, None, 100).unwrap().iter().any(|m| m.message.body.contains("Send the request again")));
+        assert_eq!(db.next_workspace_turn("/workspace").unwrap().unwrap().id, queued_turn.id);
+        assert!(db.claim_turn(&replacement.id, queued_turn.id).unwrap());
+        assert_eq!(db.desktop_input(&replacement.id, queued_turn.id).unwrap().as_deref(), Some("queued desktop"));
+        assert!(db.desktop_reply(&replacement.id, queued_turn.id, "replacement", "done").unwrap());
+        assert!(db.claim_turn(&terminal.id, later.id).unwrap());
+        assert_eq!(db.terminal_messages(&terminal.id, None, 100).unwrap()[0].message.body, "active");
+    }
+
+    #[test]
+    fn worker_relay_uses_origin_and_workspace_queue_order() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        create_session(&db, "s");
+        let desktop = db.open_conversation("/workspace", "s", "desktop").unwrap();
+        let terminal = db.open_conversation("/workspace", "s", "terminal").unwrap();
+        let first = db.terminal_send(&terminal.id, "s", "first").unwrap();
+        db.with(|c| { c.execute("INSERT INTO worker_conversation_origins (launch_id,worker_external_id,coordinator_id,conversation_id,turn_id) VALUES ('launch','worker','s',?1,?2)", params![terminal.id,first.id])?; Ok(()) }).unwrap();
+        let desktop_message = db.insert_message("s", jgt_core::Direction::ToAgent, MessageKind::Text, "desktop", &serde_json::Value::Null, jgt_core::Delivery::Queued).unwrap();
+        let desktop_turn = db.turn_for_legacy_message(&desktop.id, desktop_message.id).unwrap().unwrap();
+        let (_, origin, relay) = db.board::<_, rusqlite::Error>(|b| super::insert_worker_conversation_message(b.c, "worker", "s", "worker result", &serde_json::json!({"relay_from":"worker"}))).unwrap().unwrap();
+        assert_eq!(origin.id, terminal.id);
+        let activity = serde_json::to_string(&jgt_core::Event::Turn { workspace: origin.workspace.clone(), conversation_id: origin.id.clone(), turn_id: relay.id, status: relay.status.clone() }).unwrap();
+        assert!(!activity.contains("worker result"));
+        assert!(first.id < desktop_turn.id && desktop_turn.id < relay.id);
+        assert!(db.claim_turn(&terminal.id, first.id).unwrap());
+        assert!(!db.claim_turn(&terminal.id, relay.id).unwrap());
+        assert!(db.terminal_reply(&terminal.id, first.id, "s", "done").unwrap());
+        assert!(db.claim_turn(&desktop.id, desktop_turn.id).unwrap());
+        assert!(db.desktop_reply(&desktop.id, desktop_turn.id, "s", "done").unwrap());
+        assert!(db.claim_turn(&terminal.id, relay.id).unwrap());
+        assert_eq!(db.terminal_input(&terminal.id, relay.id).unwrap().as_deref(), Some("worker result"));
+        assert!(!db.desktop_messages("s", &desktop.id, None, 100).unwrap().iter().any(|m| m.message.body == "worker result"));
+        assert!(db.board::<_, rusqlite::Error>(|b| super::insert_worker_conversation_message(b.c, "other", "s", "no", &serde_json::Value::Null)).unwrap().is_none());
+    }
+
+    #[test]
+    fn answers_are_scoped_pending_and_bound_to_a_running_turn() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        create_session(&db, "s");
+        let desktop = db.open_conversation("/workspace", "s", "desktop").unwrap();
+        let terminal = db.open_conversation("/workspace", "s", "terminal").unwrap();
+        let first = db.terminal_send(&terminal.id, "s", "first").unwrap();
+        let next = db.terminal_send(&terminal.id, "s", "next").unwrap();
+        assert!(db.claim_turn(&terminal.id, first.id).unwrap());
+        let req = QuestionRequest { kind: MessageKind::Question, prompt: "continue?".into(), options: vec![], meta: serde_json::Value::Null, timeout_secs: Some(60) };
+        let question = db.terminal_question(&terminal.id, first.id, "s", &req, 60).unwrap().unwrap();
+        assert!(!db.terminal_answer(&desktop.id, first.id, &question.id, "wrong conversation").unwrap());
+        assert!(!db.terminal_answer(&terminal.id, next.id, &question.id, "wrong turn").unwrap());
+        assert!(!db.claim_turn(&terminal.id, next.id).unwrap());
+        assert!(db.terminal_answer(&terminal.id, first.id, &question.id, "yes").unwrap());
+        assert!(!db.terminal_answer(&terminal.id, first.id, &question.id, "again").unwrap());
+        let expired = db.terminal_question(&terminal.id, first.id, "s", &req, 0).unwrap().unwrap();
+        assert!(!db.terminal_answer(&terminal.id, first.id, &expired.id, "late").unwrap());
+        let stale = db.terminal_question(&terminal.id, first.id, "s", &req, 60).unwrap().unwrap();
+        db.with(|c| { c.execute("UPDATE conversation_turns SET interrupted=1 WHERE id=?1", [first.id])?; Ok(()) }).unwrap();
+        assert!(!db.terminal_answer(&terminal.id, first.id, &stale.id, "interrupted").unwrap());
+    }
+
+    #[test]
+    fn desktop_answers_cannot_resume_an_interrupted_turn() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        create_session(&db, "s");
+        let desktop = db.open_conversation("/workspace", "s", "desktop").unwrap();
+        let message = db.insert_message("s", jgt_core::Direction::ToAgent, MessageKind::Text, "start", &serde_json::Value::Null, jgt_core::Delivery::Queued).unwrap();
+        let turn = db.turn_for_legacy_message(&desktop.id, message.id).unwrap().unwrap();
+        assert!(db.claim_turn(&desktop.id, turn.id).unwrap());
+        let req = QuestionRequest { kind: MessageKind::Permission, prompt: "allow?".into(), options: vec![], meta: serde_json::Value::Null, timeout_secs: Some(60) };
+        let question = db.desktop_question(&desktop.id, turn.id, "s", &req, 60).unwrap().unwrap();
+        db.with(|c| { c.execute("UPDATE conversation_turns SET interrupted=1 WHERE id=?1", [turn.id])?; Ok(()) }).unwrap();
+        assert!(!db.desktop_answer(&desktop.id, turn.id, &question.id, "yes").unwrap());
     }
 
     #[test]

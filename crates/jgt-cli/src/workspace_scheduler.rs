@@ -427,14 +427,14 @@ impl Scheduler {
             .client
             .post(&format!("{path}/{endpoint}"), &SendRequest { text })
             .await?;
-        if outcome.ok && !terminal {
-            self.queue_reset_notice(thread.as_deref(), outcome.tokens_in)
+        if outcome.ok {
+            self.queue_reset_notice(base, terminal, thread.as_deref(), outcome.tokens_in)
                 .await;
         }
         Ok(())
     }
 
-    async fn queue_reset_notice(&self, thread: Option<&str>, reported_tokens: Option<i64>) {
+    async fn queue_reset_notice(&self, base: &str, terminal: bool, thread: Option<&str>, reported_tokens: Option<i64>) {
         let Some(limit) = self
             .config
             .team
@@ -450,7 +450,7 @@ impl Scheduler {
                         &self.data,
                         &self.folder,
                         thread,
-                        false,
+                        terminal,
                         self.session.sandbox_project.is_some(),
                     )
                 })
@@ -488,13 +488,11 @@ impl Scheduler {
         {
             let text =
                 auto_reset::notice_text(tokens, limit, &blockers, &self.exe.to_string_lossy());
-            let _: Result<jgt_core::Message, _> = self
-                .client
-                .post(
-                    &format!("{}/native-submit", self.session_path()),
-                    &SendRequest { text },
-                )
-                .await;
+            if terminal {
+                let _: Result<ConversationTurn, _> = self.client.post(&format!("{base}/messages"), &SendRequest { text }).await;
+            } else {
+                let _: Result<jgt_core::Message, _> = self.client.post(&format!("{}/native-submit", self.session_path()), &SendRequest { text }).await;
+            }
         }
     }
 
