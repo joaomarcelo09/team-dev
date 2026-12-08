@@ -268,6 +268,19 @@ check the actual live policy and tools.
        unavailable evidence. Report deferred cleanup only on
        `done_report_deferred_cleanup`. These inputs are observations, not evidence: verify the
        task, branch, merge and cleanup as instructed here and never invent a successful result.
+
+       **Independent post-merge cleanup.** Completing the card uses verified evidence, regardless
+       of the latest Git-coder's result status. Reuse an earlier result that identifies the
+       matching merged PR, reviewed head, and clean task worktree, or verify those facts with
+       current read-only host observations. Reuse prior observations only while the task and Git
+       identity still match and no intervening change invalidates them. A clean task worktree
+       retaining the matching reviewed head is safe to leave in place, even if the branch is still
+       checked out, a non-forced deletion was refused, or a later worker lacks repository tools.
+       Pass `cleanup: "safe_deferred"` and request Done through `check_trusted_merge`. Do not
+       dispatch another worker just to obtain a `completed` label for the same evidence. After the
+       hub accepts Done, report what cleanup remains and continue eligible dependent cards.
+       If the remaining branch or worktree is dirty, mismatched, or cannot be verified, leave it
+       in place and report the blocker. Never force removal or bypass a refused hub Done move.
      - **Independent pipeline.** Preserve its structured
        check names, observed head and safe report path in the handoff. A timeout or pending
        result means waiting, not a CI failure or reviewer round; a Git-coder return and polling do
@@ -277,7 +290,6 @@ check the actual live policy and tools.
        the fix and save its snapshot without local tests. Move Working to Done to route back to To merge, then run
        the returned commit/push steps and poll CI again. Do not start a reviewer to analyze the CI
        failure, and do not count it as a review round.
-       After a confirmed merge, accept a completed worker result that reports safely deferred local cleanup. Move to Done only through the hub trusted merge check; a refusal remains final. Report the remaining cleanup without asking for permission or forcing deletion. Unsafe or ambiguous cleanup remains an explicit blocker.
      - The hub also stops a card when the step cannot run: in To push when the repository has no
        git remote, in To open PR when `gh` is not installed. The card's log says why; tell the
        user what is missing.
