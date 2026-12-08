@@ -1,7 +1,7 @@
 //! Hub state and the operations shared by the HTTP routes and the background monitor.
 
 use crate::{
-    db::{Db, Registration},
+    db::{Db, LEGACY_COORDINATOR_HANDOFF, Registration},
     notifier,
 };
 use anyhow::Result;
@@ -733,7 +733,7 @@ impl Hub {
         if session.status == SessionStatus::Ended {
             return Err(HubError::Gone("session has ended".into()));
         }
-        if session.ended_reason.as_deref() == Some("handed off to workspace scheduler") {
+        if session.ended_reason.as_deref() == Some(LEGACY_COORDINATOR_HANDOFF) {
             return Err(HubError::Conflict("workspace is reconnecting through the host scheduler".into()));
         }
         if !session.status.is_connected() {
@@ -1832,13 +1832,17 @@ impl Hub {
                 "the session is already connected".into(),
             ));
         }
+        if session.uses_workspace_scheduler() && !session.process_has_exited().unwrap_or(false) {
+            return Err(HubError::Conflict("the existing Coordinator still owns the workspace".into()));
+        }
         if !session.harness.can_reconnect() {
             return Err(HubError::BadRequest(format!(
                 "{} sessions cannot be restarted by jg-team-dev",
                 session.harness
             )));
         }
-        if req.mode == jgt_core::ReconnectMode::Background && !session.is_worker() {
+        let background = req.mode == jgt_core::ReconnectMode::Background || session.uses_workspace_scheduler();
+        if background && !session.is_worker() {
             // Without a terminal the user can only reach it through jg-team-dev, so keep it listening.
             self.db
                 .patch_session(id, None, false, None, Some(true), None, None, None)?;
@@ -1858,10 +1862,7 @@ impl Hub {
                 if queued == 1 { "" } else { "s" }
             )
         });
-        let what = match req.mode {
-            jgt_core::ReconnectMode::Background => "in the background",
-            jgt_core::ReconnectMode::Terminal => "in a terminal",
-        };
+        let what = if background { "in the background" } else { "in a terminal" };
         self.system_event(id, &format!("Reconnecting {what}…"));
         self.emit_session(id);
         Ok(ReconnectTicket {

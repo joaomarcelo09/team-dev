@@ -235,6 +235,17 @@ impl Session {
         self.role.as_deref() == Some(COORDINATOR)
     }
 
+    pub fn uses_workspace_scheduler(&self) -> bool {
+        self.is_coordinator() && matches!(self.harness, Harness::ClaudeCode | Harness::Codex)
+    }
+
+    pub fn process_has_exited(&self) -> std::io::Result<bool> {
+        match self.pid {
+            Some(pid) if pid > 1 => crate::procs::has_exited(pid, self.pid_start),
+            _ => Ok(false),
+        }
+    }
+
     /// A clear error message when `!self.is_coordinator()`, distinguishing sessions with no role
     /// from sessions that are workers (PRD R4).
     pub fn not_coordinator_error(&self) -> String {

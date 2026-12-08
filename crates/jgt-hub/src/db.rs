@@ -14,6 +14,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{path::Path, sync::Mutex};
 
 pub(crate) const SCHEMA_VERSION: i64 = 33;
+pub(crate) const LEGACY_COORDINATOR_HANDOFF: &str = "handed off to workspace scheduler";
 
 const PIPELINE_ROUNDS_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS task_pipeline_rounds (

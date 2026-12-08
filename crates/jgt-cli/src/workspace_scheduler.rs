@@ -184,10 +184,7 @@ pub(crate) async fn run(args: Args) -> Result<()> {
             if session.external_id == *external_id && session.harness == args.harness =>
         {
             ensure!(
-                !session.status.is_connected()
-                    || session
-                        .pid
-                        .is_some_and(|pid| !jgt_core::procs::is_alive(pid, session.pid_start)),
+                session.process_has_exited()?,
                 "the existing Coordinator still owns the workspace"
             );
         }

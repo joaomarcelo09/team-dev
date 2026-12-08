@@ -1,5 +1,5 @@
 //! Host-issued launches and their one-time association with registered sessions.
-use super::{Board, Registration, SESSION_COLUMNS, session_from_row};
+use super::{Board, LEGACY_COORDINATOR_HANDOFF, Registration, SESSION_COLUMNS, session_from_row};
 use crate::state::{HubError, HubResult};
 use jgt_core::{Session, SessionStatus, now_ms, sandbox_token::Launch};
 use rusqlite::{OptionalExtension, params};
@@ -86,6 +86,16 @@ impl Board<'_> {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
+        let supervisor = launch.is_some_and(|launch| launch.supervisor);
+        if let Some(session) = previous.filter(|session| session.uses_workspace_scheduler()) {
+            let same_process = session.pid == r.pid && session.pid_start == r.pid_start;
+            if (supervisor || !same_process) && !session.process_has_exited().unwrap_or(false) {
+                return Err(HubError::Conflict("the existing Coordinator still owns the workspace".into()));
+            }
+            if !supervisor && session.ended_reason.as_deref() == Some(LEGACY_COORDINATOR_HANDOFF) {
+                return Err(denied());
+            }
+        }
         let Some(launch) = launch else {
             if reserved.is_some() || previous.is_some_and(|s| s.sandbox_project.is_some()) {
                 return Err(denied());

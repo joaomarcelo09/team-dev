@@ -298,10 +298,12 @@ fn plan_for_team(
     }
     let cwd = session.cwd.as_deref().map(PathBuf::from).filter(|p| p.is_dir());
     let ext = session.external_id.clone();
-    if session.is_coordinator() && mode == ReconnectMode::Background
-        && matches!(session.harness, Harness::ClaudeCode | Harness::Codex)
-    {
-        let folder = cwd.as_deref().ok_or("the Coordinator's folder no longer exists")?;
+    if session.uses_workspace_scheduler() {
+        if session.harness == Harness::Codex && mode == ReconnectMode::Terminal {
+            return Err("a Codex Coordinator runs in the background only; write to it in its chat".into());
+        }
+        let folder = tagged_project.or(cwd.as_deref()).filter(|folder| folder.is_dir())
+            .ok_or("the Coordinator's folder no longer exists")?;
         return workspace_scheduler_plan(folder, session.harness, Some(&ext), None, sandboxed);
     }
     if session.harness == Harness::Codex {
@@ -329,49 +331,16 @@ fn plan_for_team(
     let prompt = prompt.map(str::to_owned);
 
     let mut plan = match (session.harness, mode) {
-        (Harness::ClaudeCode, ReconnectMode::Background) if sandboxed && session.is_coordinator() => {
-            // Inside the sandbox the Coordinator runs in the foreground: `--bg` would hand it to a
-            // daemon in bwrap's PID namespace, which dies with bwrap. `--resume` needs the session
-            // state that the sandbox mounts from the team's folder under the data directory.
-            let folder = cwd.clone().unwrap_or_default();
-            agent_args.extend(["-p".into(), "--resume".into(), ext]);
-            agent_args.push(prompt.unwrap_or_else(|| DEFAULT_PROMPT.into()));
-            agent_args.extend(crate::team::coordinator_args(&crate::team::files_dir(), &folder, config));
-            let log = crate::paths::data_dir().join("logs").join(format!("{}.log", session.id));
-            Ok(LaunchPlan {
-                program,
-                args: agent_args,
-                cwd,
-                path_prepend,
-                wait: false,
-                log: Some(log),
-                env: vec![(crate::team::ROLE_ENV.into(), crate::model::COORDINATOR.into())],
-                env_remove: vec![],
-            })
-        }
         (Harness::ClaudeCode, ReconnectMode::Background) => {
-            let mut env = vec![];
-            let restore = session.is_coordinator() && !crate::team::has_saved_options(&ext);
             agent_args.extend(["--bg".into(), "--resume".into(), ext]);
             agent_args.push(prompt.unwrap_or_else(|| DEFAULT_PROMPT.into()));
-            if restore {
-                // Claude Code lost the saved options (see `team::has_saved_options`): pass them again.
-                let folder = cwd.clone().unwrap_or_default();
-                agent_args.extend(crate::team::coordinator_args(&crate::team::files_dir(), &folder, config));
-            }
-            if session.is_coordinator() {
-                env.push((crate::team::ROLE_ENV.into(), crate::model::COORDINATOR.into()));
-            }
-            Ok(LaunchPlan { program, args: agent_args, cwd, path_prepend, wait: true, log: None, env, env_remove: vec![] })
+            Ok(LaunchPlan { program, args: agent_args, cwd, path_prepend, wait: true, log: None, env: vec![], env_remove: vec![] })
         }
         (Harness::ClaudeCode, ReconnectMode::Terminal) => {
             let mut env = vec![];
-            if session.is_coordinator() {
-                env.push((crate::team::ROLE_ENV.into(), crate::model::COORDINATOR.into()));
-            }
             agent_args.extend(["--resume".into(), ext]);
             agent_args.extend(prompt);
-            if sandboxed || session.is_coordinator() {
+            if sandboxed {
                 env.push((crate::sandbox_token::RESUME_ENV.into(), session.external_id.clone()));
                 if let Some(parent) = &session.parent_id {
                     env.push((crate::team::PARENT_ENV.into(), parent.clone()));
@@ -754,18 +723,21 @@ pub async fn reconnect(client: &crate::HubClient, session: &Session, mode: Recon
     let plan = plan_for_team(&session, mode, ticket.prompt.as_deref(), &config, sandboxed, tagged_project.as_deref())?;
     let shown = plan.display();
     let tagged = tagged_project.is_some();
-    let output = tokio::task::spawn_blocking(move || match (mode, project) {
-        // The terminal itself stays on the host; `plan` runs the agent through the sandbox when
-        // its team is independent or its origin token tagged it (`sandbox_agent`).
-        (ReconnectMode::Terminal, _) => spawn(&plan),
-        // A session launched in a sandbox always reconnects through bwrap in its origin project.
-        (ReconnectMode::Background, Some(project)) if tagged => spawn_in_team_tagged(&plan, &config, &project),
-        // A session inside a registered independent project always reconnects through bwrap.
-        (ReconnectMode::Background, Some(project)) => spawn_in_team(&plan, &config, &project),
-        // Every other session reconnects unwrapped, exactly as before the sandbox existed.
-        (ReconnectMode::Background, None) if is_workspace_scheduler(&plan) =>
-            spawn_workspace_scheduler(&plan, &crate::paths::data_dir(), false),
-        (ReconnectMode::Background, None) => spawn(&plan),
+    let output = tokio::task::spawn_blocking(move || {
+        if is_workspace_scheduler(&plan) {
+            return spawn_workspace_scheduler(&plan, &crate::paths::data_dir(), tagged);
+        }
+        match (mode, project) {
+            // The terminal itself stays on the host; `plan` runs the agent through the sandbox when
+            // its team is independent or its origin token tagged it (`sandbox_agent`).
+            (ReconnectMode::Terminal, _) => spawn(&plan),
+            // A session launched in a sandbox always reconnects through bwrap in its origin project.
+            (ReconnectMode::Background, Some(project)) if tagged => spawn_in_team_tagged(&plan, &config, &project),
+            // A session inside a registered independent project always reconnects through bwrap.
+            (ReconnectMode::Background, Some(project)) => spawn_in_team(&plan, &config, &project),
+            // Every other session reconnects unwrapped, exactly as before the sandbox existed.
+            (ReconnectMode::Background, None) => spawn(&plan),
+        }
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -920,34 +892,24 @@ mod tests {
     }
 
     #[test]
-    fn coordinator_reconnect_preserves_role_env() {
-        let session: Session = serde_json::from_value(serde_json::json!({
-            "id": "1",
-            "harness": "claude-code",
-            "external_id": "ext1",
-            "cwd": "/tmp",
-            "status": "disconnected",
-            "role": crate::model::COORDINATOR,
-            "listen": false,
-            "mirror": false,
-            "archived": false,
-            "awaiting_reply": false,
-            "created_at": 0,
-            "updated_at": 0,
-            "last_seen_at": 0,
-        }))
-        .unwrap();
-        let mut config = Config::default();
-        config.commands.claude = Some("/bin/sh".into());
-        let p_bg = plan_for_team(&session, ReconnectMode::Background, None, &config, false, None).unwrap();
-        assert_eq!(p_bg.args.first().map(String::as_str), Some("workspace-scheduler"));
-        assert!(p_bg.args.windows(2).any(|pair| pair == ["--harness", "claude-code"]));
-        assert!(p_bg.env.is_empty());
-        assert!(!p_bg.wait);
-
-        let p_term = plan(&session, ReconnectMode::Terminal, None, &config).unwrap();
-        // Terminal plan preserves JGT_ROLE in env
-        assert!(p_term.env.contains(&(crate::team::ROLE_ENV.into(), crate::model::COORDINATOR.into())));
+    fn claude_coordinator_reconnect_uses_the_scheduler_in_both_modes() {
+        let mut session = reconnecting_session(Some("/tmp"));
+        session.role = Some(crate::model::COORDINATOR.into());
+        let config = Config::default();
+        for sandboxed in [false, true] {
+            let origin = sandboxed.then_some(Path::new("/"));
+            let background = plan_for_team(&session, ReconnectMode::Background, None, &config, sandboxed, origin).unwrap();
+            let terminal = plan_for_team(&session, ReconnectMode::Terminal, Some("queued elsewhere"), &config, sandboxed, origin).unwrap();
+            assert!(is_workspace_scheduler(&terminal));
+            assert_eq!(terminal.cwd.as_deref(), Some(origin.unwrap_or(Path::new("/tmp"))));
+            assert_eq!(terminal.program, background.program);
+            assert_eq!(terminal.args, background.args);
+            assert!(terminal.args.windows(2).any(|pair| pair == ["--harness", "claude-code"]));
+            assert!(terminal.args.windows(2).any(|pair| pair[0] == "--external-id" && pair[1] == session.external_id));
+            assert_eq!(terminal.args.iter().any(|arg| arg == "--sandboxed"), sandboxed);
+            assert!(terminal.env.is_empty());
+            assert!(!terminal.wait);
+        }
     }
 
     #[test]

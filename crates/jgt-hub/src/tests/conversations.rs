@@ -7,6 +7,110 @@ use jgt_core::{
 use std::os::unix::fs::symlink;
 
 #[tokio::test]
+async fn queued_work_waits_for_an_idle_native_coordinator_to_exit() {
+    let hub = hub();
+    let project = hub.data_dir().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let workspace = project.to_str().unwrap();
+    let mut native = tokio::process::Command::new("/bin/sleep")
+        .arg("30").kill_on_drop(true).spawn().unwrap();
+    let mut request = register_req("native-owner", &project, Some("coordinator"), None);
+    request.pid = native.id().map(i64::from);
+    let idle = hub.register(&request).unwrap();
+    assert!(!crate::monitor::ready_for_scheduler(&hub, &idle).unwrap());
+
+    let desktop = hub.db.open_conversation(workspace, &idle.id, "desktop").unwrap();
+    let terminal = hub.db.open_conversation(workspace, &idle.id, "terminal").unwrap();
+    let message = hub.send_from_user(&idle.id, "desktop first").unwrap();
+    let first = hub.db.turn_for_legacy_message(&desktop.id, message.id).unwrap().unwrap();
+    let second = hub.db.terminal_send(&terminal.id, &idle.id, "terminal second").unwrap();
+    hub.set_state(&idle.id, &StateRequest { status: SessionStatus::Active, last_reply: None }).unwrap();
+    assert!(!crate::monitor::ready_for_scheduler(&hub, &idle).unwrap());
+    assert!(tokio::time::timeout(Duration::from_millis(50), native.wait()).await.is_err());
+    hub.set_state(&idle.id, &StateRequest { status: SessionStatus::Idle, last_reply: None }).unwrap();
+    assert!(!crate::monitor::ready_for_scheduler(&hub, &idle).unwrap());
+    assert_eq!(hub.session(&idle.id).unwrap().status, SessionStatus::Idle);
+    assert!(!tokio::time::timeout(Duration::from_secs(2), native.wait()).await.unwrap().unwrap().success());
+    hub.mark_disconnected(&idle, "process exited").unwrap();
+    let disconnected = hub.session(&idle.id).unwrap();
+    assert!(crate::monitor::ready_for_scheduler(&hub, &disconnected).unwrap());
+    let ticket = hub.prepare_reconnect(&idle.id, &ReconnectRequest { mode: ReconnectMode::Terminal }).unwrap();
+    assert!(ticket.session.listen);
+
+    let (token, _) = jgt_core::sandbox_token::issue_workspace_supervisor(
+        hub.data_dir(), &project, &request.external_id, true, Harness::ClaudeCode, false,
+    ).unwrap();
+    let launch = jgt_core::sandbox_token::launch(hub.data_dir(), &token).unwrap();
+    let mut supervisor = request.clone();
+    supervisor.pid = Some(i64::from(std::process::id()));
+    supervisor.token = Some(token);
+    assert_eq!(hub.register(&supervisor).unwrap().id, idle.id);
+    assert!(hub.register(&request).is_err());
+    assert_eq!(hub.db.next_workspace_turn(workspace).unwrap().unwrap().id, first.id);
+    assert!(!hub.db.claim_workspace_turn(&terminal.id, second.id, Some(&launch.id)).unwrap());
+    assert!(hub.db.claim_workspace_turn(&desktop.id, first.id, Some(&launch.id)).unwrap());
+    assert!(hub.db.next_workspace_turn(workspace).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn reconnect_rechecks_process_ownership_after_the_ticket() {
+    let hub = hub();
+    let project = hub.data_dir().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut native = tokio::process::Command::new("/bin/sleep")
+        .arg("30").kill_on_drop(true).spawn().unwrap();
+    let native_pid = native.id().map(i64::from);
+    let mut request = register_req("native-owner", &project, Some("coordinator"), None);
+    request.pid = native_pid;
+    let original = hub.register(&request).unwrap();
+    native.kill().await.unwrap();
+    hub.mark_disconnected(&original, "process exited").unwrap();
+    let reconnect = ReconnectRequest { mode: ReconnectMode::Terminal };
+    hub.prepare_reconnect(&original.id, &reconnect).unwrap();
+    let (token, _) = jgt_core::sandbox_token::issue_workspace_supervisor(
+        hub.data_dir(), &project, &request.external_id, true, Harness::ClaudeCode, false,
+    ).unwrap();
+    let mut supervisor = request.clone();
+    supervisor.pid = Some(i64::from(std::process::id()));
+    supervisor.token = Some(token);
+
+    let mut replacement = tokio::process::Command::new("/bin/sleep")
+        .arg("30").kill_on_drop(true).spawn().unwrap();
+    request.pid = replacement.id().map(i64::from);
+    let owner = hub.register(&request).unwrap();
+    assert!(matches!(hub.register(&supervisor), Err(HubError::Conflict(_))));
+    hub.mark_disconnected(&owner, crate::db::LEGACY_COORDINATOR_HANDOFF).unwrap();
+    let disconnected = hub.session(&owner.id).unwrap();
+    assert!(matches!(hub.prepare_reconnect(&owner.id, &reconnect), Err(HubError::Conflict(_))));
+    assert!(matches!(hub.register(&supervisor), Err(HubError::Conflict(_))));
+    assert!(hub.register(&request).is_err());
+    assert!(!crate::monitor::ready_for_scheduler(&hub, &disconnected).unwrap());
+    assert!(tokio::time::timeout(Duration::from_millis(50), replacement.wait()).await.is_err());
+
+    hub.send_from_user(&owner.id, "keep queued during handoff").unwrap();
+    assert!(!crate::monitor::ready_for_scheduler(&hub, &disconnected).unwrap());
+    assert!(!tokio::time::timeout(Duration::from_secs(2), replacement.wait()).await.unwrap().unwrap().success());
+    assert!(crate::monitor::ready_for_scheduler(&hub, &disconnected).unwrap());
+    assert_eq!(hub.register(&supervisor).unwrap().id, owner.id);
+}
+
+#[test]
+fn coordinator_without_a_recorded_process_cannot_be_handed_off() {
+    let hub = hub();
+    let project = hub.data_dir().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let request = register_req("unknown-native", &project, Some("coordinator"), None);
+    let owner = hub.register(&request).unwrap();
+    hub.mark_disconnected(&owner, crate::db::LEGACY_COORDINATOR_HANDOFF).unwrap();
+    hub.send_from_user(&owner.id, "keep queued").unwrap();
+    let disconnected = hub.session(&owner.id).unwrap();
+    assert!(!crate::monitor::ready_for_scheduler(&hub, &disconnected).unwrap());
+    let reconnect = ReconnectRequest { mode: ReconnectMode::Terminal };
+    assert!(matches!(hub.prepare_reconnect(&owner.id, &reconnect), Err(HubError::Conflict(_))));
+    assert_eq!(hub.session(&owner.id).unwrap().queued, 1);
+}
+
+#[tokio::test]
 async fn supervisor_orders_dual_client_input_and_fences_executor_grants() {
     for harness in [Harness::ClaudeCode, Harness::Codex] {
         for mode in [TeamType::Default, TeamType::Independent] {

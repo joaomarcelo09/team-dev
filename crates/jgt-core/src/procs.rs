@@ -1,15 +1,60 @@
 //! Small `/proc` helpers used for liveness checks and session routing.
 
-use std::fs;
+use std::{
+    fs, io,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+};
 
 /// Programs that sit between a harness and the processes it spawns.
 const WRAPPERS: &[&str] = &["sh", "bash", "zsh", "dash", "fish", "env", "timeout", "nohup", "jg-team-dev"];
 
 /// Fields of `/proc/<pid>/stat` after the `(comm)` field, so index 0 is field 3 (state).
 fn stat_fields(pid: i64) -> Option<Vec<String>> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = &stat[stat.rfind(')')? + 1..];
-    Some(rest.split_whitespace().map(str::to_owned).collect())
+    read_stat_fields(pid).ok()
+}
+
+fn read_stat_fields(pid: i64) -> io::Result<Vec<String>> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let (_, rest) = stat.rsplit_once(')').ok_or(io::ErrorKind::InvalidData)?;
+    Ok(rest.split_whitespace().map(str::to_owned).collect())
+}
+
+pub fn has_exited(pid: i64, start: Option<i64>) -> io::Result<bool> {
+    let fields = match read_stat_fields(pid) {
+        Ok(fields) => fields,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::metadata("/proc/self/stat")?;
+            return Ok(true);
+        }
+        Err(error) => return Err(error),
+    };
+    let actual = fields.get(19).and_then(|field| field.parse::<i64>().ok())
+        .ok_or(io::ErrorKind::InvalidData)?;
+    Ok(fields[0] == "Z" || start.is_some_and(|expected| expected != actual))
+}
+
+pub fn stop_matching_process(pid: i64, start: i64) -> io::Result<()> {
+    let pid = i32::try_from(pid).ok().filter(|pid| *pid > 1).ok_or(io::ErrorKind::InvalidInput)?;
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ESRCH) { Ok(()) } else { Err(error) };
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    if has_exited(i64::from(pid), Some(start))? {
+        return Ok(());
+    }
+    let result = unsafe {
+        libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(), 0u32)
+    };
+    if result < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 /// The process start time in clock ticks since boot (field 22), which together with the
@@ -93,4 +138,24 @@ pub fn has_tty(pid: i64) -> bool {
             p.starts_with("/dev/pts/") || p.starts_with("/dev/tty")
         })
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn stopping_a_reused_pid_leaves_the_new_process_running() {
+        let mut child = Command::new("/bin/sh").args(["-c", "read -r line"])
+            .stdin(Stdio::piped()).spawn().unwrap();
+        let pid = i64::from(child.id());
+        let start = start_time(pid).unwrap();
+        let stop = stop_matching_process(pid, start + 1);
+        let input = std::io::Write::write_all(&mut child.stdin.take().unwrap(), b"exit\n");
+        let status = child.wait().unwrap();
+        stop.unwrap();
+        input.unwrap();
+        assert!(status.success());
+    }
 }

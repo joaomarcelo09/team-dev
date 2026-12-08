@@ -1,4 +1,4 @@
-use super::{Db, now_ms};
+use super::{Db, LEGACY_COORDINATOR_HANDOFF, now_ms};
 use jgt_core::{Question, api::{Conversation, ConversationMessage, ConversationTurn as Turn}};
 use rusqlite::{OptionalExtension, params};
 
@@ -554,6 +554,25 @@ impl Db {
             retire_interrupted(&tx)?;
             tx.commit()?;
             Ok(interrupted)
+        })
+    }
+
+    pub fn stop_idle_native_coordinator(&self, session: &jgt_core::Session, workspace: &str) -> anyhow::Result<()> {
+        let (Some(pid), Some(start)) = (session.pid, session.pid_start) else { return Ok(()) };
+        self.board(|board| {
+            let idle: bool = board.c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id=?1 AND s.pid=?2 AND s.pid_start=?3
+                    AND s.role='coordinator' AND (s.status IN ('idle','listening') OR (s.status='disconnected' AND s.ended_reason=?4))
+                    AND NOT EXISTS(SELECT 1 FROM sessions newer WHERE newer.cwd=s.cwd AND newer.role='coordinator'
+                        AND newer.status!='ended' AND (newer.created_at>s.created_at OR (newer.created_at=s.created_at AND newer.id>s.id)))
+                    AND NOT EXISTS(SELECT 1 FROM conversations c JOIN conversation_turns t ON t.conversation_id=c.id
+                        WHERE c.workspace=?5 AND t.status='running' AND t.interrupted=0))",
+                params![session.id, pid, start, LEGACY_COORDINATOR_HANDOFF, workspace], |row| row.get(0),
+            )?;
+            if idle && !board.supervised(&session.id)? {
+                jgt_core::procs::stop_matching_process(pid, start)?;
+            }
+            Ok(())
         })
     }
 

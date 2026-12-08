@@ -303,7 +303,6 @@ async fn set_state(
 async fn native_submit(
     State(hub): State<SharedHub>,
     actor: RequestSession,
-    origin: Option<Extension<SandboxOrigin>>,
     Path(id): Path<String>,
     Json(req): Json<SendRequest>,
 ) -> ApiResult<jgt_core::Message> {
@@ -314,14 +313,7 @@ async fn native_submit(
     if actor.as_ref().is_some_and(|Extension(actor)| actor.id != id) {
         return Err(denied());
     }
-    let message = hub.send_from_user(&id, &req.text)?;
-    if !origin.is_some_and(|Extension(origin)| origin.0.supervisor)
-        && matches!(session.status, jgt_core::SessionStatus::Listening | jgt_core::SessionStatus::Idle)
-    {
-        hub.mark_disconnected(&session, "handed off to workspace scheduler")?;
-        crate::monitor::wake(hub.session(&id)?);
-    }
-    Ok(Json(message))
+    Ok(Json(hub.send_from_user(&id, &req.text)?))
 }
 
 async fn end_session(

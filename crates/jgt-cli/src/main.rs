@@ -123,7 +123,7 @@ enum Command {
     Reconnect {
         /// Session id, id prefix or title.
         session: String,
-        /// Open it in a terminal instead of the background.
+        /// Open a native terminal for sessions that support it. Claude Coordinators use the workspace scheduler.
         #[arg(long)]
         terminal: bool,
     },
