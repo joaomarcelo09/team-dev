@@ -229,14 +229,18 @@ fn turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
     Ok(Turn { id: row.get(0)?, conversation_id: row.get(1)?, status: row.get(2)?, acknowledged: row.get(3)?, created_at: row.get(4)? })
 }
 
+pub(crate) fn worker_conversation_origin(c: &rusqlite::Connection, worker: &str, coordinator: &str) -> rusqlite::Result<Option<Conversation>> {
+    c.query_row(
+        "SELECT c.id,c.workspace,c.kind,c.session_id,c.created_at,c.harness_thread FROM worker_conversation_origins o JOIN sessions s ON s.id=?2 JOIN sessions owner ON owner.id=o.coordinator_id JOIN conversations c ON c.id=o.conversation_id AND c.workspace=COALESCE(s.sandbox_project,s.cwd) WHERE o.rowid=(SELECT MAX(latest.rowid) FROM worker_conversation_origins latest JOIN sessions prior ON prior.id=latest.coordinator_id WHERE latest.worker_external_id=?1 AND (latest.coordinator_id=?2 OR (prior.status='ended' AND prior.ended_reason LIKE 'retired:%'))) AND (o.coordinator_id=?2 OR (owner.status='ended' AND owner.ended_reason LIKE 'retired:%'))",
+        params![worker,coordinator], conversation,
+    ).optional()
+}
+
 pub(crate) fn insert_worker_conversation_message(
     c: &rusqlite::Connection, worker: &str, coordinator: &str, body: &str, meta: &serde_json::Value,
 ) -> rusqlite::Result<Option<(jgt_core::Message, Conversation, Turn)>> {
-    let target: Option<Conversation> = c.query_row(
-        "SELECT c.id,c.workspace,c.kind,c.session_id,c.created_at,c.harness_thread FROM worker_conversation_origins o JOIN conversations c ON c.id=o.conversation_id JOIN sessions s ON s.id=?2 JOIN sessions owner ON owner.id=o.coordinator_id WHERE o.worker_external_id=?1 AND (o.coordinator_id=?2 OR (owner.status='ended' AND owner.ended_reason LIKE 'retired:%')) AND c.kind='terminal' AND COALESCE(s.sandbox_project,s.cwd)=c.workspace ORDER BY o.rowid DESC LIMIT 1",
-        params![worker,coordinator], conversation,
-    ).optional()?;
-    let Some(target) = target else { return Ok(None); };
+    let Some(target) = worker_conversation_origin(c, worker, coordinator)? else { return Ok(None); };
+    if target.kind != "terminal" { return Ok(None); }
     let now = now_ms();
     c.execute("INSERT INTO conversation_turns (conversation_id,status,created_at) VALUES (?1,'queued',?2)", params![target.id,now])?;
     let turn_id = c.last_insert_rowid();
@@ -1301,6 +1305,26 @@ mod tests {
         assert_eq!(db.terminal_messages(&terminal.id, None, 100).unwrap().last().unwrap().message.body, "delayed");
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn latest_worker_origin_selects_desktop_before_routing() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        create_session(&db, "s");
+        let terminal = db.open_conversation("/workspace", "s", "terminal").unwrap();
+        let desktop = db.open_conversation("/workspace", "s", "desktop").unwrap();
+        let turn = db.terminal_send(&terminal.id, "s", "start").unwrap();
+        db.with(|c| {
+            c.execute("INSERT INTO worker_conversation_origins VALUES ('first','worker','s',?1,?2)", params![terminal.id,turn.id])?;
+            c.execute("INSERT INTO worker_conversation_origins VALUES ('second','worker','s',?1,?2)", params![desktop.id,turn.id])?;
+            Ok(())
+        }).unwrap();
+        let origin = db.board::<_, rusqlite::Error>(|b| super::worker_conversation_origin(b.c, "worker", "s")).unwrap().unwrap();
+        assert_eq!(origin.id, desktop.id);
+        assert!(db.board::<_, rusqlite::Error>(|b| super::insert_worker_conversation_message(b.c, "worker", "s", "result", &serde_json::Value::Null)).unwrap().is_none());
+        db.with(|c| { c.execute("INSERT INTO worker_conversation_origins VALUES ('board','worker','s','',0)", [])?; Ok(()) }).unwrap();
+        assert!(db.board::<_, rusqlite::Error>(|b| super::worker_conversation_origin(b.c, "worker", "s")).unwrap().is_none());
+        assert!(db.board::<_, rusqlite::Error>(|b| super::worker_conversation_origin(b.c, "board-worker", "s")).unwrap().is_none());
     }
 
     #[test]

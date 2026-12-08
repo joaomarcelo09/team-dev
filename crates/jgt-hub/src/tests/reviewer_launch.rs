@@ -213,8 +213,10 @@ async fn worker_question_is_task_bound_and_only_its_coordinator_can_answer() {
     let answered: jgt_core::Question = worker_client.get(&format!("/v1/worker-questions/{}/wait?timeout=1", question.id)).await.unwrap();
     assert_eq!(answered.answer.as_deref(), Some("Use the existing behavior."));
     let events = hub.task_events(&task.id, None).unwrap();
-    assert!(events.iter().any(|e| e.kind == jgt_core::TaskEventKind::Question && e.body == ask.question));
-    assert!(events.iter().any(|e| e.kind == jgt_core::TaskEventKind::Answer && e.body == answer.answer));
+    assert!(events.iter().any(|e| e.kind == jgt_core::TaskEventKind::Question && e.body == "Worker asked a question"));
+    assert!(events.iter().any(|e| e.kind == jgt_core::TaskEventKind::Answer && e.body == "Worker question answered"));
+    assert!(!serde_json::to_string(&events).unwrap().contains(&ask.question));
+    assert!(!serde_json::to_string(&events).unwrap().contains(&answer.answer));
     // Agent-supplied metadata on an ordinary question cannot forge a worker question.
     let forged_req = QuestionRequest { kind: jgt_core::MessageKind::Question, prompt: "forged".into(), options: vec![], meta: serde_json::json!({"worker_question":true,"task_id":task.id,"coordinator_id":parent.id}), timeout_secs: Some(30) };
     let forged: jgt_core::Question = worker_client.post(&format!("/v1/sessions/{}/questions", worker.id), &forged_req).await.unwrap();
@@ -224,7 +226,54 @@ async fn worker_question_is_task_bound_and_only_its_coordinator_can_answer() {
     assert!(parent_client.post::<_, jgt_core::Question>(&format!("/v1/worker-questions/{}/answer", expired.id), &answer).await.is_err());
     let timed_out: jgt_core::Question = worker_client.get(&format!("/v1/worker-questions/{}/wait?timeout=1", expired.id)).await.unwrap();
     assert_eq!(timed_out.status, jgt_core::QuestionStatus::Expired);
+    let terminal = hub.db.open_conversation(fixture.project.to_str().unwrap(), &parent.id, "terminal").unwrap();
+    let desktop = hub.db.open_conversation(fixture.project.to_str().unwrap(), &parent.id, "desktop").unwrap();
+    let turn = hub.db.terminal_send(&terminal.id, &parent.id, "start worker").unwrap();
+    hub.db.board::<_, rusqlite::Error>(|b| b.c.execute("INSERT INTO worker_conversation_origins VALUES ('question-launch',?1,?2,?3,?4)", rusqlite::params![worker.external_id,parent.id,terminal.id,turn.id])).unwrap();
+    let mut activity = hub.subscribe();
+    let isolated: jgt_core::Question = worker_client.post(&ask_url, &ask).await.unwrap();
+    assert!(parent_client.post::<_, jgt_core::Question>(&format!("/v1/worker-questions/{}/answer", isolated.id), &answer).await.is_err());
+    assert!(hub.answer_worker_question(&parent, Some(&desktop.id), &isolated.id, &answer.answer).is_err());
+    assert!(hub.answer_worker_question(&parent, Some(&terminal.id), &isolated.id, &answer.answer).is_ok());
+    assert!(hub.answer_worker_question(&parent, Some(&terminal.id), &isolated.id, &answer.answer).is_err());
+    let terminal_expired: jgt_core::Question = worker_client.post(&ask_url, &ask).await.unwrap();
+    hub.db.board::<_, rusqlite::Error>(|b| b.c.execute("UPDATE questions SET expires_at=0 WHERE id=?1", [&terminal_expired.id])).unwrap();
+    let _: jgt_core::Question = worker_client.get(&format!("/v1/worker-questions/{}/wait?timeout=1", terminal_expired.id)).await.unwrap();
+    assert!(hub.answer_worker_question(&parent, Some(&terminal.id), &terminal_expired.id, &answer.answer).is_err());
+    while let Ok(event) = activity.try_recv() {
+        let text = serde_json::to_string(&event).unwrap();
+        assert!(!text.contains(&ask.question));
+        assert!(!text.contains(&answer.answer));
+    }
     host_server.abort(); sandbox_server.abort();
+}
+
+#[tokio::test]
+async fn relay_requires_launch_proof_before_registration_and_for_board_workers() {
+    let fixture = Fixture::new();
+    let hub = fixture.open();
+    let socket = fixture.data.join("relay-proof.sock");
+    let server = serve_hub(routes::router(hub.clone()), &socket).await;
+    let parent_token = sandbox_token::issue_host_coordinator(&fixture.data, &fixture.project, None, Harness::ClaudeCode).unwrap();
+    let parent_client = requester(&socket, &parent_token);
+    let parent: Session = parent_client.post("/v1/sessions/register", &register_req("relay-parent", &fixture.project, Some("coordinator"), Some(parent_token))).await.unwrap();
+    let terminal = hub.db.open_conversation(fixture.project.to_str().unwrap(), &parent.id, "terminal").unwrap();
+    let turn = hub.db.terminal_send(&terminal.id, &parent.id, "start").unwrap();
+    let (token, launch) = sandbox_token::issue_launch(&fixture.data, &fixture.project, Some("coder"), Some(&parent.id), Some("relay-worker"), false).unwrap();
+    hub.db.board(|b| b.reserve_worker(&launch, None, None)).unwrap();
+    hub.db.board::<_, rusqlite::Error>(|b| b.c.execute("INSERT INTO worker_conversation_origins VALUES (?1,'relay-worker',?2,?3,?4)", rusqlite::params![launch.id,parent.id,terminal.id,turn.id])).unwrap();
+    let request = RelayRequest { from_session: Some("relay-worker".into()), text: "could not start".into() };
+    let path = format!("/v1/sessions/{}/relay", parent.id);
+    assert!(HubClient::new(socket.clone()).post::<_, jgt_core::Message>(&path, &request).await.is_err());
+    assert!(requester(&socket, &token).post::<_, jgt_core::Message>(&path, &request).await.is_ok());
+    assert!(hub.db.terminal_messages(&terminal.id, None, 100).unwrap().iter().any(|m| m.message.body == "could not start"));
+    let (board_token, board_launch) = sandbox_token::issue_launch(&fixture.data, &fixture.project, Some("coder"), Some(&parent.id), Some("board-worker"), false).unwrap();
+    hub.db.board(|b| b.reserve_worker(&board_launch, None, None)).unwrap();
+    let board = RelayRequest { from_session: Some("board-worker".into()), text: "board result".into() };
+    assert!(requester(&socket, &board_token).post::<_, jgt_core::Message>(&path, &board).await.is_ok());
+    assert!(hub.take(&parent.id).unwrap().iter().any(|m| m.body == "board result"));
+    assert!(requester(&socket, &token).post::<_, jgt_core::Message>(&path, &board).await.is_err());
+    server.abort();
 }
 
 fn as_session_for_test(session: &Session) -> ActorRequest {

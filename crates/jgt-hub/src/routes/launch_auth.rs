@@ -212,6 +212,20 @@ async fn authorize_launch(
             return e.into_response();
         }
     }
+    if !sandbox && request.method() == "POST" && path.ends_with("/relay") && launch.parent.is_some() && launch.external_id.is_some() {
+        let valid = hub.db.board::<_, rusqlite::Error>(|b| b.c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM worker_conversation_origins o WHERE o.launch_id=?1 AND o.worker_external_id=?2 AND o.coordinator_id=?3 AND o.rowid=(SELECT MAX(newer.rowid) FROM worker_conversation_origins newer WHERE newer.worker_external_id=o.worker_external_id)) OR EXISTS(SELECT 1 FROM sandbox_launches l WHERE l.id=?1 AND l.external_id=?2 AND l.retired=0 AND NOT EXISTS(SELECT 1 FROM worker_conversation_origins o WHERE o.worker_external_id=l.external_id))",
+            rusqlite::params![launch.id, launch.external_id, launch.parent], |r| r.get::<_, bool>(0)))
+            .unwrap_or(false);
+        let reserved = if launch.role.as_deref() == Some("reporter") { true } else {
+            hub.db.board::<_, rusqlite::Error>(|b| b.c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sandbox_launches l WHERE l.id=?1 AND l.external_id=?2 AND l.retired=0 AND (l.task_id IS NULL OR EXISTS(SELECT 1 FROM tasks t WHERE t.id=l.task_id AND t.status='review' AND t.archived=0 AND t.review_rounds+1=l.review_round)))",
+                rusqlite::params![launch.id, launch.external_id], |r| r.get::<_, bool>(0))).unwrap_or(false)
+        };
+        if !valid || !reserved { return denied().into_response(); }
+        request.extensions_mut().insert(SandboxOrigin(launch, sandbox));
+        return next.run(request).await;
+    }
     if path != "/v1/sessions/register" {
         let executor = match hub.db.board::<_, rusqlite::Error>(|b| b.conversation_executor(&launch.id)) {
             Ok(executor) => executor,
