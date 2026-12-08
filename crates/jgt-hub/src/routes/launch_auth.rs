@@ -75,6 +75,9 @@ pub(super) async fn authorize_host(
     request: Request,
     next: Next,
 ) -> Response {
+    if matches!(request.uri().path().split('/').collect::<Vec<_>>().as_slice(), ["", "v1", "sessions", _, "conversations", ..]) {
+        return authorize_launch(hub, request, next, false).await;
+    }
     if let Some(header) = request.headers().get(jgt_core::sandbox_token::HEADER) {
         let Some(launch) = header
             .to_str()
@@ -99,6 +102,8 @@ pub(super) async fn authorize_host(
     // inbox delivery and reports for a scoped reviewer require its session credential here too.
     let parts: Vec<_> = request.uri().path().split('/').collect();
     let agent_target = match (request.method().as_str(), parts.as_slice()) {
+        ("POST", ["", "v1", "sessions", id, "conversations", _, "turns", _, "claim" | "ack" | "reply" | "fail" | "questions"]) => Some(id),
+        ("POST", ["", "v1", "sessions", id, "conversations", _, "memory"]) => Some(id),
         (
             "POST",
             [
@@ -188,6 +193,7 @@ async fn authorize_launch(
         }
         let segments: Vec<_> = path.split('/').collect();
         let allowed = match (request.method().as_str(), segments.as_slice()) {
+            (_, ["", "v1", "sessions", id, "conversations", ..]) => session.is_coordinator() && *id == session.id,
             ("GET", ["", "v1", "sessions", id, "wait"]) => *id == session.id,
             ("GET", _) => true,
             ("PATCH", ["", "v1", "sessions", id]) => *id == session.id || session.is_coordinator(),

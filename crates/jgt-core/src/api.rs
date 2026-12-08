@@ -63,6 +63,55 @@ pub struct MessagesResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Conversation {
+    pub id: String,
+    pub workspace: String,
+    pub kind: String,
+    pub session_id: Option<String>,
+    pub created_at: i64,
+    #[serde(default)]
+    pub harness_thread: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationMemoryRequest {
+    pub harness_thread: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationTurn {
+    pub id: i64,
+    pub conversation_id: String,
+    pub status: String,
+    pub acknowledged: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationMessage {
+    pub turn_id: Option<i64>,
+    pub message: Message,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenConversationRequest {
+    pub workspace: String,
+    pub kind: String,
+    #[serde(default)]
+    pub allow_unsandboxed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationHistory {
+    pub messages: Vec<ConversationMessage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationTurns {
+    pub turns: Vec<ConversationTurn>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuestionRequest {
     pub kind: MessageKind,
     pub prompt: String,

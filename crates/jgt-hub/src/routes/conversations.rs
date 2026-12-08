@@ -1,0 +1,189 @@
+use super::{ApiResult, HubError, SharedHub, denied};
+use axum::{Json, Router, extract::{Path, Query, State}, routing::{get, post}};
+use jgt_core::{Delivery, Direction, MessageKind, Question, api::{AnswerRequest, Conversation, ConversationHistory as History, ConversationMemoryRequest, ConversationTurn as Turn, ConversationTurns as Turns, OpenConversationRequest as OpenRequest, QuestionRequest, SendRequest}, config::TeamType};
+use std::path::Path as FilePath;
+use serde::Deserialize;
+
+pub(super) fn routes() -> Router<SharedHub> {
+    Router::new()
+        .route("/v1/sessions/{id}/conversations", post(open))
+        .route("/v1/sessions/{id}/conversations/{conversation}/memory", post(memory))
+        .route("/v1/sessions/{id}/conversations/{conversation}/messages", get(history).post(send))
+        .route("/v1/sessions/{id}/conversations/{conversation}/turns", get(turns))
+        .route("/v1/sessions/{id}/conversations/{conversation}/turns/{turn}/claim", post(claim))
+        .route("/v1/sessions/{id}/conversations/{conversation}/turns/{turn}/ack", post(ack))
+        .route("/v1/sessions/{id}/conversations/{conversation}/turns/{turn}/reply", post(reply))
+        .route("/v1/sessions/{id}/conversations/{conversation}/turns/{turn}/fail", post(fail))
+        .route("/v1/sessions/{id}/conversations/{conversation}/turns/{turn}/read", post(read))
+        .route("/v1/sessions/{id}/conversations/{conversation}/turns/{turn}/questions", post(question))
+        .route("/v1/sessions/{id}/conversations/{conversation}/turns/{turn}/questions/{question}/answer", post(answer))
+}
+
+fn workspace(hub: &SharedHub, session_id: &str) -> Result<String, HubError> {
+    let session = hub.session(session_id)?;
+    if !session.is_coordinator() || !session.status.accepts_messages() {
+        return Err(denied());
+    }
+    let cwd = session.cwd.as_deref().ok_or_else(denied)?;
+    let path = FilePath::new(cwd).canonicalize().map_err(|_| denied())?;
+    let project = jgt_core::registry::project_root(hub.data_dir(), &path).map_err(|_| denied())?;
+    let mode = jgt_core::registry::registered_team_type(hub.data_dir(), &project).map_err(|_| denied())?;
+    if let Some(origin) = session.sandbox_project.as_deref() {
+        if FilePath::new(origin) != project { return Err(denied()); }
+    } else if mode == Some(TeamType::Independent) {
+        return Err(denied());
+    }
+    let mut current = None;
+    for candidate in hub.db.sessions(true)? {
+        if !candidate.is_coordinator() || !candidate.status.accepts_messages() { continue; }
+        let Some(cwd) = candidate.cwd.as_deref() else { continue; };
+        let Ok(path) = FilePath::new(cwd).canonicalize() else { continue; };
+        let Ok(owner) = jgt_core::registry::project_root(hub.data_dir(), &path) else { continue; };
+        if owner == project && current.as_ref().is_none_or(|s: &jgt_core::Session| candidate.created_at > s.created_at) {
+            current = Some(candidate);
+        }
+    }
+    if current.as_ref().is_none_or(|s| s.id != session_id) { return Err(denied()); }
+    Ok(project.to_string_lossy().into_owned())
+}
+
+fn authorized(hub: &SharedHub, session: &str, id: &str) -> Result<Conversation, HubError> {
+    let workspace = workspace(hub, session)?;
+    let conversation = hub.db.conversation(id)?.ok_or(HubError::NotFound("conversation"))?;
+    if conversation.workspace != workspace || (conversation.kind == "desktop" && conversation.session_id.as_deref() != Some(session)) {
+        return Err(denied());
+    }
+    Ok(conversation)
+}
+
+fn scoped_turn(hub: &SharedHub, session: &str, id: &str, turn: i64) -> Result<Conversation, HubError> {
+    let conversation = authorized(hub, session, id)?;
+    if hub.db.conversation_turn(id, turn)?.is_none() { return Err(HubError::NotFound("turn")); }
+    Ok(conversation)
+}
+
+async fn open(State(hub): State<SharedHub>, Path(id): Path<String>, Json(req): Json<OpenRequest>) -> ApiResult<Conversation> {
+    if req.kind != "desktop" && req.kind != "terminal" { return Err(HubError::BadRequest("kind must be desktop or terminal".into())); }
+    let owner = workspace(&hub, &id)?;
+    let requested = FilePath::new(&req.workspace).canonicalize().map_err(|_| denied())?;
+    let requested = jgt_core::registry::project_root(hub.data_dir(), &requested).map_err(|_| denied())?;
+    if requested != FilePath::new(&owner) { return Err(denied()); }
+    if req.kind == "terminal" && !req.allow_unsandboxed && jgt_core::registry::registered_team_type(hub.data_dir(), &requested).map_err(|_| denied())? != Some(TeamType::Independent) {
+        return Err(HubError::Forbidden("pass --allow-unsandboxed to attach to a Default team".into()));
+    }
+    Ok(Json(hub.db.open_conversation(&owner, &id, &req.kind)?))
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    before: Option<i64>,
+    limit: Option<i64>,
+}
+
+async fn history(State(hub): State<SharedHub>, Path((session,id)): Path<(String,String)>, Query(query): Query<HistoryQuery>) -> ApiResult<History> {
+    let conversation = authorized(&hub, &session, &id)?;
+    let limit = query.limit.unwrap_or(200).clamp(1, 1000);
+    let messages = if conversation.kind == "desktop" { hub.db.desktop_messages(&session,&id,query.before,limit)? } else { hub.db.terminal_messages(&id,query.before,limit)? };
+    Ok(Json(History { messages }))
+}
+
+async fn memory(State(hub): State<SharedHub>, Path((session,id)): Path<(String,String)>, Json(req): Json<ConversationMemoryRequest>) -> ApiResult<Conversation> {
+    authorized(&hub, &session, &id)?;
+    if req.harness_thread.as_ref().is_some_and(|thread| thread.trim().is_empty() || thread.len() > 512) {
+        return Err(HubError::BadRequest("invalid harness conversation id".into()));
+    }
+    hub.db.set_conversation_memory(&id, req.harness_thread.as_deref())?;
+    Ok(Json(hub.db.conversation(&id)?.ok_or(HubError::NotFound("conversation"))?))
+}
+
+async fn turns(State(hub): State<SharedHub>, Path((session,id)): Path<(String,String)>) -> ApiResult<Turns> {
+    authorized(&hub, &session, &id)?;
+    Ok(Json(Turns { turns: hub.db.conversation_turns(&id)? }))
+}
+
+async fn send(State(hub): State<SharedHub>, Path((session,id)): Path<(String,String)>, Json(req): Json<SendRequest>) -> ApiResult<Turn> {
+    let conversation = authorized(&hub, &session, &id)?;
+    if req.text.trim().is_empty() { return Err(HubError::BadRequest("message is empty".into())); }
+    let turn = if conversation.kind == "desktop" {
+        let message = hub.db.insert_message(&session, Direction::ToAgent, MessageKind::Text, &req.text, &serde_json::Value::Null, Delivery::Queued)?;
+        hub.emit_message(&message);
+        hub.emit_session(&session);
+        hub.db.turn_for_legacy_message(&id, message.id)?.ok_or(HubError::NotFound("turn"))?
+    } else { hub.db.terminal_send(&id, &session, &req.text)? };
+    hub.bump();
+    Ok(Json(turn))
+}
+
+async fn claim(State(hub): State<SharedHub>, Path((session,id,turn)): Path<(String,String,i64)>) -> ApiResult<Turn> {
+    scoped_turn(&hub, &session, &id, turn)?;
+    if !hub.db.claim_turn(&id, turn)? { return Err(HubError::Conflict("turn is not next in the workspace queue".into())); }
+    hub.bump();
+    Ok(Json(hub.db.conversation_turn(&id, turn)?.ok_or(HubError::NotFound("turn"))?))
+}
+
+async fn ack(State(hub): State<SharedHub>, Path((session,id,turn)): Path<(String,String,i64)>) -> ApiResult<Turn> {
+    scoped_turn(&hub, &session, &id, turn)?;
+    if !hub.db.ack_turn(&id, turn)? { return Err(HubError::Conflict("turn is not running".into())); }
+    Ok(Json(hub.db.conversation_turn(&id, turn)?.ok_or(HubError::NotFound("turn"))?))
+}
+
+async fn reply(State(hub): State<SharedHub>, Path((session,id,turn)): Path<(String,String,i64)>, Json(req): Json<SendRequest>) -> ApiResult<Turn> {
+    let conversation = scoped_turn(&hub, &session, &id, turn)?;
+    if req.text.trim().is_empty() { return Err(HubError::BadRequest("message is empty".into())); }
+    let done = if conversation.kind == "desktop" { hub.db.desktop_reply(&id,turn,&session,&req.text)? } else { hub.db.terminal_reply(&id,turn,&session,&req.text)? };
+    if !done { return Err(HubError::Conflict("turn is not running".into())); }
+    if conversation.kind == "desktop" {
+        if let Some(message) = hub.db.messages(&session, None, 1)?.into_iter().next() { hub.emit_message(&message); }
+        hub.emit_session(&session);
+    }
+    hub.bump();
+    Ok(Json(hub.db.conversation_turn(&id, turn)?.ok_or(HubError::NotFound("turn"))?))
+}
+
+async fn fail(State(hub): State<SharedHub>, Path((session,id,turn)): Path<(String,String,i64)>) -> ApiResult<Turn> {
+    scoped_turn(&hub, &session, &id, turn)?;
+    if !hub.db.fail_conversation_turn(&id, turn)? { return Err(HubError::Conflict("turn is already finished".into())); }
+    hub.emit_session(&session);
+    hub.bump();
+    Ok(Json(hub.db.conversation_turn(&id, turn)?.ok_or(HubError::NotFound("turn"))?))
+}
+
+async fn read(State(hub): State<SharedHub>, Path((session,id,turn)): Path<(String,String,i64)>) -> Result<axum::http::StatusCode, HubError> {
+    let conversation = scoped_turn(&hub, &session, &id, turn)?;
+    if conversation.kind == "desktop" {
+        hub.db.desktop_read(&id,turn,&session)?;
+        hub.emit_session(&session);
+    } else {
+        hub.db.terminal_read(&id,turn)?;
+    }
+    hub.bump();
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+async fn question(State(hub): State<SharedHub>, Path((session,id,turn)): Path<(String,String,i64)>, Json(req): Json<QuestionRequest>) -> ApiResult<Question> {
+    let conversation = scoped_turn(&hub, &session, &id, turn)?;
+    if !matches!(req.kind, MessageKind::Question | MessageKind::Permission) || req.prompt.trim().is_empty() { return Err(HubError::BadRequest("a question or permission prompt is required".into())); }
+    let config = hub.config();
+    let timeout = req.timeout_secs.unwrap_or(if req.kind == MessageKind::Permission { config.timeouts.permission_secs } else { config.timeouts.question_secs });
+    let question = if conversation.kind == "desktop" { hub.db.desktop_question(&id,turn,&session,&req,timeout)? } else { hub.db.terminal_question(&id,turn,&session,&req,timeout)? };
+    let question = question.ok_or_else(|| HubError::Conflict("turn is not running".into()))?;
+    if conversation.kind == "desktop" {
+        if let Some(message) = hub.db.message(question.message_id)? { hub.emit_message(&message); }
+        hub.emit_session(&session);
+    }
+    hub.bump();
+    Ok(Json(question))
+}
+
+async fn answer(State(hub): State<SharedHub>, Path((session,id,turn,question)): Path<(String,String,i64,String)>, Json(req): Json<AnswerRequest>) -> Result<axum::http::StatusCode, HubError> {
+    let conversation = scoped_turn(&hub, &session, &id, turn)?;
+    if req.answer.trim().is_empty() { return Err(HubError::BadRequest("answer is empty".into())); }
+    let answered = if conversation.kind == "desktop" { hub.db.desktop_answer(&id,turn,&question,&req.answer)? } else { hub.db.terminal_answer(&id,turn,&question,&req.answer)? };
+    if !answered { return Err(HubError::Conflict("question is not pending in this turn".into())); }
+    if conversation.kind == "desktop" {
+        if let Some(question) = hub.db.question(&question)? { hub.emit_question(&question); }
+        hub.emit_session(&session);
+    }
+    hub.bump();
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
