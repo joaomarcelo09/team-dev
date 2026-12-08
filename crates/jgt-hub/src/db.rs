@@ -541,6 +541,7 @@ impl Db {
             conn.execute_batch(conversations::SCHEMA)?;
             conn.execute_batch(conversations::LEGACY_ASSOCIATIONS)?;
             conn.execute_batch(conversations::INITIAL_TURN_ASSOCIATIONS)?;
+            conn.execute_batch(conversations::ACTIVE_INITIAL_TURNS)?;
             ensure_task_display_metadata(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         } else if version < SCHEMA_VERSION {
