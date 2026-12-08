@@ -28,3 +28,6 @@ tracing-subscriber.workspace = true
 notify-rust.workspace = true
 ksni.workspace = true
 resvg.workspace = true
+
+[dev-dependencies]
+libc.workspace = true

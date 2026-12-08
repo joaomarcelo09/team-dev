@@ -2014,6 +2014,7 @@ dependencies = [
  "futures",
  "jgt-core",
  "ksni",
+ "libc",
  "notify-rust",
  "resvg",
  "rusqlite",
