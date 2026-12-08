@@ -127,6 +127,34 @@ fi
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+#[test]
+fn harness_fixture_outputs_json_and_invocations_on_separate_lines() {
+    let (_hub, data) = token_test_hub("two-client-fixture");
+    let fixture = data.join("harness");
+    write_harness(&fixture);
+    for (harness, expected_lines) in [("codex", 3), ("claude-code", 1)] {
+        let output = Command::new(&fixture)
+            .args(["--session-id", "desktop-thread", "desktop-one"])
+            .env("JGT_EXECUTOR_CONVERSATION", "desktop:test")
+            .env("JGT_HARNESS", harness)
+            .env("JGT_DATA_DIR", &data)
+            .env("HOME", &data)
+            .output().unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.ends_with('\n'));
+        let lines: Vec<_> = stdout.lines().collect();
+        assert_eq!(lines.len(), expected_lines);
+        for line in lines {
+            serde_json::from_str::<serde_json::Value>(line).unwrap();
+        }
+    }
+    let log = fs::read_to_string(data.join("invocations")).unwrap();
+    assert!(log.ends_with('\n'));
+    assert_eq!(log.lines().collect::<Vec<_>>(), ["desktop desktop-one desktop-thread no"; 2]);
+    fs::remove_dir_all(data).unwrap();
+}
+
 #[tokio::test]
 async fn terminal_and_desktop_share_a_serial_scheduler_with_separate_memory() {
     let cli = cli();
