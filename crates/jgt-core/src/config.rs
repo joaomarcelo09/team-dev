@@ -294,7 +294,7 @@ fn project_team(folder: &Path) -> ProjectTeam {
 
 /// The `[team] type` of `project`'s own `.team/config.toml`, for the one-time registry
 /// migration only. Nested project configs are never consulted.
-fn project_type(project: &Path) -> TeamType {
+pub(crate) fn project_type(project: &Path) -> TeamType {
     let path = project.join(".team").join("config.toml");
     let Ok(text) = std::fs::read_to_string(&path) else {
         return TeamType::Default;

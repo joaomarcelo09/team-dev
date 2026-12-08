@@ -424,7 +424,7 @@ pub fn spawn_in_team(plan: &LaunchPlan, config: &Config, folder: &Path) -> Resul
     spawn_in_team_in(plan, config, folder, &crate::paths::data_dir())
 }
 
-fn spawn_in_team_in(plan: &LaunchPlan, config: &Config, folder: &Path, data_dir: &Path) -> Result<String, String> {
+pub(crate) fn spawn_in_team_in(plan: &LaunchPlan, config: &Config, folder: &Path, data_dir: &Path) -> Result<String, String> {
     let Some(wrapped) = crate::sandbox::wrap_plan_in(plan, config, folder, data_dir)? else {
         return spawn(plan);
     };
