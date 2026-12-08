@@ -1,6 +1,6 @@
 # jg-team-dev
 
-A desktop chat with a **Coordinator**: a Claude Code session that listens to you and runs a team
+A desktop and terminal chat with a **Coordinator**: a Claude Code or Codex session that runs a team
 of worker sessions (spec-builder, coder, reviewer, git-coder). Each worker starts with a
 clean context and one skill, reports progress in its own chat box, and exits when its task is done.
 
@@ -34,6 +34,30 @@ you ⇄ jg-team-dev app ⇄ jg-team-dev-hub (SQLite, unix socket) ⇄ MCP + hook
 The messaging layer consists of a background hub daemon (`jg-team-dev-hub`), an MCP server, session hooks, and an iced desktop application (`jg-team-dev-desktop`). The system operates with its own unix socket, SQLite database, and configuration, and passes its hooks to sessions with `--settings` instead of modifying `~/.claude/settings.json`. These generated settings also turn commit and PR attribution off for every team session and set `worktree.bgIsolation` to `none`, so the Coordinator, a Claude background job, is not isolated into its own `.claude/worktrees` checkout (the team creates its own worktrees under `.team/worktrees`). Claude Code workers (every role except the Coordinator) also launch with `--disallowedTools` for the Board, inbox and chat-title MCP tools only the Coordinator uses (`task_list`, `task_update`, `task_move`, `task_create`, `task_log`, `chat_inbox`, `chat_wait`, `chat_set_title`), so their tool list stays small; they keep `chat_status`, `chat_send`, `chat_notify`, `chat_ask` and `task_get`.
 
 ## Features
+
+- **Terminal chat**: run `jg-team-dev` in a terminal to chat in the current workspace, or use
+  `jg-team-dev chat [folder]` to select a folder. Both stdin and stdout must be TTYs; for scripts,
+  use the explicit `jg-team-dev send` and `jg-team-dev messages` commands. Nested folders and
+  managed team worktrees resolve to their canonical owning workspace. A new standalone terminal
+  workspace uses Independent mode. An existing Default team keeps its mode and requires
+  `jg-team-dev chat [folder] --allow-unsandboxed` each time you attach; its Coordinator runs
+  without the team sandbox. Independent startup fails closed if the sandbox cannot start.
+
+  The terminal and desktop have separate transcripts and model memory, but share the workspace's
+  Coordinator, Board and team facts. Record decisions needed by both in shared team state. Multiple
+  terminals attach to the same persistent terminal conversation. Both clients can submit while
+  work is running; the durable workspace queue runs one Coordinator turn at a time in acceptance
+  order. A pending question or approval blocks subsequent turns; answer in the originating client
+  (in terminal chat, `/answer <id> <text>`) to let the active turn continue. Worker results return
+  to their originating conversation and can arrive after a terminal detaches.
+
+  The terminal shows the workspace, configured harness and sandbox mode, turn states, and available
+  worker milestones. Shared workspace activity contains structured status, not the other client's
+  messages or command arguments. `/exit` or EOF detaches; Ctrl-C clears a draft, or detaches when
+  the draft is empty. Running work and pending approvals remain available on reconnect. The desktop
+  Board and explicit `jg-team-dev task` commands remain available for Board changes.
+  See [two-client validation coverage](docs/two-client-validation.md) for test coverage and live
+  validation prerequisites.
 
 - **Coordinator chat**: `jg-team-dev start [folder]` (or **New team** in the app) marks the folder
   trusted and starts a background Coordinator with jg-team-dev's hooks, MCP server and skills. It
@@ -298,15 +322,14 @@ models`. A failed Codex turn exits 0, so jg-team-dev reads `turn.failed` from it
 The Coordinator can run on Codex too (`[team.skills.coordinator] harness = "codex"`, or the
 Coordinator's harness in **Settings** when `codex` is installed). Codex runs a hook only after the
 user trusts it in `~/.codex/config.toml`, which jg-team-dev never changes, so a Codex Coordinator
-has no hooks: `jg-team-dev codex-coordinator` supervises it instead. It registers the session, runs
-one `codex exec` turn (then `codex exec resume <thread>`, one Codex thread for the whole session,
-its id in `.team/codex/threads/`), mirrors the reply, and listens for `[timeouts] listen_secs`.
-Messages that arrive within 1.5 s of the first one go into the same turn; messages sent during a
-turn wait for the next one (or `chat_inbox`). With no message it sleeps, and the next message wakes
-it with its context. A failed turn (an expired Codex login, say) is shown in its chat. It runs
+has no hooks: `jg-team-dev codex-coordinator` supervises its native desktop session. When terminal
+chat attaches, the workspace scheduler runs separate Codex threads for the desktop and terminal
+conversations. Messages sent during a turn wait for the next one. With no message the Coordinator
+can sleep, and the next message wakes it with its context. A failed turn (an expired Codex login,
+say) is shown in its chat. It runs
 with `danger-full-access` (it starts workers and reaches the hub), or with Codex's sandbox off in
-an independent team, so its git rule is carried by the skill and prompt. It cannot be opened in a
-terminal, and the automatic reset notice (`reset_window`) does not apply to it yet.
+an independent team, so its git rule is carried by the skill and prompt. The workspace scheduler
+can use reported token usage for its automatic reset notice (`reset_window`).
 
 A `claude-ds` worker is Claude Code run as `env -u ANTHROPIC_API_KEY
 CLAUDE_CONFIG_DIR=~/.claude-opencode claude` (the dir is `[commands] claude_ds_config_dir`), with

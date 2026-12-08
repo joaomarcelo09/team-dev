@@ -29,6 +29,43 @@ async fn two_terminal_processes_attach_to_the_same_transcript() {
 }
 
 #[tokio::test]
+async fn worker_relay_survives_terminal_detach_and_reattach() {
+    let hub = hub();
+    let project = hub.data_dir().join("relay-attachment");
+    std::fs::create_dir(&project).unwrap();
+    let project = project.canonicalize().unwrap();
+    let owner = hub.register(&register_req("relay-owner", &project, Some("coordinator"), None)).unwrap();
+    let workspace = project.to_str().unwrap();
+    let terminal = hub.db.open_conversation(workspace, &owner.id, "terminal").unwrap();
+    let desktop = hub.db.open_conversation(workspace, &owner.id, "desktop").unwrap();
+    let turn = hub.db.terminal_send(&terminal.id, &owner.id, "start worker").unwrap();
+    assert!(hub.db.claim_turn(&terminal.id, turn.id).unwrap());
+    hub.db.board::<_, rusqlite::Error>(|board| {
+        board.c.execute(
+            "INSERT INTO worker_conversation_origins (launch_id,worker_external_id,coordinator_id,conversation_id,turn_id) VALUES ('relay-test','worker',?1,?2,?3)",
+            rusqlite::params![owner.id, terminal.id, turn.id],
+        )?;
+        Ok(())
+    }).unwrap();
+    let mut process = tokio::process::Command::new("/bin/sleep").arg("30").kill_on_drop(true).spawn().unwrap();
+    let pid = i64::from(process.id().unwrap());
+    hub.attach_terminal(pid, owner.id.clone(), &terminal, None).unwrap();
+    assert!(hub.has_terminal_attachment(pid, &owner.id, &terminal.id));
+    assert!(hub.db.terminal_reply(&terminal.id, turn.id, &owner.id, "started").unwrap());
+    process.kill().await.unwrap();
+    process.wait().await.unwrap();
+    assert!(!hub.has_terminal_attachment(pid, &owner.id, &terminal.id));
+    let result = hub.relay(&owner.id, &RelayRequest { from_session: Some("worker".into()), text: "delayed worker result".into() }).unwrap();
+    assert_eq!(result.body, "delayed worker result");
+    let reattached = hub.db.open_conversation(workspace, &owner.id, "terminal").unwrap();
+    assert_eq!(reattached.id, terminal.id);
+    hub.attach_terminal(i64::from(std::process::id()), owner.id.clone(), &reattached, None).unwrap();
+    assert!(hub.db.terminal_messages(&reattached.id, None, 100).unwrap().iter().any(|item| item.message.body == "delayed worker result"));
+    assert!(!hub.db.desktop_messages(&owner.id, &desktop.id, None, 100).unwrap().iter().any(|item| item.message.body == "delayed worker result"));
+    assert_eq!(hub.db.next_workspace_turn(workspace).unwrap().unwrap().conversation_id, terminal.id);
+}
+
+#[tokio::test]
 async fn queued_work_waits_for_an_idle_native_coordinator_to_exit() {
     let hub = hub();
     let project = hub.data_dir().join("project");
@@ -192,6 +229,21 @@ async fn exercise_supervisor(harness: Harness, mode: TeamType) {
         open.allow_unsandboxed = true;
     }
     let conversation: Conversation = operator.post(&attach, &open).await.unwrap();
+    let task: jgt_core::Task = operator.post("/v1/tasks", &CreateTaskRequest {
+        actor: ActorRequest::User,
+        workspace: project.to_string_lossy().into_owned(),
+        title: "shared board".into(),
+        description: String::new(),
+        priority: None,
+        status: None,
+        parent_id: None,
+        depends_on: Vec::new(),
+    }).await.unwrap();
+    let board_path = format!("/v1/tasks?workspace={}", jgt_core::client::encode_query(&project.to_string_lossy()));
+    for client in [&operator, &parent] {
+        let board: TasksResponse = client.get(&board_path).await.unwrap();
+        assert!(board.tasks.iter().any(|item| item.id == task.id));
+    }
     assert!(parent.get::<bool>(&format!("{session_path}/conversations/terminal-attached")).await.unwrap());
     assert!(operator.get::<bool>(&format!("{session_path}/conversations/terminal-attached")).await.is_err());
     let activity: jgt_core::api::ConversationTurns = operator.get(&format!("{session_path}/conversations/{}/activity", conversation.id)).await.unwrap();
@@ -294,6 +346,33 @@ async fn exercise_supervisor(harness: Harness, mode: TeamType) {
         .unwrap()
         .unwrap();
     assert!(first.id < desktop.id && first.id < terminal.id);
+    let desktop_base = format!("{session_path}/conversations/{desktop_id}");
+    for (path, thread) in [(&base, "terminal-thread"), (&desktop_base, "desktop-thread")] {
+        let memory = jgt_core::api::ConversationMemoryRequest { harness_thread: Some(thread.into()) };
+        let saved: Conversation = parent.post(&format!("{path}/memory"), &memory).await.unwrap();
+        assert_eq!(saved.harness_thread.as_deref(), Some(thread));
+    }
+    let question: jgt_core::Question = child.post(
+        &format!("{base}/turns/{}/questions", first.id),
+        &jgt_core::api::QuestionRequest {
+            kind: MessageKind::Permission,
+            prompt: "allow private operation?".into(),
+            options: vec!["allow".into(), "deny".into()],
+            meta: serde_json::Value::Null,
+            timeout_secs: Some(60),
+        },
+    ).await.unwrap();
+    let activity: jgt_core::api::ConversationTurns = operator.get(&format!("{base}/activity")).await.unwrap();
+    assert!(activity.turns.iter().any(|turn| turn.id == first.id && turn.status == "waiting_for_approval"));
+    assert!(!serde_json::to_string(&activity).unwrap().contains("private operation"));
+    assert!(parent.get::<Option<ConversationTurn>>(&format!("{session_path}/conversations/next")).await.unwrap().is_none());
+    let _: () = operator.post(
+        &format!("{base}/turns/{}/questions/{}/answer", first.id, question.id),
+        &jgt_core::api::AnswerRequest { answer: "allow".into() },
+    ).await.unwrap();
+    let answered: jgt_core::Question = child.get(&format!("{base}/turns/{}/questions/{}", first.id, question.id)).await.unwrap();
+    assert_eq!(answered.answer.as_deref(), Some("allow"));
+    assert!(parent.get::<Option<ConversationTurn>>(&format!("{session_path}/conversations/next")).await.unwrap().is_none());
     let _: () = parent
         .post(&format!("{session_path}/conversations/reconcile"), &())
         .await
@@ -324,6 +403,24 @@ async fn exercise_supervisor(harness: Harness, mode: TeamType) {
             .id,
         session.id
     );
+    for turn in if desktop.id < terminal.id { [&desktop, &terminal] } else { [&terminal, &desktop] } {
+        let path = if turn.conversation_id == desktop_id { &desktop_base } else { &base };
+        let claimed: ConversationTurn = parent.post(&format!("{path}/turns/{}/claim", turn.id), &()).await.unwrap();
+        assert_eq!(claimed.status, "running");
+        let reply = if turn.conversation_id == desktop_id { "desktop reply" } else { "terminal reply" };
+        let completed: ConversationTurn = parent.post(&format!("{path}/turns/{}/reply", turn.id), &SendRequest { text: reply.into() }).await.unwrap();
+        assert_eq!(completed.status, "completed");
+    }
+    let terminal_history: ConversationHistory = operator.get(&format!("{base}/messages")).await.unwrap();
+    let desktop_history: ConversationHistory = parent.get(&format!("{desktop_base}/messages")).await.unwrap();
+    assert!(terminal_history.messages.iter().any(|item| item.message.body == "terminal reply"));
+    assert!(!terminal_history.messages.iter().any(|item| item.message.body == "desktop reply"));
+    assert!(desktop_history.messages.iter().any(|item| item.message.body == "desktop reply"));
+    assert!(!desktop_history.messages.iter().any(|item| item.message.body == "terminal reply"));
+    for (path, thread) in [(&base, "terminal-thread"), (&desktop_base, "desktop-thread")] {
+        let saved: Conversation = parent.get(path).await.unwrap();
+        assert_eq!(saved.harness_thread.as_deref(), Some(thread));
+    }
     server.abort();
     sandbox_server.abort();
     let _ = std::fs::remove_dir_all(data);
