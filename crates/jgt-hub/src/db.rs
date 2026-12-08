@@ -571,6 +571,7 @@ impl Db {
                     continue;
                 } else if *to == 36 {
                     let tx = conn.unchecked_transaction()?;
+                    tx.execute_batch(conversations::ACTIVE_INITIAL_TURNS)?;
                     tx.execute_batch(conversations::PENDING_QUESTION_TRIGGER)?;
                     tx.execute_batch(sql)?;
                     tx.pragma_update(None, "user_version", to)?;

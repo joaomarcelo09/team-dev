@@ -781,7 +781,7 @@ mod tests {
 
     #[test]
     fn migration_upgrades_both_version_35_schemas() {
-        for has_worker_origins in [false, true] {
+        for (has_worker_origins, has_active_trigger) in [(false, true), (true, true), (true, false)] {
             let dir = std::env::temp_dir().join(format!("jgt-version-35-{}", ulid::Ulid::generate()));
             let path = dir.join("hub.db");
             drop(Db::open(&path).unwrap());
@@ -791,6 +791,9 @@ mod tests {
                 conn.execute("INSERT INTO worker_conversation_origins VALUES ('launch','worker','coordinator','conversation',1)", []).unwrap();
             } else {
                 conn.execute_batch("DROP TABLE worker_conversation_origins;").unwrap();
+            }
+            if !has_active_trigger {
+                conn.execute_batch("DROP TRIGGER desktop_initial_turn_active;").unwrap();
             }
             conn.pragma_update(None, "user_version", 35).unwrap();
             drop(conn);
@@ -804,6 +807,7 @@ mod tests {
             create_session(&db, "s");
             db.set_status("s", jgt_core::SessionStatus::Active, None).unwrap();
             let initial = db.conversation_turns("desktop:s").unwrap()[0].clone();
+            assert_eq!(initial.status, "running");
             let question = db.insert_message("s", jgt_core::Direction::FromAgent, MessageKind::Question, "Continue?", &serde_json::Value::Null, jgt_core::Delivery::Delivered).unwrap();
             db.with(|c| {
                 c.execute("INSERT INTO questions (id,session_id,message_id,kind,prompt,options,status,created_at) VALUES ('q','s',?1,'question','Continue?','[]','pending',1)", [question.id])?;
