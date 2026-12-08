@@ -2,6 +2,25 @@ use super::{Db, LEGACY_COORDINATOR_HANDOFF, now_ms};
 use jgt_core::{Question, api::{Conversation, ConversationMessage, ConversationTurn as Turn}};
 use rusqlite::{OptionalExtension, params};
 
+pub(super) const PENDING_QUESTION_TRIGGER: &str = r#"
+DROP TRIGGER IF EXISTS desktop_conversation_reply;
+CREATE TRIGGER desktop_conversation_reply AFTER INSERT ON messages
+WHEN NEW.direction = 'from_agent'
+BEGIN
+    INSERT OR IGNORE INTO conversation_legacy_messages (message_id, turn_id)
+        SELECT NEW.id, id FROM conversation_turns
+        WHERE conversation_id='desktop:' || NEW.session_id AND status='running' AND interrupted=0
+        ORDER BY id DESC LIMIT 1;
+    UPDATE conversation_turns SET status='completed'
+        WHERE NEW.kind='reply' AND conversation_id='desktop:' || NEW.session_id AND status='running'
+            AND interrupted=0 AND claim_owner IS NULL
+            AND NOT EXISTS (SELECT 1 FROM questions q WHERE q.session_id=NEW.session_id AND q.status='pending'
+                AND (q.expires_at IS NULL OR q.expires_at>(julianday('now')-2440587.5)*86400000)
+                AND COALESCE((SELECT turn_id FROM conversation_legacy_messages WHERE message_id=q.message_id),
+                    (SELECT id FROM conversation_turns WHERE conversation_id='desktop:' || NEW.session_id AND legacy_message_id<=q.message_id ORDER BY legacy_message_id DESC LIMIT 1))=conversation_turns.id);
+END;
+"#;
+
 pub(super) const CLAIM_OWNER_SCHEMA: &str = r#"
 ALTER TABLE conversation_turns ADD COLUMN claim_owner TEXT;
 DROP TRIGGER IF EXISTS desktop_conversation_reply;
@@ -614,7 +633,7 @@ impl Db {
     }
     pub fn complete_desktop_turns(&self, session: &str) -> anyhow::Result<()> {
         self.with(|c| {
-            c.execute("UPDATE conversation_turns SET status='completed' WHERE conversation_id=?1 AND status='running' AND interrupted=0 AND claim_owner IS NULL", [format!("desktop:{session}")])?;
+            c.execute("UPDATE conversation_turns SET status='completed' WHERE conversation_id=?1 AND status='running' AND interrupted=0 AND claim_owner IS NULL AND NOT EXISTS (SELECT 1 FROM questions q WHERE q.session_id=?2 AND q.status='pending' AND (q.expires_at IS NULL OR q.expires_at>?3) AND COALESCE((SELECT turn_id FROM conversation_legacy_messages WHERE message_id=q.message_id), (SELECT id FROM conversation_turns WHERE conversation_id=?1 AND legacy_message_id<=q.message_id ORDER BY legacy_message_id DESC LIMIT 1))=conversation_turns.id)", params![format!("desktop:{session}"),session,now_ms()])?;
             Ok(())
         })
     }

@@ -1460,6 +1460,33 @@ fn ended_sessions_are_read_only_and_fail_queued_messages() {
 }
 
 #[test]
+fn mirrored_idle_reply_keeps_initial_turn_with_pending_question() {
+    let hub = hub();
+    let s = register(&hub, Harness::ClaudeCode, "s1", None);
+    let question = hub.ask(&s.id, &QuestionRequest {
+        kind: MessageKind::Permission,
+        prompt: "Allow?".into(),
+        options: vec!["Yes".into(), "No".into()],
+        meta: serde_json::Value::Null,
+        timeout_secs: Some(60),
+    }).unwrap();
+    hub.claim_coordinator(&s.id).unwrap();
+    hub.patch(&s.id, &PatchSessionRequest { mirror: Some(true), ..Default::default() }, true).unwrap();
+    let conversation = format!("desktop:{}", s.id);
+    let turn = hub.db.conversation_turns(&conversation).unwrap().into_iter().find(|t| t.status == "running").unwrap();
+    let queued = hub.send_from_user(&s.id, "queued input").unwrap();
+
+    hub.set_state(&s.id, &StateRequest { status: SessionStatus::Idle, last_reply: Some("intermediate reply".into()) }).unwrap();
+    assert_eq!(hub.db.conversation_turn(&conversation, turn.id).unwrap().unwrap().status, "running");
+    assert_eq!(hub.db.turn_for_legacy_message(&conversation, queued.id).unwrap().unwrap().status, "queued");
+    assert!(hub.messages(&s.id, None, 100).unwrap().iter().any(|m| m.kind == MessageKind::Reply && m.body == "intermediate reply"));
+
+    hub.answer(&question.id, "Yes").unwrap();
+    hub.set_state(&s.id, &StateRequest { status: SessionStatus::Idle, last_reply: Some("final reply".into()) }).unwrap();
+    assert_eq!(hub.db.conversation_turn(&conversation, turn.id).unwrap().unwrap().status, "completed");
+}
+
+#[test]
 fn final_reply_is_mirrored_only_for_turns_started_from_the_app() {
     let hub = hub();
     let s = register(&hub, Harness::ClaudeCode, "s1", None);

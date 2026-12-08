@@ -13,7 +13,7 @@ use jgt_core::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{path::Path, sync::Mutex};
 
-pub(crate) const SCHEMA_VERSION: i64 = 33;
+pub(crate) const SCHEMA_VERSION: i64 = 34;
 pub(crate) const LEGACY_COORDINATOR_HANDOFF: &str = "handed off to workspace scheduler";
 
 const PIPELINE_ROUNDS_SCHEMA: &str = r#"
@@ -284,6 +284,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (31, launches::EXECUTOR_SCHEMA),
     (32, launches::SUPERVISOR_SCHEMA),
     (33, conversations::CLAIM_OWNER_SCHEMA),
+    (34, conversations::PENDING_QUESTION_TRIGGER),
 ];
 
 /// Columns selected for a `Session`, including the computed counters.
@@ -551,6 +552,7 @@ impl Db {
             conn.execute_batch(launches::EXECUTOR_SCHEMA)?;
             conn.execute_batch(launches::SUPERVISOR_SCHEMA)?;
             conn.execute_batch(conversations::CLAIM_OWNER_SCHEMA)?;
+            conn.execute_batch(conversations::PENDING_QUESTION_TRIGGER)?;
             ensure_task_display_metadata(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         } else if version < SCHEMA_VERSION {
