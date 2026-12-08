@@ -40,6 +40,20 @@ The messaging layer consists of a background hub daemon (`jg-team-dev-hub`), an 
   listens for 50 minutes (`[timeouts] listen_secs`), then its process stops; your next message
   wakes it with its context intact.
 
+- **Terminal interface**: run `jg-team-dev chat [folder]` or bare `jg-team-dev` in an interactive
+  terminal. The TUI uses the workspace's existing Board, workers and persistent terminal
+  conversation. Press `b` for the Board, `w` for worker details, `e` for workspace diffs, or
+  `c` for the Coordinator. Press `s` to see the team mode and edit a role's model, harness,
+  or effort for the current workspace. With `i`, Enter sends and Alt+Enter inserts a line break. Use
+  `/answer <id> <text>` for pending Coordinator questions. Press `?` for shortcuts and `q` to
+  detach. The hub and active sessions continue running.
+  The TUI inherits the desktop color style. Override it with `chat --theme tokyo-night` or switch
+  styles in the Ctrl+P command palette. Available styles are JG Violet, Tokyo Night, Dracula and
+  Default Dark. Default teams still require `--allow-unsandboxed` for terminal attachment.
+  For scripts, use `workers list`, `workers inspect <id>`, `workers logs <id> --follow`,
+  `task list`, `task show <key>`, `send <session> <message>` and `status --json` under
+  `jg-team-dev`.
+
 - **Workers and skills**: the Coordinator runs `jg-team-dev worker <skill> --task … --brief-file …`
   (coder, reviewer, git-coder; there are no separate verifier or tester workers: the coder
   runs the build and tests, and the reviewer is the only gate). It returns at once; a detached process runs

@@ -52,11 +52,37 @@ pub async fn run(args: AgentsArgs) -> Result<()> {
     execute(&folder, args.command)
 }
 
+pub(crate) fn load_for_workspace(folder: &Path) -> TeamAgents {
+    let saved = TeamAgents::load(folder).unwrap_or_default();
+    if config::roles().all(|role| saved.roles.contains_key(role)) {
+        return saved;
+    }
+    let mut agents = TeamAgents::resolve(&Config::load().team, folder);
+    agents.roles.extend(saved.roles);
+    agents
+}
+
+pub(crate) fn set_workspace_role(
+    folder: &Path,
+    role: &str,
+    harness: Option<Harness>,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<TeamAgents> {
+    let mut agents = load_for_workspace(folder);
+    agents
+        .set_role(role, harness, model, effort)
+        .map_err(anyhow::Error::msg)?;
+    agents
+        .write(folder)
+        .with_context(|| format!("writing .team/agents.json for {}", folder.display()))?;
+    Ok(agents)
+}
+
 pub fn execute(folder: &Path, command: Option<AgentsCommand>) -> Result<()> {
     match command {
         None => {
-            let agents = TeamAgents::load(folder)
-                .unwrap_or_else(|| TeamAgents::resolve(&Config::load().team, folder));
+            let agents = load_for_workspace(folder);
             for role in config::roles() {
                 if let Some(agent) = agents.roles.get(role) {
                     println!("{}", agent.describe(role));
@@ -70,14 +96,7 @@ pub fn execute(folder: &Path, command: Option<AgentsCommand>) -> Result<()> {
             model,
             effort,
         }) => {
-            let mut agents = TeamAgents::load(folder)
-                .unwrap_or_else(|| TeamAgents::resolve(&Config::load().team, folder));
-            agents
-                .set_role(&role, harness, model, effort)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            agents
-                .write(folder)
-                .with_context(|| format!("writing .team/agents.json for {}", folder.display()))?;
+            let agents = set_workspace_role(folder, &role, harness, model, effort)?;
             if let Some(agent) = agents.roles.get(&role) {
                 println!("{}", agent.describe(&role));
             }

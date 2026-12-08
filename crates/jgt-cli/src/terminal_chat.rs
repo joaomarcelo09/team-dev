@@ -1,51 +1,20 @@
 use anyhow::{Context, Result, bail};
 use jgt_core::{
-    Direction, HubClient, MessageKind, QuestionStatus,
+    Direction, HubClient, Message, MessageKind, QuestionStatus, Session,
     api::{
         AnswerRequest, Conversation, ConversationHistory, ConversationMessage, ConversationTurn,
-        ConversationTurns, OpenConversationRequest, SendRequest, SessionsResponse,
+        ConversationTurns, OpenConversationRequest, SendRequest, SessionsResponse, TasksResponse,
     },
     config::TeamType,
     paths, registry,
 };
 use std::{
     collections::{BTreeMap, HashMap},
-    io::{self, IsTerminal, Read, Write},
-    os::unix::io::AsRawFd,
+    io::{self, IsTerminal},
     path::{Path, PathBuf},
     time::Duration,
 };
 use tokio::sync::mpsc;
-
-struct Terminal(libc::termios);
-
-impl Terminal {
-    fn enter() -> Result<Self> {
-        let fd = io::stdin().as_raw_fd();
-        let mut original = std::mem::MaybeUninit::<libc::termios>::uninit();
-        if unsafe { libc::tcgetattr(fd, original.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        let original = unsafe { original.assume_init() };
-        let mut raw = original;
-        raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
-        raw.c_cc[libc::VMIN] = 1;
-        raw.c_cc[libc::VTIME] = 0;
-        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        Ok(Self(original))
-    }
-}
-
-impl Drop for Terminal {
-    fn drop(&mut self) {
-        unsafe {
-            libc::tcsetattr(io::stdin().as_raw_fd(), libc::TCSANOW, &self.0);
-        }
-        let _ = writeln!(io::stdout(), "\r\x1b[2K");
-    }
-}
 
 fn require_tty(input: bool, output: bool) -> Result<()> {
     if !input || !output {
@@ -56,7 +25,7 @@ fn require_tty(input: bool, output: bool) -> Result<()> {
     Ok(())
 }
 
-pub async fn run(folder: Option<PathBuf>, allow_unsandboxed: bool) -> Result<()> {
+pub async fn run(folder: Option<PathBuf>, allow_unsandboxed: bool, theme: Option<crate::terminal_ui::ThemeName>) -> Result<()> {
     require_tty(io::stdin().is_terminal(), io::stdout().is_terminal())?;
     if jgt_core::sandbox_token::is_present()
         || Path::new(jgt_core::sandbox::SANDBOX_MARKER).exists()
@@ -75,90 +44,21 @@ pub async fn run(folder: Option<PathBuf>, allow_unsandboxed: bool) -> Result<()>
     crate::team::start_for_terminal(workspace.clone()).await?;
     let session = coordinator(&client, &workspace).await?;
     let conversation = attach(&client, &workspace, &session.id, allow_unsandboxed).await?;
-    println!(
-        "Workspace: {} | Harness: {} | Sandbox: {}",
-        clean(&workspace.display().to_string()),
-        session.harness.label(),
-        if mode == TeamType::Independent {
-            "independent"
-        } else {
-            "default (unsandboxed)"
-        }
-    );
-    println!("Enter a prompt; /answer <id> <text> answers a question; /exit detaches.");
-    let _terminal = Terminal::enter()?;
-    let (input_tx, mut input_rx) = mpsc::unbounded_channel();
-    std::thread::spawn(move || {
-        let mut input = io::stdin().lock();
-        let mut byte = [0];
-        loop {
-            match input.read(&mut byte) {
-                Ok(0) | Err(_) => {
-                    let _ = input_tx.send(None);
-                    break;
-                }
-                Ok(_) if input_tx.send(Some(byte[0])).is_err() => break,
-                Ok(_) => {}
-            }
-        }
-    });
     let (command_tx, command_rx) = mpsc::unbounded_channel();
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
     let network_task = tokio::spawn(network(
-        client,
-        workspace,
-        session.id,
-        conversation.id,
-        allow_unsandboxed,
-        command_rx,
-        event_tx,
+        client.clone(), workspace.clone(), session.id.clone(), conversation.id,
+        allow_unsandboxed, command_rx, event_tx,
     ));
-    let mut editor = Editor::default();
-    draw(&editor.draft)?;
-    loop {
-        tokio::select! {
-            input = input_rx.recv() => {
-                let Some(Some(byte)) = input else { break; };
-                match editor.input(byte) {
-                    Edit::Detach => break,
-                    Edit::Submit(text) => {
-                        if detach_command(&text) { break; }
-                        if !text.trim().is_empty() {
-                            command_tx.send(text).map_err(|_| anyhow::anyhow!("Could not send: network task stopped"))?;
-                        }
-                    }
-                    Edit::Changed => {}
-                }
-                draw(&editor.draft)?;
-            }
-            event = event_rx.recv() => {
-                let Some(event) = event else { break; };
-                match event {
-                    UiEvent::Notice(text) => display(&text, &editor.draft)?,
-                    UiEvent::Prompt(text) => {
-                        editor.history.push(text.clone());
-                        display(&format!("You: {text}"), &editor.draft)?;
-                    }
-                }
-            }
-        }
-    }
-    drop(command_tx);
-    while let Some(event) = event_rx.recv().await {
-        match event {
-            UiEvent::Notice(text) => display(&text, &editor.draft)?,
-            UiEvent::Prompt(text) => display(&format!("You: {text}"), &editor.draft)?,
-        }
-    }
+    let final_notice = crate::terminal_ui::run(client, workspace, session, mode, theme, command_tx, event_rx).await;
     network_task.await.context("terminal network task failed")?;
+    if let Some(notice) = final_notice? {
+        eprintln!("{}", clean(&notice));
+    }
     Ok(())
 }
 
-fn detach_command(text: &str) -> bool {
-    text == "/exit"
-}
-
-async fn coordinator(client: &HubClient, workspace: &Path) -> Result<jgt_core::Session> {
+pub(crate) async fn coordinator(client: &HubClient, workspace: &Path) -> Result<jgt_core::Session> {
     crate::team::existing_coordinators(client, workspace)
         .await?
         .into_iter()
@@ -189,121 +89,20 @@ pub(crate) fn clean(text: &str) -> String {
     text.chars().filter(|c| !c.is_control() && !matches!(*c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).collect()
 }
 
-fn display(text: &str, draft: &str) -> io::Result<()> {
-    let mut out = io::stdout().lock();
-    write!(out, "\r\x1b[2K")?;
-    for line in text.lines() {
-        writeln!(out, "{}\r", clean(line))?;
-    }
-    drop(out);
-    draw(draft)
-}
-
-fn draw(draft: &str) -> io::Result<()> {
-    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
-    let width = if unsafe { libc::ioctl(io::stdout().as_raw_fd(), libc::TIOCGWINSZ, &mut size) }
-        == 0
-        && size.ws_col > 4
-    {
-        size.ws_col as usize
-    } else {
-        80
-    };
-    let visible: String = draft
-        .chars()
-        .rev()
-        .take((width - 4) / 2)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    let mut out = io::stdout().lock();
-    write!(out, "\r\x1b[2K> {}", clean(&visible))?;
-    out.flush()
-}
-
-#[derive(Default)]
-struct Editor {
-    draft: String,
-    utf8: Vec<u8>,
-    escape: u8,
-    history: Vec<String>,
-    history_pos: Option<usize>,
-    saved: String,
-}
-
-enum Edit {
-    Changed,
-    Submit(String),
-    Detach,
-}
-enum UiEvent {
+pub(crate) enum UiEvent {
     Notice(String),
-    Prompt(String),
+    Message(Message),
+    Workspace {
+        coordinator: Option<Session>,
+        workers: Vec<Session>,
+        tasks: Option<Vec<jgt_core::Task>>,
+    },
+    Connection(bool),
 }
 
-impl Editor {
-    fn input(&mut self, byte: u8) -> Edit {
-        if self.escape == 1 {
-            self.escape = if byte == b'[' { 2 } else { 0 };
-            return Edit::Changed;
-        }
-        if self.escape == 2 {
-            self.escape = 0;
-            if byte == b'A' && !self.history.is_empty() {
-                let pos = self.history_pos.map_or_else(
-                    || {
-                        self.saved = self.draft.clone();
-                        self.history.len() - 1
-                    },
-                    |p| p.saturating_sub(1),
-                );
-                self.history_pos = Some(pos);
-                self.draft = self.history[pos].clone();
-            } else if byte == b'B' {
-                if let Some(pos) = self.history_pos {
-                    if pos + 1 < self.history.len() {
-                        self.history_pos = Some(pos + 1);
-                        self.draft = self.history[pos + 1].clone();
-                    } else {
-                        self.history_pos = None;
-                        self.draft = self.saved.clone();
-                    }
-                }
-            }
-            return Edit::Changed;
-        }
-        match byte {
-            3 if self.draft.is_empty() => return Edit::Detach,
-            3 => {
-                self.draft.clear();
-                self.utf8.clear();
-            }
-            4 => return Edit::Detach,
-            27 => self.escape = 1,
-            8 | 127 => {
-                self.draft.pop();
-            }
-            b'\r' | b'\n' => {
-                let text = std::mem::take(&mut self.draft);
-                self.history_pos = None;
-                return Edit::Submit(text);
-            }
-            32..=255 => {
-                self.utf8.push(byte);
-                match std::str::from_utf8(&self.utf8) {
-                    Ok(value) => {
-                        self.draft.push_str(value);
-                        self.utf8.clear();
-                    }
-                    Err(error) if error.error_len().is_some() => self.utf8.clear(),
-                    Err(_) => {}
-                }
-            }
-            _ => {}
-        }
-        Edit::Changed
-    }
+pub(crate) enum UiCommand {
+    Coordinator(String),
+    Worker(Session, String),
 }
 
 async fn history(client: &HubClient, base: &str, cursor: i64) -> Result<Vec<ConversationMessage>> {
@@ -334,13 +133,12 @@ async fn network(
     mut session: String,
     mut conversation: String,
     allow_unsandboxed: bool,
-    mut commands: mpsc::UnboundedReceiver<String>,
+    mut commands: mpsc::UnboundedReceiver<UiCommand>,
     events: mpsc::UnboundedSender<UiEvent>,
 ) {
     let mut cursor = 0;
     let mut activity = HashMap::new();
     let mut questions: BTreeMap<String, i64> = BTreeMap::new();
-    let mut workers = HashMap::new();
     let mut connected = true;
     let mut interval = tokio::time::interval(Duration::from_millis(700));
     loop {
@@ -349,11 +147,23 @@ async fn network(
             biased;
             command = commands.recv() => {
                 let Some(command) = command else { break; };
-                match submit(&client, &base, &command, &questions).await {
-                    Ok(Some(turn)) => {
-                        let _ = events.send(UiEvent::Notice(format!("Terminal turn {}: {}", turn.id, turn.status)));
-                        activity.insert(turn.id, turn.status);
+                let command = match command {
+                    UiCommand::Coordinator(text) => text,
+                    UiCommand::Worker(worker, text) => {
+                        let result = crate::commands::queue_message(&client, &worker, &text).await;
+                        let notice = match result {
+                            Ok(message) => match crate::commands::wake_disconnected(&client, &worker).await {
+                                Ok(_) => format!("Message #{} queued for {}.", message.id, worker.display_name()),
+                                Err(error) => format!("Message #{} queued. Could not wake the worker: {error:#}", message.id),
+                            },
+                            Err(error) => format!("Could not send: {error:#}. Check history before retrying."),
+                        };
+                        let _ = events.send(UiEvent::Notice(notice));
+                        continue;
                     }
+                };
+                match submit(&client, &base, &command, &questions).await {
+                    Ok(Some(_)) => {}
                     Ok(None) => { let _ = events.send(UiEvent::Notice("Answer accepted.".into())); }
                     Err(error) => { let _ = events.send(UiEvent::Notice(format!("Could not send: {error:#}. If the connection failed, check history before retrying."))); }
                 }
@@ -362,10 +172,15 @@ async fn network(
                 if !connected {
                     if let Ok(found) = coordinator(&client, &workspace).await {
                         if let Ok(attached) = attach(&client, &workspace, &found.id, allow_unsandboxed).await {
+                            if conversation != attached.id {
+                                cursor = 0;
+                                activity.clear();
+                                questions.clear();
+                            }
                             session = found.id;
                             conversation = attached.id;
                             connected = true;
-                            let _ = events.send(UiEvent::Notice("Reconnected; catching up.".into()));
+                            let _ = events.send(UiEvent::Connection(true));
                             continue;
                         }
                     }
@@ -373,33 +188,37 @@ async fn network(
                 }
                 match refresh(&client, &base, &conversation, &mut cursor, &mut activity, &mut questions, &events).await {
                     Ok(()) => {
-                        let _ = worker_activity(&client, &session, &mut workers, &events).await;
+                        let _ = workspace_activity(&client, &workspace, &session, &events).await;
                     }
-                    Err(_) => { connected = false; let _ = events.send(UiEvent::Notice("Connection lost; reconnecting. Your draft is preserved.".into())); }
+                    Err(_) => { connected = false; let _ = events.send(UiEvent::Connection(false)); }
                 }
             }
         }
     }
 }
 
-async fn worker_activity(
+async fn workspace_activity(
     client: &HubClient,
+    workspace: &Path,
     session: &str,
-    workers: &mut HashMap<String, String>,
     events: &mpsc::UnboundedSender<UiEvent>,
 ) -> Result<()> {
-    let sessions: SessionsResponse = client.get("/v1/sessions?archived=true").await?;
-    for worker in sessions
-        .sessions
-        .into_iter()
-        .filter(|s| s.parent_id.as_deref() == Some(session) && s.is_worker())
-    {
-        let state = worker.status.to_string();
-        if workers.get(&worker.id) != Some(&state) {
-            let _ = events.send(UiEvent::Notice(format!("Worker {}: {state}", worker.id)));
-            workers.insert(worker.id, state);
-        }
-    }
+    let tasks_path = format!("/v1/tasks?workspace={}", jgt_core::client::encode_query(&workspace.to_string_lossy()));
+    let (sessions, tasks) = tokio::join!(
+        client.get::<SessionsResponse>("/v1/sessions?archived=true"),
+        client.get::<TasksResponse>(&tasks_path),
+    );
+    let sessions = sessions?.sessions;
+    let coordinator = sessions.iter().find(|s| s.id == session).cloned();
+    let parents: std::collections::HashSet<_> = sessions.iter()
+        .filter(|s| s.is_coordinator() && s.cwd.as_deref()
+            .is_some_and(|cwd| Path::new(jgt_core::team::project_folder(cwd)) == workspace))
+        .map(|s| s.id.as_str()).collect();
+    let mut workers: Vec<_> = sessions.iter().filter(|s| {
+        s.is_worker() && s.parent_id.as_deref().is_some_and(|id| id == session || parents.contains(id))
+    }).cloned().collect();
+    workers.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+    let _ = events.send(UiEvent::Workspace { coordinator, workers, tasks: tasks.ok().map(|r| r.tasks) });
     Ok(())
 }
 
@@ -450,7 +269,7 @@ async fn refresh(
             && message.direction == Direction::ToAgent
             && message.kind == MessageKind::Text
         {
-            let _ = events.send(UiEvent::Notice(format!("Worker: {}", message.body)));
+            let _ = events.send(UiEvent::Message(message));
             continue;
         }
         if let (Some(question), Some(turn)) = (&message.question, item.turn_id) {
@@ -468,12 +287,7 @@ async fn refresh(
             message.kind,
             MessageKind::Text | MessageKind::Reply | MessageKind::Notify
         ) {
-            let event = if message.direction == Direction::ToAgent {
-                UiEvent::Prompt(message.body)
-            } else {
-                UiEvent::Notice(format!("Coordinator: {}", message.body))
-            };
-            let _ = events.send(event);
+            let _ = events.send(UiEvent::Message(message));
         }
     }
     let pending: Vec<_> = questions
@@ -495,16 +309,10 @@ async fn refresh(
     let turns: ConversationTurns = client.get(&format!("{base}/activity")).await?;
     for turn in turns.turns {
         if activity.get(&turn.id) != Some(&turn.status) {
-            let source = if turn.conversation_id == conversation {
-                "Terminal"
-            } else {
-                "Workspace"
-            };
-            let _ = events.send(UiEvent::Notice(format!(
-                "{source} turn {}: {}",
-                turn.id,
-                turn.status.replace('_', " ")
-            )));
+            if matches!(turn.status.as_str(), "failed" | "interrupted") {
+                let source = if turn.conversation_id == conversation { "Terminal" } else { "Workspace" };
+                let _ = events.send(UiEvent::Notice(format!("{source} turn {} {}.", turn.id, turn.status)));
+            }
             activity.insert(turn.id, turn.status);
         }
     }
@@ -516,19 +324,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn terminal_controls_and_draft() {
-        let mut editor = Editor::default();
-        for byte in "draft".bytes() {
-            editor.input(byte);
-        }
+    fn terminal_controls_are_sanitized() {
         assert_eq!(clean("\x1b[31mhello\x07\u{202e}"), "[31mhello");
-        assert_eq!(editor.draft, "draft");
-        assert!(matches!(editor.input(3), Edit::Changed));
-        assert!(editor.draft.is_empty());
-        assert!(matches!(editor.input(3), Edit::Detach));
-        assert!(matches!(editor.input(4), Edit::Detach));
-        assert!(detach_command("/exit"));
-        assert!(!detach_command("/exit later"));
     }
 
     #[test]
@@ -536,16 +333,6 @@ mod tests {
         assert!(require_tty(true, true).is_ok());
         assert!(require_tty(false, true).is_err());
         assert!(require_tty(true, false).is_err());
-    }
-
-    #[test]
-    fn editing_and_history_restore_draft() {
-        let mut editor = Editor::default();
-        editor.history.push("first".into());
-        for byte in b"draft\x1b[A\x1b[B" {
-            editor.input(*byte);
-        }
-        assert_eq!(editor.draft, "draft");
     }
 
     #[tokio::test]
@@ -626,7 +413,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn worker_results_render_once_during_refresh_and_replay() {
+    async fn refresh_keeps_worker_results_and_turn_failures_without_lifecycle_noise() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let socket = std::env::temp_dir().join(format!("jgt-relay-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&socket);
@@ -644,7 +431,12 @@ mod tests {
                         "created_at": 1, "delivered_at": null, "read_at": null
                     }}]}).to_string()
                 } else {
-                    serde_json::json!({"turns": [{"id": 2, "conversation_id": "desktop", "status": "running", "acknowledged": false, "created_at": 1}]}).to_string()
+                    let turns = ["queued", "running", "completed", "waiting_for_approval", "failed", "interrupted"]
+                        .iter().enumerate().map(|(id, status)| serde_json::json!({
+                            "id": id, "conversation_id": "desktop", "status": status,
+                            "acknowledged": false, "created_at": 1
+                        })).collect::<Vec<_>>();
+                    serde_json::json!({"turns": turns}).to_string()
                 };
                 let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                 stream.write_all(response.as_bytes()).await.unwrap();
@@ -659,11 +451,16 @@ mod tests {
             refresh(&client, "/conversation", "terminal", &mut cursor, &mut activity, &mut questions, &events).await.unwrap();
         }
         let mut notices = Vec::new();
+        let mut worker_messages = 0;
         while let Ok(event) = received.try_recv() {
-            if let UiEvent::Notice(text) = event { notices.push(text); }
+            match event {
+                UiEvent::Notice(text) => notices.push(text),
+                UiEvent::Message(message) if message.body == "worker result" => worker_messages += 1,
+                _ => {}
+            }
         }
-        assert_eq!(notices.iter().filter(|text| text.as_str() == "Worker: worker result").count(), 1);
-        assert!(notices.iter().any(|text| text == "Workspace turn 2: running"));
+        assert_eq!(worker_messages, 1);
+        assert_eq!(notices, ["Workspace turn 4 failed.", "Workspace turn 5 interrupted."]);
         server.await.unwrap();
         std::fs::remove_file(socket).unwrap();
     }
@@ -709,9 +506,9 @@ mod tests {
                 if text.starts_with("Question [q1]") { break; }
             }
         }
-        commands.send("first".into()).unwrap();
-        commands.send("/answer q1 yes".into()).unwrap();
-        commands.send("second".into()).unwrap();
+        commands.send(UiCommand::Coordinator("first".into())).unwrap();
+        commands.send(UiCommand::Coordinator("/answer q1 yes".into())).unwrap();
+        commands.send(UiCommand::Coordinator("second".into())).unwrap();
         drop(commands);
         let mut notices = Vec::new();
         while let Some(event) = received.recv().await {
@@ -722,8 +519,7 @@ mod tests {
         assert!(posts[0].contains("\"text\":\"first\""));
         assert!(posts[1].starts_with("POST /v1/sessions/s/conversations/c/turns/7/questions/q1/answer "));
         assert!(posts[2].contains("\"text\":\"second\""));
-        assert!(notices.iter().any(|text| text == "Answer accepted."));
-        assert_eq!(notices.iter().filter(|text| text.starts_with("Terminal turn ")).count(), 2);
+        assert_eq!(notices, ["Answer accepted."]);
         std::fs::remove_file(socket).unwrap();
     }
 
@@ -731,7 +527,7 @@ mod tests {
     async fn immediate_detach_reports_failed_submission() {
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (events, mut received) = mpsc::unbounded_channel();
-        commands.send("/answer missing yes".into()).unwrap();
+        commands.send(UiCommand::Coordinator("/answer missing yes".into())).unwrap();
         drop(commands);
         let task = tokio::spawn(network(HubClient::new(PathBuf::from("/nonexistent")), PathBuf::from("/workspace"), "s".into(), "c".into(), false, command_rx, events));
         let mut notices = Vec::new();

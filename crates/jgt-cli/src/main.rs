@@ -17,6 +17,7 @@ mod snapshot;
 mod tasks;
 mod team;
 mod terminal_chat;
+mod terminal_ui;
 mod workers;
 mod worktree;
 
@@ -32,8 +33,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    #[command(about = "Open the workspace terminal chat")]
-    Chat { folder: Option<std::path::PathBuf>, #[arg(long)] allow_unsandboxed: bool },
+    #[command(about = "Open the workspace terminal interface")]
+    Chat {
+        folder: Option<std::path::PathBuf>,
+        #[arg(long)] allow_unsandboxed: bool,
+        /// Override the desktop color style for this invocation.
+        #[arg(long, value_enum)] theme: Option<terminal_ui::ThemeName>,
+    },
     /// Start (or wake) the Coordinator for a project folder (the current folder when omitted).
     Start { folder: Option<std::path::PathBuf> },
     /// Start a worker for the Coordinator running this command; returns at once and the result
@@ -44,6 +50,8 @@ enum Command {
         /// Coordinator session id (default: the Coordinator running this command).
         #[arg(long)]
         parent: Option<String>,
+        #[command(subcommand)]
+        command: Option<WorkersCommand>,
     },
     /// Run records under .team/runs/: open one per request, close it with a final report.
     #[command(subcommand)]
@@ -102,7 +110,10 @@ enum Command {
         mcp: bool,
     },
     /// Show whether the hub is running.
-    Status,
+    Status {
+        /// Output machine-readable hub status.
+        #[arg(long)] json: bool,
+    },
     /// List sessions.
     Sessions {
         /// Include archived sessions.
@@ -155,6 +166,23 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum WorkersCommand {
+    /// List workers (also the default when no subcommand is supplied).
+    List {
+        /// Coordinator session id (default: the Coordinator running this command).
+        #[arg(long)] parent: Option<String>,
+    },
+    /// Show a worker and its complete result, if available.
+    Inspect { session: String },
+    /// Read a worker's execution log.
+    Logs {
+        session: String,
+        /// Follow output as it arrives.
+        #[arg(long)] follow: bool,
+    },
+}
+
 pub(crate) fn parse_harness(s: &str) -> Result<Harness, String> {
     match s.parse::<Harness>() {
         Ok(Harness::Custom) | Err(_) => {
@@ -174,15 +202,20 @@ async fn main() {
     let cli = Cli::parse();
     let terminal = matches!(&cli.command, None | Some(Command::Chat { .. }));
     let result = match cli.command {
-        None => terminal_chat::run(None, false).await,
-        Some(Command::Chat { folder, allow_unsandboxed }) => terminal_chat::run(folder, allow_unsandboxed).await,
+        None => terminal_chat::run(None, false, None).await,
+        Some(Command::Chat { folder, allow_unsandboxed, theme }) => terminal_chat::run(folder, allow_unsandboxed, theme).await,
         Some(Command::Agents(args)) => agents::run(args).await,
         Some(Command::Mcp { harness }) => mcp::run(harness).await,
         Some(Command::ClaimCoordinator) => team::claim_coordinator().await,
         Some(Command::Hook { role, event }) => hooks::run(event, role).await,
         Some(Command::Start { folder }) => team::start(folder).await,
         Some(Command::Worker(args)) => workers::start(args).await,
-        Some(Command::Workers { parent }) => workers::list(parent).await,
+        Some(Command::Workers { parent, command }) => match command {
+            None => workers::list(parent).await,
+            Some(WorkersCommand::List { parent: selected }) => workers::list(selected.or(parent)).await,
+            Some(WorkersCommand::Inspect { session }) => terminal_ui::inspect_worker(&session).await,
+            Some(WorkersCommand::Logs { session, follow }) => terminal_ui::worker_logs(&session, follow).await,
+        },
         Some(Command::WorkerRun(args)) => workers::run(args).await,
         Some(Command::CodexCoordinator(args)) => codex_coordinator::run(args).await,
         Some(Command::WorkspaceScheduler(args)) => workspace_scheduler::run(args).await,
@@ -196,7 +229,7 @@ async fn main() {
         Some(Command::Sandbox { project, command }) => commands::sandbox(project, command),
         Some(Command::Reset { summary }) => team::reset(summary).await,
         Some(Command::Settings { mcp }) => settings::print(mcp),
-        Some(Command::Status) => commands::status().await,
+        Some(Command::Status { json }) => commands::status(json).await,
         Some(Command::Sessions { all }) => commands::sessions(all).await,
         Some(Command::Messages { session, count }) => commands::messages(&session, count).await,
         Some(Command::Send { session, text }) => commands::send(&session, &text.join(" ")).await,
@@ -219,7 +252,11 @@ mod cli_tests {
     #[test]
     fn chat_entry_points_keep_explicit_commands() {
         assert!(matches!(Cli::try_parse_from(["jg-team-dev"]).unwrap().command, None));
-        assert!(matches!(Cli::try_parse_from(["jg-team-dev", "chat", "folder", "--allow-unsandboxed"]).unwrap().command, Some(Command::Chat { folder: Some(_), allow_unsandboxed: true })));
-        assert!(matches!(Cli::try_parse_from(["jg-team-dev", "status"]).unwrap().command, Some(Command::Status)));
+        assert!(matches!(Cli::try_parse_from(["jg-team-dev", "chat", "folder", "--allow-unsandboxed"]).unwrap().command, Some(Command::Chat { folder: Some(_), allow_unsandboxed: true, .. })));
+        assert!(matches!(Cli::try_parse_from(["jg-team-dev", "status"]).unwrap().command, Some(Command::Status { json: false })));
+        assert!(matches!(Cli::try_parse_from(["jg-team-dev", "workers", "--parent", "c1"]).unwrap().command,
+            Some(Command::Workers { parent: Some(_), command: None })));
+        assert!(matches!(Cli::try_parse_from(["jg-team-dev", "workers", "logs", "w1", "--follow"]).unwrap().command,
+            Some(Command::Workers { command: Some(WorkersCommand::Logs { follow: true, .. }), .. })));
     }
 }

@@ -96,7 +96,7 @@ fn subjects_valid(plan: &CommitPlan, subjects: &BTreeMap<i64, String>) -> Result
     Ok(())
 }
 
-fn forbidden(path: &str) -> bool {
+pub(crate) fn forbidden(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     ((name == ".env" || name.starts_with(".env."))
         && ![".env.example", ".env.sample", ".env.template"].contains(&name.as_str()))

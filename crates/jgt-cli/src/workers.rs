@@ -720,7 +720,7 @@ const DIGEST_LINES: usize = 10;
 const SUMMARY_MAX: usize = 200;
 
 /// The last ```json block of a worker's reply: its result object.
-fn final_json(result: &str) -> Option<Value> {
+pub(crate) fn final_json(result: &str) -> Option<Value> {
     let start = result.rfind("```json")?;
     let body = &result[start + "```json".len()..];
     let end = body.find("```").unwrap_or(body.len());
@@ -1579,7 +1579,12 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
 /// `jg-team-dev workers`: the workers of the Coordinator running this command.
 pub async fn list(parent: Option<String>) -> Result<()> {
     let client = HubClient::default();
-    let parent = coordinator(&client, parent).await?;
+    let parent = if parent.is_none() && jgt_core::team::caller_resolve_path().is_none() {
+        let workspace = jgt_core::registry::project_root(&jgt_core::paths::data_dir(), &std::env::current_dir()?)?;
+        crate::terminal_chat::coordinator(&client, &workspace).await?
+    } else {
+        coordinator(&client, parent).await?
+    };
     let all: SessionsResponse = client.get("/v1/sessions?archived=true").await?;
     let mine: Vec<&Session> = all
         .sessions

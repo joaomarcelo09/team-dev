@@ -1,0 +1,1405 @@
+//! Interactive host client for the existing workspace conversation and Board.
+mod data;
+mod view;
+
+use crate::terminal_chat::{UiCommand, UiEvent, clean};
+use anyhow::{Context, Result, ensure};
+use crossterm::event::{self, Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use futures::StreamExt;
+use jgt_core::{
+    AgentSetting, Direction, HubClient, Message, Session, Task, TaskStatus, TeamAgents,
+    config::{self, Config, TeamType},
+};
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+    path::PathBuf,
+    time::Duration,
+};
+use tokio::sync::mpsc;
+
+pub use view::ThemeName;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Coordinator,
+    Workers,
+    Board,
+    Ide,
+    Settings,
+}
+
+impl Page {
+    const ALL: [Self; 5] = [
+        Self::Board,
+        Self::Ide,
+        Self::Coordinator,
+        Self::Workers,
+        Self::Settings,
+    ];
+    fn label(self) -> &'static str {
+        match self {
+            Self::Coordinator => "Coordinator",
+            Self::Workers => "Workers",
+            Self::Board => "Board",
+            Self::Ide => "IDE",
+            Self::Settings => "Settings",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerTab {
+    Overview,
+    Logs,
+    Files,
+    Result,
+}
+
+impl WorkerTab {
+    const ALL: [Self; 4] = [Self::Overview, Self::Logs, Self::Files, Self::Result];
+    fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Logs => "Logs",
+            Self::Files => "Files",
+            Self::Result => "Result",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    User,
+    Coordinator,
+    Worker,
+    Reviewer,
+    System,
+}
+
+#[derive(Clone)]
+struct Entry {
+    at: i64,
+    source: Source,
+    label: String,
+    body: String,
+    worker: Option<String>,
+}
+
+impl Entry {
+    fn message(message: Message) -> Self {
+        let worker = message.meta["relay_from"].as_str().map(str::to_owned);
+        let (source, label) = if worker.is_some() {
+            let role = message
+                .body
+                .split("Worker **")
+                .nth(1)
+                .and_then(|text| text.split([' ', '·', '*']).next())
+                .unwrap_or("worker");
+            (
+                if role == "reviewer" {
+                    Source::Reviewer
+                } else {
+                    Source::Worker
+                },
+                role.to_owned(),
+            )
+        } else {
+            match message.direction {
+                Direction::ToAgent => (Source::User, "You".into()),
+                Direction::FromAgent => (Source::Coordinator, "Coordinator".into()),
+                Direction::System => (Source::System, "System".into()),
+            }
+        };
+        Self {
+            at: message.created_at,
+            source,
+            label,
+            body: message.body,
+            worker,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Editor {
+    text: Vec<char>,
+    cursor: usize,
+}
+
+impl Editor {
+    fn insert(&mut self, text: &str) {
+        let text = text.split('\n').map(clean).collect::<Vec<_>>().join("\n");
+        let len = text.chars().count();
+        self.text.splice(self.cursor..self.cursor, text.chars());
+        self.cursor += len;
+    }
+
+    fn handle(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.text.insert(self.cursor, c);
+                self.cursor += 1;
+            }
+            KeyCode::Enter => {
+                self.text.insert(self.cursor, '\n');
+                self.cursor += 1;
+            }
+            KeyCode::Backspace if self.cursor > 0 => {
+                self.cursor -= 1;
+                self.text.remove(self.cursor);
+            }
+            KeyCode::Delete if self.cursor < self.text.len() => {
+                self.text.remove(self.cursor);
+            }
+            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.text.len()),
+            KeyCode::Home => {
+                self.cursor = self.text[..self.cursor]
+                    .iter()
+                    .rposition(|c| *c == '\n')
+                    .map_or(0, |i| i + 1)
+            }
+            KeyCode::End => {
+                self.cursor += self.text[self.cursor..]
+                    .iter()
+                    .position(|c| *c == '\n')
+                    .unwrap_or(self.text.len() - self.cursor)
+            }
+            _ => {}
+        }
+    }
+
+    fn value(&self) -> String {
+        self.text.iter().collect()
+    }
+}
+
+enum Dialog {
+    Help,
+    Search(Editor),
+    Palette {
+        query: Editor,
+        selected: usize,
+    },
+    NewTask(Editor),
+    EditAgent(AgentEditor),
+    MoveTask {
+        key: String,
+        column: usize,
+    },
+    Detail {
+        title: String,
+        text: String,
+        scroll: usize,
+    },
+}
+
+struct AgentEditor {
+    role: &'static str,
+    original: AgentSetting,
+    fields: [Editor; 3],
+    field: usize,
+    error: Option<String>,
+}
+
+impl AgentEditor {
+    const LABELS: [&str; 3] = ["Model", "Harness", "Effort"];
+
+    fn new(role: &'static str, agent: AgentSetting) -> Self {
+        let fields = [
+            agent.model.as_str(),
+            agent.harness.as_str(),
+            agent.effort.as_str(),
+        ]
+        .map(|text| {
+            let mut editor = Editor::default();
+            editor.insert(text);
+            editor
+        });
+        Self {
+            role,
+            original: agent,
+            fields,
+            field: 0,
+            error: None,
+        }
+    }
+
+    fn save(&self, workspace: &std::path::Path) -> Result<Option<TeamAgents>> {
+        let [model, harness, effort] = self.fields.each_ref().map(|editor| editor.value());
+        ensure!(
+            ![&model, &harness, &effort]
+                .iter()
+                .any(|text| text.contains('\n')),
+            "Use one line per field."
+        );
+        let model = (model.trim() != self.original.model).then_some(model);
+        let harness = (harness.trim() != self.original.harness.as_str())
+            .then(|| crate::parse_harness(harness.trim()).map_err(anyhow::Error::msg))
+            .transpose()?;
+        let effort = (effort.trim() != self.original.effort).then_some(effort);
+        if model.is_none() && harness.is_none() && effort.is_none() {
+            return Ok(None);
+        }
+        crate::agents::set_workspace_role(workspace, self.role, harness, model, effort).map(Some)
+    }
+}
+
+struct WorkspaceSettings {
+    agents: TeamAgents,
+    selected: usize,
+    wip_limit: u8,
+}
+
+enum Update {
+    Worker(String, data::WorkerDetail),
+    Files(Vec<data::ChangedFile>),
+    Diff(usize, String, String),
+    Notice(String),
+}
+
+struct App {
+    workspace: PathBuf,
+    team_type: TeamType,
+    coordinator: Session,
+    connected: bool,
+    page: Page,
+    sidebar_focus: bool,
+    navigation: usize,
+    entries: VecDeque<Entry>,
+    event_index: usize,
+    event_follow: bool,
+    workers: Vec<Session>,
+    worker_id: Option<String>,
+    worker_tab: WorkerTab,
+    worker_detail: data::WorkerDetail,
+    worker_loading: Option<String>,
+    worker_scroll: usize,
+    worker_file: usize,
+    follow_logs: bool,
+    tasks: Option<Vec<Task>>,
+    column: usize,
+    card: usize,
+    task_key: Option<String>,
+    task_scroll: usize,
+    files: Vec<data::ChangedFile>,
+    file: usize,
+    files_loading: bool,
+    settings: Option<WorkspaceSettings>,
+    drafting: bool,
+    drafts: HashMap<String, Editor>,
+    draft_target: Option<Session>,
+    dialog: Option<Dialog>,
+    dialog_id: usize,
+    filter: String,
+    notice: Option<String>,
+    theme: ThemeName,
+}
+
+impl App {
+    fn new(
+        workspace: PathBuf,
+        coordinator: Session,
+        team_type: TeamType,
+        theme: ThemeName,
+    ) -> Self {
+        Self {
+            workspace,
+            team_type,
+            coordinator,
+            theme,
+            connected: true,
+            page: Page::Coordinator,
+            sidebar_focus: false,
+            navigation: 2,
+            entries: VecDeque::new(),
+            event_index: 0,
+            event_follow: true,
+            workers: Vec::new(),
+            worker_id: None,
+            worker_tab: WorkerTab::Overview,
+            worker_detail: Default::default(),
+            worker_loading: None,
+            worker_scroll: 0,
+            worker_file: 0,
+            follow_logs: true,
+            tasks: None,
+            column: 0,
+            card: 0,
+            task_key: None,
+            task_scroll: 0,
+            files: Vec::new(),
+            file: 0,
+            files_loading: false,
+            settings: None,
+            drafting: false,
+            drafts: HashMap::new(),
+            draft_target: None,
+            dialog: None,
+            dialog_id: 0,
+            filter: String::new(),
+            notice: None,
+        }
+    }
+
+    fn page(&mut self, page: Page) {
+        self.page = page;
+        self.navigation = Page::ALL.iter().position(|p| *p == page).unwrap_or(0);
+        self.sidebar_focus = false;
+        self.filter.clear();
+        self.dialog = None;
+        if page == Page::Workers && self.worker_id.is_none() {
+            self.select_worker(0);
+        }
+        if page == Page::Settings {
+            let team = Config::load().team;
+            match team.try_team_type(&self.workspace) {
+                Ok(mode) => self.team_type = mode,
+                Err(error) => {
+                    self.notice = Some(format!("Could not refresh the team mode: {error}"))
+                }
+            }
+            self.settings = Some(WorkspaceSettings {
+                agents: crate::agents::load_for_workspace(&self.workspace),
+                selected: 0,
+                wip_limit: team.wip_limit(&self.workspace),
+            });
+        }
+    }
+
+    fn matching(&self, text: &str) -> bool {
+        self.filter.is_empty() || text.to_lowercase().contains(&self.filter)
+    }
+
+    fn visible_workers(&self) -> Vec<&Session> {
+        self.workers
+            .iter()
+            .filter(|w| self.matching(&format!("{} {} {}", w.display_name(), w.status, w.id)))
+            .collect()
+    }
+
+    fn worker(&self) -> Option<&Session> {
+        self.workers
+            .iter()
+            .find(|w| Some(w.id.as_str()) == self.worker_id.as_deref())
+    }
+
+    fn select_worker(&mut self, index: usize) {
+        let workers = self.visible_workers();
+        let id = workers
+            .get(index.min(workers.len().saturating_sub(1)))
+            .map(|w| w.id.clone());
+        if self.worker_id != id {
+            self.worker_id = id;
+            self.worker_detail = Default::default();
+            self.worker_scroll = 0;
+            self.worker_file = 0;
+        }
+    }
+
+    fn columns(&self) -> Vec<TaskStatus> {
+        TaskStatus::ALL
+            .iter()
+            .copied()
+            .filter(|column| {
+                self.team_type != TeamType::Independent
+                    || !matches!(
+                        column,
+                        TaskStatus::Testing
+                            | TaskStatus::ToCommit
+                            | TaskStatus::ToPush
+                            | TaskStatus::ToOpenPr
+                    )
+                    || self
+                        .tasks
+                        .as_ref()
+                        .is_some_and(|cards| cards.iter().any(|task| task.status == *column))
+            })
+            .collect()
+    }
+
+    fn cards(&self, column: TaskStatus) -> Vec<&Task> {
+        self.tasks
+            .iter()
+            .flatten()
+            .filter(|t| t.status == column && self.matching(&format!("{} {}", t.key, t.title)))
+            .collect()
+    }
+
+    fn selected_card(&self) -> Option<&Task> {
+        let cards = self.cards(*self.columns().get(self.column)?);
+        cards
+            .get(self.card.min(cards.len().saturating_sub(1)))
+            .copied()
+    }
+
+    fn detail_task(&self) -> Option<&Task> {
+        self.tasks
+            .iter()
+            .flatten()
+            .find(|t| Some(t.key.as_str()) == self.task_key.as_deref())
+    }
+
+    fn visible_events(&self) -> Vec<&Entry> {
+        self.entries
+            .iter()
+            .filter(|e| self.matching(&e.label) || self.matching(&e.body))
+            .collect()
+    }
+
+    fn visible_files(&self) -> Vec<&data::ChangedFile> {
+        self.files
+            .iter()
+            .filter(|f| self.matching(&f.path))
+            .collect()
+    }
+
+    fn draft_key(&self) -> &str {
+        self.draft_target.as_ref().map_or("", |worker| &worker.id)
+    }
+
+    fn draft(&self) -> Option<&Editor> {
+        let key = if self.drafting {
+            self.draft_key()
+        } else if self.page == Page::Workers {
+            self.worker_id.as_deref().unwrap_or("")
+        } else {
+            ""
+        };
+        self.drafts.get(key)
+    }
+
+    fn event(&mut self, event: UiEvent) {
+        match event {
+            UiEvent::Notice(body) => {
+                if body.starts_with("Could not send:")
+                    || body.contains("Could not wake the worker:")
+                {
+                    self.notice = Some(body.clone());
+                }
+                self.push(Entry {
+                    at: jgt_core::now_ms(),
+                    source: Source::System,
+                    label: "System".into(),
+                    body,
+                    worker: None,
+                });
+            }
+            UiEvent::Message(message) => self.push(Entry::message(message)),
+            UiEvent::Workspace {
+                coordinator,
+                workers,
+                tasks,
+            } => {
+                if let Some(coordinator) = coordinator {
+                    self.coordinator = coordinator;
+                }
+                self.workers = workers;
+                if tasks.is_some() {
+                    self.tasks = tasks;
+                }
+                self.column = self.column.min(self.columns().len().saturating_sub(1));
+                if self.worker().is_none() && self.page == Page::Workers {
+                    self.select_worker(0);
+                }
+            }
+            UiEvent::Connection(connected) => self.connected = connected,
+        }
+    }
+
+    fn push(&mut self, entry: Entry) {
+        if self.entries.len() >= 3000 {
+            self.entries.pop_front();
+            self.event_index = self.event_index.saturating_sub(1);
+        }
+        self.entries.push_back(entry);
+    }
+
+    fn update(&mut self, update: Update) {
+        match update {
+            Update::Worker(id, detail) => {
+                if self.worker_loading.as_deref() == Some(&id) {
+                    self.worker_loading = None;
+                }
+                if self.worker_id.as_deref() == Some(&id) {
+                    self.worker_detail = detail;
+                }
+            }
+            Update::Files(files) => {
+                self.files_loading = false;
+                self.files = files;
+            }
+            Update::Diff(id, title, text) if self.dialog_id == id && self.dialog.is_some() => {
+                self.dialog = Some(Dialog::Detail {
+                    title,
+                    text,
+                    scroll: 0,
+                });
+            }
+            Update::Diff(..) => {}
+            Update::Notice(text) => self.notice = Some(text),
+        }
+    }
+
+    fn refresh_panel(&mut self, client: &HubClient, updates: &mpsc::UnboundedSender<Update>) {
+        if self.page == Page::Workers
+            && self.worker_loading.is_none()
+            && let Some(worker) = self.worker().cloned()
+        {
+            self.worker_loading = Some(worker.id.clone());
+            let (workspace, client, updates) =
+                (self.workspace.clone(), client.clone(), updates.clone());
+            tokio::spawn(async move {
+                let detail = data::worker_detail(&client, workspace, worker.clone()).await;
+                let _ = updates.send(Update::Worker(worker.id, detail));
+            });
+        }
+        if self.page == Page::Ide && !self.files_loading {
+            self.files_loading = true;
+            let (workspace, updates) = (self.workspace.clone(), updates.clone());
+            tokio::task::spawn_blocking(move || {
+                let _ = updates.send(Update::Files(data::changed_files(&workspace)));
+            });
+        }
+    }
+
+    fn show(&mut self, title: String, text: String) {
+        self.dialog_id += 1;
+        self.dialog = Some(Dialog::Detail {
+            title,
+            text,
+            scroll: 0,
+        });
+    }
+
+    fn show_diff(&mut self, updates: &mpsc::UnboundedSender<Update>) {
+        let (root, file) = if self.page == Page::Workers {
+            (
+                self.worker()
+                    .and_then(|w| data::worker_worktree(&self.workspace, w)),
+                self.worker_detail
+                    .files
+                    .get(
+                        self.worker_file
+                            .min(self.worker_detail.files.len().saturating_sub(1)),
+                    )
+                    .cloned(),
+            )
+        } else {
+            let files = self.visible_files();
+            (
+                Some(self.workspace.clone()),
+                files
+                    .get(self.file.min(files.len().saturating_sub(1)))
+                    .map(|f| (*f).clone()),
+            )
+        };
+        let Some(file) = file else {
+            return;
+        };
+        let Some(root) = root else {
+            self.show(file.path, "The worker worktree is unavailable.".into());
+            return;
+        };
+        self.show(file.path.clone(), "Reading diff…".into());
+        let (id, updates) = (self.dialog_id, updates.clone());
+        tokio::task::spawn_blocking(move || {
+            let text = data::file_diff(&root, &file.path).unwrap_or_else(|e| format!("{e:#}"));
+            let _ = updates.send(Update::Diff(id, file.path, text));
+        });
+    }
+
+    fn open_event(&mut self, full_result: bool) {
+        let events = self.visible_events();
+        let index = if self.event_follow {
+            events.len().saturating_sub(1)
+        } else {
+            self.event_index
+        };
+        let Some(event) = events.get(index).copied().cloned() else {
+            return;
+        };
+        if full_result
+            && let Some(id) = event.worker
+            && self
+                .workers
+                .iter()
+                .any(|w| w.id == id || w.external_id == id)
+        {
+            let id = self
+                .workers
+                .iter()
+                .find(|w| w.id == id || w.external_id == id)
+                .unwrap()
+                .id
+                .clone();
+            self.page(Page::Workers);
+            if let Some(index) = self.visible_workers().iter().position(|w| w.id == id) {
+                self.select_worker(index);
+            }
+            self.worker_tab = WorkerTab::Result;
+        } else {
+            self.show(
+                format!("{} · {}", view::time(event.at), event.label),
+                event.body,
+            );
+        }
+    }
+
+    fn choose(&mut self, action: PaletteAction) {
+        self.dialog = None;
+        match action {
+            PaletteAction::Page(page) => self.page(page),
+            PaletteAction::Theme(theme) => {
+                self.theme = theme;
+                self.notice = Some(format!("Theme: {}", theme.label()));
+            }
+            PaletteAction::Help => self.dialog = Some(Dialog::Help),
+            PaletteAction::NewTask => self.dialog = Some(Dialog::NewTask(Editor::default())),
+        }
+    }
+
+    fn key(
+        &mut self,
+        key: KeyEvent,
+        client: &HubClient,
+        commands: &mpsc::UnboundedSender<UiCommand>,
+        updates: &mpsc::UnboundedSender<Update>,
+    ) -> bool {
+        if key.kind == KeyEventKind::Release {
+            return true;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.drafting {
+            if key.code == KeyCode::Esc {
+                self.drafting = false;
+                return true;
+            }
+            let name = self.draft_key().to_owned();
+            let draft = self.drafts.entry(name).or_default();
+            if ctrl && key.code == KeyCode::Char('c') {
+                *draft = Editor::default();
+                return true;
+            }
+            if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+                let text = draft.value();
+                if text.trim() == "/exit" {
+                    return false;
+                }
+                if !text.trim().is_empty() {
+                    let command = match &self.draft_target {
+                        Some(worker) => UiCommand::Worker(worker.clone(), text),
+                        None => UiCommand::Coordinator(text),
+                    };
+                    if commands.send(command).is_ok() {
+                        *draft = Editor::default();
+                    } else {
+                        self.notice = Some("Connection closed. Draft retained.".into());
+                    }
+                }
+            } else {
+                draft.handle(key);
+            }
+            return true;
+        }
+        if let Some(mut dialog) = self.dialog.take() {
+            if key.code == KeyCode::Esc {
+                return true;
+            }
+            match &mut dialog {
+                Dialog::Help => {
+                    if key.code == KeyCode::Char('?') {
+                        return true;
+                    }
+                }
+                Dialog::Search(editor) => {
+                    if key.code == KeyCode::Enter {
+                        self.filter = editor.value().to_lowercase();
+                        self.event_follow = true;
+                        self.event_index = 0;
+                        self.card = 0;
+                        self.file = 0;
+                        if self.page == Page::Workers {
+                            self.select_worker(0);
+                        }
+                        return true;
+                    }
+                    editor.handle(key);
+                }
+                Dialog::Palette { query, selected } => match key.code {
+                    KeyCode::Up => *selected = selected.saturating_sub(1),
+                    KeyCode::Down => {
+                        *selected = (*selected + 1).min(palette(query).len().saturating_sub(1))
+                    }
+                    KeyCode::Enter => {
+                        if let Some(action) = palette(query).get(*selected) {
+                            self.choose(*action);
+                        }
+                        return true;
+                    }
+                    _ => {
+                        query.handle(key);
+                        *selected = 0;
+                    }
+                },
+                Dialog::NewTask(editor) => {
+                    if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+                        let text = editor.value();
+                        let (title, description) = text.split_once('\n').unwrap_or((&text, ""));
+                        if !title.trim().is_empty() {
+                            let (client, workspace, updates) =
+                                (client.clone(), self.workspace.clone(), updates.clone());
+                            let (title, description) =
+                                (title.trim().to_owned(), description.trim().to_owned());
+                            tokio::spawn(async move {
+                                let result =
+                                    data::create_task(&client, &workspace, title, description)
+                                        .await;
+                                let _ = updates.send(Update::Notice(outcome(result)));
+                            });
+                            return true;
+                        }
+                    } else {
+                        editor.handle(key);
+                    }
+                }
+                Dialog::EditAgent(agent) => match key.code {
+                    KeyCode::Tab => agent.field = (agent.field + 1) % agent.fields.len(),
+                    KeyCode::BackTab => {
+                        agent.field = (agent.field + agent.fields.len() - 1) % agent.fields.len()
+                    }
+                    KeyCode::Enter => match agent.save(&self.workspace) {
+                        Ok(saved) => {
+                            if let (Some(settings), Some(agents)) = (&mut self.settings, saved) {
+                                settings.agents = agents;
+                                self.notice = Some(if agent.role == jgt_core::COORDINATOR {
+                                    "Saved Coordinator settings. Applies after a reset.".into()
+                                } else {
+                                    format!("Saved {} settings for new workers.", agent.role)
+                                });
+                            }
+                            return true;
+                        }
+                        Err(error) => agent.error = Some(format!("{error:#}")),
+                    },
+                    KeyCode::Char('u') if ctrl => agent.fields[agent.field] = Editor::default(),
+                    _ => agent.fields[agent.field].handle(key),
+                },
+                Dialog::MoveTask { key: task, column } => match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => *column = column.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        *column = (*column + 1).min(self.columns().len() - 1)
+                    }
+                    KeyCode::Enter => {
+                        let (task, to) = (task.clone(), self.columns()[*column]);
+                        let (client, workspace, updates) =
+                            (client.clone(), self.workspace.clone(), updates.clone());
+                        tokio::spawn(async move {
+                            let result = data::move_task(&client, &workspace, &task, to).await;
+                            let _ = updates.send(Update::Notice(outcome(result)));
+                        });
+                        return true;
+                    }
+                    _ => {}
+                },
+                Dialog::Detail { scroll, .. } => match key.code {
+                    KeyCode::Char('q' | 'v') => return true,
+                    KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => *scroll += 1,
+                    KeyCode::PageUp => *scroll = scroll.saturating_sub(12),
+                    KeyCode::PageDown => *scroll += 12,
+                    _ => {}
+                },
+            }
+            self.dialog = Some(dialog);
+            return true;
+        }
+        if ctrl && key.code == KeyCode::Char('p') {
+            self.dialog = Some(Dialog::Palette {
+                query: Editor::default(),
+                selected: 0,
+            });
+            return true;
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('c' | 'd')) {
+            return false;
+        }
+        match key.code {
+            KeyCode::Char('q') => return false,
+            KeyCode::Char('b') => self.page(Page::Board),
+            KeyCode::Char('c') => self.page(Page::Coordinator),
+            KeyCode::Char('w') => self.page(Page::Workers),
+            KeyCode::Char('e') => self.page(Page::Ide),
+            KeyCode::Char('s') => self.page(Page::Settings),
+            KeyCode::Char('?') => self.dialog = Some(Dialog::Help),
+            KeyCode::Char('/') if self.page != Page::Settings => {
+                self.dialog = Some(Dialog::Search(Editor::default()))
+            }
+            KeyCode::Char('i') if self.page != Page::Settings => {
+                let target = if self.page == Page::Workers {
+                    self.worker().cloned()
+                } else {
+                    None
+                };
+                if self.page != Page::Workers
+                    || target
+                        .as_ref()
+                        .is_some_and(|worker| worker.status.accepts_messages())
+                {
+                    self.draft_target = target;
+                    self.drafting = true;
+                } else {
+                    self.notice = Some("Select a worker that can receive messages.".into());
+                }
+            }
+            KeyCode::Tab | KeyCode::BackTab => self.sidebar_focus = !self.sidebar_focus,
+            KeyCode::Esc => {
+                if self.page == Page::Board && self.task_key.take().is_some() {
+                    return true;
+                }
+                if !self.filter.is_empty() {
+                    self.filter.clear();
+                } else {
+                    self.page(Page::Coordinator);
+                }
+            }
+            _ if self.sidebar_focus => self.sidebar_key(key.code),
+            _ => self.page_key(key.code, updates),
+        }
+        true
+    }
+
+    fn sidebar_key(&mut self, key: KeyCode) {
+        let workers = self.visible_workers();
+        let max = Page::ALL.len() + workers.len();
+        match key {
+            KeyCode::Up | KeyCode::Char('k') => self.navigation = self.navigation.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.navigation = (self.navigation + 1).min(max - 1)
+            }
+            KeyCode::Enter => {
+                if let Some(page) = Page::ALL.get(self.navigation) {
+                    self.page(*page);
+                } else {
+                    let worker = workers
+                        .get(self.navigation - Page::ALL.len())
+                        .map(|w| w.id.clone());
+                    self.page(Page::Workers);
+                    if let Some(index) = self
+                        .workers
+                        .iter()
+                        .position(|w| Some(&w.id) == worker.as_ref())
+                    {
+                        self.select_worker(index);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn page_key(&mut self, key: KeyCode, updates: &mpsc::UnboundedSender<Update>) {
+        let delta = match key {
+            KeyCode::Down | KeyCode::Char('j') => 1,
+            KeyCode::Up | KeyCode::Char('k') => -1,
+            KeyCode::PageDown => 10,
+            KeyCode::PageUp => -10,
+            _ => 0,
+        };
+        let horizontal = match key {
+            KeyCode::Right | KeyCode::Char('l') => 1,
+            KeyCode::Left | KeyCode::Char('h') => -1,
+            _ => 0,
+        };
+        match self.page {
+            Page::Coordinator => match key {
+                KeyCode::End | KeyCode::Char('f') => self.event_follow = true,
+                KeyCode::Enter => self.open_event(false),
+                KeyCode::Char('v') => self.open_event(true),
+                _ if delta != 0 => {
+                    let end = self.visible_events().len().saturating_sub(1);
+                    let index = if self.event_follow {
+                        end
+                    } else {
+                        self.event_index
+                    };
+                    self.event_index = index.saturating_add_signed(delta).min(end);
+                    self.event_follow = self.event_index == end;
+                }
+                _ => {}
+            },
+            Page::Workers => match key {
+                KeyCode::Char('1'..='4') => {
+                    let KeyCode::Char(number) = key else {
+                        unreachable!()
+                    };
+                    self.worker_tab = WorkerTab::ALL[(number as usize) - ('1' as usize)];
+                    self.worker_scroll = 0;
+                }
+                KeyCode::Char('v') => {
+                    self.worker_tab = WorkerTab::Result;
+                    self.worker_scroll = 0;
+                }
+                KeyCode::Char('f') => self.follow_logs = !self.follow_logs,
+                KeyCode::Char('[' | ']') => {
+                    let workers = self.visible_workers();
+                    let index = workers
+                        .iter()
+                        .position(|w| Some(w.id.as_str()) == self.worker_id.as_deref())
+                        .unwrap_or(0);
+                    self.select_worker(index.saturating_add_signed(if key == KeyCode::Char(']') {
+                        1
+                    } else {
+                        -1
+                    }));
+                }
+                KeyCode::Enter if self.worker_tab == WorkerTab::Files => self.show_diff(updates),
+                _ if horizontal != 0 => {
+                    let at = WorkerTab::ALL
+                        .iter()
+                        .position(|tab| *tab == self.worker_tab)
+                        .unwrap_or(0);
+                    self.worker_tab = WorkerTab::ALL[at.saturating_add_signed(horizontal).min(3)];
+                    self.worker_scroll = 0;
+                }
+                _ if delta != 0 && self.worker_tab == WorkerTab::Files => {
+                    self.worker_file = self
+                        .worker_file
+                        .saturating_add_signed(delta)
+                        .min(self.worker_detail.files.len().saturating_sub(1));
+                }
+                _ if delta != 0 => {
+                    if self.worker_tab == WorkerTab::Logs {
+                        self.follow_logs = false;
+                    }
+                    self.worker_scroll = self.worker_scroll.saturating_add_signed(delta);
+                }
+                _ => {}
+            },
+            Page::Board => match key {
+                KeyCode::Char('n') => self.dialog = Some(Dialog::NewTask(Editor::default())),
+                KeyCode::Char('m') => {
+                    if let Some(task) = self.detail_task().or_else(|| self.selected_card()) {
+                        let column = self
+                            .columns()
+                            .iter()
+                            .position(|status| *status == task.status)
+                            .unwrap_or(0);
+                        self.dialog = Some(Dialog::MoveTask {
+                            key: task.key.clone(),
+                            column,
+                        });
+                    }
+                }
+                KeyCode::Enter => {
+                    self.task_key = self.selected_card().map(|task| task.key.clone());
+                    self.task_scroll = 0;
+                }
+                _ if delta != 0 && self.task_key.is_some() => {
+                    self.task_scroll = self.task_scroll.saturating_add_signed(delta)
+                }
+                _ if delta != 0 => {
+                    let len = self.cards(self.columns()[self.column]).len();
+                    self.card = self
+                        .card
+                        .saturating_add_signed(delta)
+                        .min(len.saturating_sub(1));
+                }
+                _ if horizontal != 0 && self.task_key.is_none() => {
+                    self.column = self
+                        .column
+                        .saturating_add_signed(horizontal)
+                        .min(self.columns().len() - 1);
+                    self.card = 0;
+                }
+                _ => {}
+            },
+            Page::Ide => match key {
+                KeyCode::Enter | KeyCode::Char('v') => self.show_diff(updates),
+                _ if delta != 0 => {
+                    self.file = self
+                        .file
+                        .saturating_add_signed(delta)
+                        .min(self.visible_files().len().saturating_sub(1));
+                }
+                _ => {}
+            },
+            Page::Settings => {
+                if let Some(settings) = &mut self.settings {
+                    settings.selected = settings
+                        .selected
+                        .saturating_add_signed(delta)
+                        .min(config::roles().count() - 1);
+                    if key == KeyCode::Enter
+                        && let Some(role) = config::roles().nth(settings.selected)
+                        && let Some(agent) = settings.agents.roles.get(role)
+                    {
+                        self.dialog =
+                            Some(Dialog::EditAgent(AgentEditor::new(role, agent.clone())));
+                    }
+                }
+            }
+        }
+    }
+
+    fn paste(&mut self, text: &str) {
+        if self.drafting {
+            self.drafts
+                .entry(self.draft_key().to_owned())
+                .or_default()
+                .insert(text);
+        } else if let Some(
+            Dialog::Search(editor)
+            | Dialog::NewTask(editor)
+            | Dialog::Palette { query: editor, .. },
+        ) = &mut self.dialog
+        {
+            editor.insert(text);
+        } else if let Some(Dialog::EditAgent(agent)) = &mut self.dialog {
+            agent.fields[agent.field].insert(text);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PaletteAction {
+    Page(Page),
+    Theme(ThemeName),
+    NewTask,
+    Help,
+}
+
+impl PaletteAction {
+    fn label(self) -> String {
+        match self {
+            Self::Page(page) => page.label().into(),
+            Self::Theme(theme) => format!("Theme · {}", theme.label()),
+            Self::NewTask => "Create task".into(),
+            Self::Help => "Keyboard shortcuts".into(),
+        }
+    }
+}
+
+fn palette(query: &Editor) -> Vec<PaletteAction> {
+    let query = query.value().to_lowercase();
+    Page::ALL
+        .into_iter()
+        .map(PaletteAction::Page)
+        .chain(ThemeName::ALL.into_iter().map(PaletteAction::Theme))
+        .chain([PaletteAction::NewTask, PaletteAction::Help])
+        .filter(|action| action.label().to_lowercase().contains(&query))
+        .collect()
+}
+
+fn outcome(result: Result<String>) -> String {
+    result.unwrap_or_else(|error| format!("{error:#}"))
+}
+
+struct Screen(ratatui::DefaultTerminal);
+
+impl Screen {
+    fn open() -> Result<Self> {
+        let terminal = ratatui::try_init()?;
+        let screen = Self(terminal);
+        crossterm::execute!(io::stdout(), event::EnableBracketedPaste)?;
+        Ok(screen)
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        let _ = crossterm::execute!(io::stdout(), event::DisableBracketedPaste);
+        let _ = ratatui::try_restore();
+    }
+}
+
+pub(crate) async fn run(
+    client: HubClient,
+    workspace: PathBuf,
+    coordinator: Session,
+    team_type: TeamType,
+    theme: Option<ThemeName>,
+    commands: mpsc::UnboundedSender<UiCommand>,
+    mut events: mpsc::UnboundedReceiver<UiEvent>,
+) -> Result<Option<String>> {
+    let mut screen = Screen::open()?;
+    let style = Config::load().desktop.style;
+    let mut app = App::new(
+        workspace,
+        coordinator,
+        team_type,
+        theme.unwrap_or_else(|| ThemeName::configured(&style)),
+    );
+    let (updates, mut received) = mpsc::unbounded_channel();
+    let mut input = EventStream::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(400));
+    let mut last_poll = std::time::Instant::now();
+    loop {
+        screen.0.draw(|frame| view::draw(frame, &mut app))?;
+        tokio::select! {
+            Some(update) = received.recv() => app.update(update),
+            event = events.recv() => {
+                let Some(event) = event else { break; };
+                app.event(event);
+            },
+            event = input.next() => match event.transpose()? {
+                Some(Event::Key(key)) => {
+                    if !app.key(key, &client, &commands, &updates) { break; }
+                    app.refresh_panel(&client, &updates);
+                }
+                Some(Event::Paste(text)) => app.paste(&text),
+                Some(_) => {}
+                None => break,
+            },
+            _ = tick.tick() => if last_poll.elapsed() >= Duration::from_secs(1) {
+                app.refresh_panel(&client, &updates);
+                last_poll = std::time::Instant::now();
+            },
+        }
+    }
+    drop(screen);
+    drop(commands);
+    while let Some(event) = events.recv().await {
+        app.event(event);
+    }
+    Ok(app.notice.filter(|notice| {
+        notice.starts_with("Could not send:") || notice.contains("Could not wake the worker:")
+    }))
+}
+
+pub(crate) async fn inspect_worker(query: &str) -> Result<()> {
+    let worker = crate::commands::find(query).await?;
+    ensure!(worker.is_worker(), "session is not a worker");
+    println!(
+        "{} · {} · {}\nSession: {}",
+        worker.display_name(),
+        worker.harness.label(),
+        worker.status,
+        worker.id
+    );
+    let workspace = worker
+        .sandbox_project
+        .as_deref()
+        .or(worker.cwd.as_deref())
+        .map(jgt_core::team::project_folder)
+        .map(PathBuf::from)
+        .context("worker has no workspace")?;
+    let detail = data::worker_detail(&HubClient::default(), workspace, worker).await;
+    if let Some(result) = detail.full_result() {
+        for line in result.lines() {
+            println!("{}", clean(line));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn worker_logs(query: &str, follow: bool) -> Result<()> {
+    use std::io::Write;
+    let worker = crate::commands::find(query).await?;
+    ensure!(worker.is_worker(), "session is not a worker");
+    let mut cursor = None;
+    loop {
+        let (next, text) = data::read_log(&worker, cursor)?;
+        cursor = Some(next);
+        if !text.is_empty() {
+            print!(
+                "{}",
+                text.split_inclusive('\n')
+                    .map(|line| {
+                        if let Some(line) = line.strip_suffix('\n') {
+                            format!("{}\n", clean(line))
+                        } else {
+                            clean(line)
+                        }
+                    })
+                    .collect::<String>()
+            );
+            io::stdout().flush()?;
+        }
+        if !follow {
+            break;
+        }
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::ValueEnum;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn session(id: &str, role: &str, directory: &str) -> Session {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "external_id": id, "role": role, "harness": "codex",
+            "status": "active", "cwd": directory, "listen": false, "mirror": false,
+            "archived": false, "awaiting_reply": false, "created_at": 1,
+            "updated_at": 1, "last_seen_at": 1
+        }))
+        .unwrap()
+    }
+
+    fn app() -> App {
+        let mut app = App::new(
+            "/project".into(),
+            session("c1", "coordinator", "/project"),
+            TeamType::Independent,
+            ThemeName::TokyoNight,
+        );
+        app.workers.push(session(
+            "r1",
+            "reviewer",
+            "/project/.team/worktrees/jgt-154",
+        ));
+        let mut task = Task::new(
+            "/project",
+            154,
+            "Preserve fixture newlines",
+            TaskStatus::Review,
+        );
+        task.worktree = Some("jgt-154".into());
+        app.tasks = Some(vec![task]);
+        app
+    }
+
+    #[test]
+    fn composer_keeps_navigation_keys_and_delivers_multiline_text() {
+        let mut app = app();
+        let client = HubClient::new("/unused".into());
+        let (commands, mut received) = mpsc::unbounded_channel();
+        let (updates, _) = mpsc::unbounded_channel();
+        for key in [
+            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        ] {
+            assert!(app.key(key, &client, &commands, &updates));
+        }
+        assert_eq!(app.page.label(), "Coordinator");
+        assert!(matches!(received.try_recv(), Ok(UiCommand::Coordinator(text)) if text == "b\nq"));
+    }
+
+    #[test]
+    fn settings_validate_and_save_only_the_edited_role_fields() {
+        let mut app = app();
+        let workspace =
+            std::env::temp_dir().join(format!("jgt-tui-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        app.workspace = workspace.clone();
+        let mut agents = TeamAgents::resolve(&Config::default().team, &workspace);
+        agents
+            .set_role(
+                "coder",
+                Some(jgt_core::Harness::Codex),
+                Some("original-model".into()),
+                Some("low".into()),
+            )
+            .unwrap();
+        agents.write(&workspace).unwrap();
+        let reviewer = agents.roles["reviewer"].clone();
+        app.page = Page::Settings;
+        app.settings = Some(WorkspaceSettings {
+            agents: agents.clone(),
+            selected: 0,
+            wip_limit: 1,
+        });
+        let client = HubClient::new("/unused".into());
+        let (commands, _) = mpsc::unbounded_channel();
+        let (updates, _) = mpsc::unbounded_channel();
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let clear = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        for key in [down, enter, clear, enter] {
+            assert!(app.key(key, &client, &commands, &updates));
+        }
+        assert!(
+            matches!(&app.dialog, Some(Dialog::EditAgent(agent)) if agent.error.as_deref() == Some("model cannot be empty"))
+        );
+        assert_eq!(
+            TeamAgents::load(&workspace).unwrap().roles["coder"].model,
+            "original-model"
+        );
+        agents
+            .set_role("coder", None, None, Some("high".into()))
+            .unwrap();
+        agents.write(&workspace).unwrap();
+        app.paste("updated-model");
+        assert!(app.key(enter, &client, &commands, &updates));
+        assert!(app.dialog.is_none());
+        let saved = TeamAgents::load(&workspace).unwrap();
+        assert_eq!(saved.roles["coder"].model, "updated-model");
+        assert_eq!(saved.roles["coder"].harness, jgt_core::Harness::Codex);
+        assert_eq!(saved.roles["coder"].effort, "high");
+        assert_eq!(saved.roles["reviewer"], reviewer);
+        std::fs::remove_file(workspace.join(".team/agents.json")).unwrap();
+        std::fs::remove_dir(workspace.join(".team")).unwrap();
+        std::fs::remove_dir(workspace).unwrap();
+    }
+
+    #[test]
+    fn terminal_views_render_board_and_worker_on_wide_and_narrow_terminals() {
+        for width in [54, 120] {
+            let mut app = app();
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            let render = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
+                terminal.draw(|frame| view::draw(frame, app)).unwrap();
+                terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+            };
+            let dashboard = render(&mut terminal, &mut app);
+            assert!(dashboard.contains("COORDINATOR"));
+            assert!(dashboard.contains("Message"));
+            app.page(Page::Board);
+            app.column = app
+                .columns()
+                .iter()
+                .position(|column| *column == TaskStatus::Review)
+                .unwrap();
+            let board = render(&mut terminal, &mut app);
+            assert!(board.contains("TEAM BOARD"));
+            assert!(board.contains("JGT-154"));
+            app.page(Page::Workers);
+            app.worker_detail.result =
+                Some("```json\n{\"decision\":\"approved\",\"findings\":[]}\n```".into());
+            let worker = render(&mut terminal, &mut app);
+            assert!(worker.contains("WORKER / reviewer"));
+            assert!(worker.contains("Review findings"));
+            assert!(worker.contains("approved"));
+            app.page = Page::Settings;
+            app.settings = Some(WorkspaceSettings {
+                agents: TeamAgents::resolve(&Config::default().team, &app.workspace),
+                selected: 1,
+                wip_limit: 2,
+            });
+            let settings = render(&mut terminal, &mut app);
+            assert!(settings.contains("WORKSPACE SETTINGS"));
+            assert!(settings.contains("Independent"));
+            assert!(settings.contains("WIP limit  2"));
+            assert!(settings.contains("spec-builder"));
+        }
+    }
+
+    #[test]
+    fn theme_names_match_desktop_styles() {
+        for theme in ThemeName::ALL {
+            let name = theme.to_possible_value().unwrap();
+            assert_eq!(ThemeName::configured(name.get_name()), theme);
+        }
+    }
+}

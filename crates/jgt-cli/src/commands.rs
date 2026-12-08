@@ -60,7 +60,7 @@ fn time(ms: i64) -> String {
 }
 
 /// Finds a session by id, id prefix, external id prefix or title.
-async fn find(query: &str) -> Result<Session> {
+pub(crate) async fn find(query: &str) -> Result<Session> {
     let all: SessionsResponse = client().get("/v1/sessions?archived=true").await?;
     let q = query.to_lowercase();
     let mut matches: Vec<Session> = all
@@ -90,15 +90,23 @@ async fn find(query: &str) -> Result<Session> {
     }
 }
 
-pub async fn status() -> Result<()> {
+pub async fn status(json: bool) -> Result<()> {
     match client().get::<HealthResponse>("/v1/health").await {
         Ok(h) => {
+            if json {
+                println!("{}", serde_json::to_string(&h)?);
+                return Ok(());
+            }
             println!("hub        running (v{}) on {}", h.version, client().socket().display());
             println!("database   {}", h.db_path);
             println!("sessions   {} ({} connected)", h.sessions, h.connected);
             println!("app        {}", if h.ui_connected { "open" } else { "closed" });
         }
         Err(e) => {
+            if json {
+                println!("{}", serde_json::json!({"ok": false, "error": e.to_string()}));
+                return Ok(());
+            }
             println!("hub        NOT running — {e}");
             println!("           start it with: systemctl --user enable --now jg-team-dev-hub");
         }
@@ -157,7 +165,7 @@ fn print_message(m: &Message) {
 
 pub async fn send(query: &str, text: &str) -> Result<()> {
     let session = find(query).await?;
-    let m: Message = client().post(&format!("/v1/sessions/{}/send", session.id), &SendRequest { text: text.into() }).await?;
+    let m = queue_message(&client(), &session, text).await?;
     let note = match session.status {
         SessionStatus::Disconnected if session.role.is_some() => "",
         SessionStatus::Disconnected => " — the session is disconnected; `jg-team-dev reconnect` delivers it",
@@ -165,12 +173,23 @@ pub async fn send(query: &str, text: &str) -> Result<()> {
         _ => "",
     };
     println!("queued message #{}{note}", m.id);
-    if session.role.is_some() && session.status == SessionStatus::Disconnected {
-        let output = launch::reconnect(&client(), &session, ReconnectMode::Background).await.map_err(anyhow::Error::msg)?;
+    if let Some(output) = wake_disconnected(&client(), &session).await? {
         let who = if session.is_coordinator() { "the Coordinator" } else { "the worker" };
         println!("waking {who}: {output}");
     }
     Ok(())
+}
+
+pub(crate) async fn queue_message(client: &HubClient, session: &Session, text: &str) -> Result<Message> {
+    Ok(client.post(&format!("/v1/sessions/{}/send", session.id), &SendRequest { text: text.into() }).await?)
+}
+
+pub(crate) async fn wake_disconnected(client: &HubClient, session: &Session) -> Result<Option<String>> {
+    if session.role.is_some() && session.status == SessionStatus::Disconnected {
+        return launch::reconnect(client, session, ReconnectMode::Background).await
+            .map(Some).map_err(anyhow::Error::msg);
+    }
+    Ok(None)
 }
 
 pub async fn reconnect(query: &str, terminal: bool) -> Result<()> {
