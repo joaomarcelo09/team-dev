@@ -353,6 +353,12 @@ pub enum Event {
     Question {
         question: Question,
     },
+    Turn {
+        workspace: String,
+        conversation_id: String,
+        turn_id: i64,
+        status: String,
+    },
     /// Ask a running UI to come to the front (e.g. notification clicked).
     Focus {
         session_id: Option<String>,

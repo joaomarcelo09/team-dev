@@ -72,6 +72,7 @@ fn shared_routes(hub: SharedHub) -> Router {
         .route("/v1/workspaces", delete(delete_workspace))
         .route("/v1/sessions/{id}/claim-coordinator", post(claim_coordinator_handler))
         .route("/v1/sessions/{id}/state", post(set_state))
+        .route("/v1/sessions/{id}/native-begin", post(native_begin))
         .route("/v1/sessions/{id}/end", post(end_session))
         .route("/v1/sessions/{id}/messages", get(list_messages).post(agent_message))
         .route("/v1/sessions/{id}/send", post(send))
@@ -271,6 +272,15 @@ async fn set_state(
     Ok(Json(hub.set_state(&id, &req)?))
 }
 
+async fn native_begin(State(hub): State<SharedHub>, Path(id): Path<String>) -> ApiResult<jgt_core::Session> {
+    let session = hub.session(&id)?;
+    if !session.is_coordinator() || !session.status.is_connected() { return Err(denied()); }
+    if !hub.db.begin_native_coordinator_turn(&id)? { return Err(HubError::Conflict("workspace has earlier terminal work".into())); }
+    hub.bump();
+    hub.emit_session(&id);
+    Ok(Json(hub.session(&id)?))
+}
+
 async fn end_session(
     State(hub): State<SharedHub>,
     Path(id): Path<String>,
@@ -303,8 +313,29 @@ async fn list_messages(
 async fn agent_message(
     State(hub): State<SharedHub>,
     Path(id): Path<String>,
+    origin: Option<Extension<SandboxOrigin>>,
     Json(req): Json<AgentMessageRequest>,
 ) -> ApiResult<jgt_core::Message> {
+    if let Some(Extension(origin)) = origin
+        && origin.0.executor_parent.is_some()
+    {
+        let (conversation, turn, session) = hub.db.board::<_, rusqlite::Error>(|b| b.conversation_executor(&origin.0.id))?.ok_or_else(denied)?;
+        if session != id || req.body.trim().is_empty() { return Err(denied()); }
+        let target = hub.db.conversation(&conversation)?.ok_or_else(denied)?;
+        if target.kind == "desktop" {
+            let message = hub.db.desktop_agent_message(&conversation, turn, &id, &req)?.ok_or_else(denied)?;
+            hub.emit_message(&message);
+            hub.emit_session(&id);
+            hub.bump();
+            return Ok(Json(message));
+        }
+        let message = hub.db.terminal_agent_message(&conversation, turn, &id, &req)?.ok_or_else(denied)?;
+        if let (Some(conversation), Some(turn)) = (hub.db.conversation(&conversation)?, hub.db.conversation_turn(&conversation, turn)?) {
+            hub.emit_turn(&conversation, &turn);
+        }
+        hub.bump();
+        return Ok(Json(message));
+    }
     Ok(Json(hub.agent_message(&id, &req)?))
 }
 

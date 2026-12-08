@@ -4,6 +4,36 @@ use jgt_core::{HubClient, api::{Conversation, ConversationHistory, ConversationT
 use std::os::unix::fs::symlink;
 
 #[tokio::test]
+async fn executor_is_bound_to_one_turn_and_parent_launch() {
+    let (hub, data) = token_test_hub("conversation-executor");
+    let project = data.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let project = project.canonicalize().unwrap();
+    hub.config().team.set_team_type_in(&data, &project, TeamType::Independent).unwrap();
+    let token = coordinator_token(&data, &project);
+    let socket = jgt_core::paths::sandbox_socket_path(&data);
+    let server = serve_hub(routes::sandbox_router(hub.clone()), &socket).await;
+    let parent = HubClient::new(socket.clone()).with_token(Some(token.clone()));
+    let session: jgt_core::Session = parent.post("/v1/sessions/register", &register_req("owner", &project, Some("coordinator"), Some(token))).await.unwrap();
+    let open = OpenConversationRequest { workspace: project.to_string_lossy().into_owned(), kind: "terminal".into(), allow_unsandboxed: false };
+    let conversation: Conversation = parent.post(&format!("/v1/sessions/{}/conversations", session.id), &open).await.unwrap();
+    let base = format!("/v1/sessions/{}/conversations/{}", session.id, conversation.id);
+    let first: ConversationTurn = parent.post(&format!("{base}/messages"), &SendRequest { text: "first".into() }).await.unwrap();
+    let second: ConversationTurn = parent.post(&format!("{base}/messages"), &SendRequest { text: "second".into() }).await.unwrap();
+    let _: ConversationTurn = parent.post(&format!("{base}/turns/{}/claim", first.id), &()).await.unwrap();
+    let grant: serde_json::Value = parent.post(&format!("{base}/turns/{}/executor", first.id), &()).await.unwrap();
+    let child = HubClient::new(socket).with_token(Some(grant["token"].as_str().unwrap().to_string()));
+    let _: ConversationTurn = child.post(&format!("{base}/turns/{}/ack", first.id), &()).await.unwrap();
+    assert!(child.post::<_, ConversationTurn>(&format!("{base}/turns/{}/ack", second.id), &()).await.is_err());
+    assert!(child.post::<_, jgt_core::Session>("/v1/sessions/register", &register_req("other", &project, Some("coordinator"), None)).await.is_err());
+    let _: ConversationTurn = parent.post(&format!("{base}/turns/{}/interrupt", first.id), &()).await.unwrap();
+    assert!(child.post::<_, ConversationTurn>(&format!("{base}/turns/{}/ack", first.id), &()).await.is_err());
+    assert_eq!(hub.db.current_coordinator(project.to_str().unwrap()).unwrap().unwrap().id, session.id);
+    server.abort();
+    let _ = std::fs::remove_dir_all(data);
+}
+
+#[tokio::test]
 async fn terminal_aliases_share_history_and_foreign_launches_are_denied() {
     let (hub, data) = token_test_hub("conversation-routing");
     let project = data.join("project");

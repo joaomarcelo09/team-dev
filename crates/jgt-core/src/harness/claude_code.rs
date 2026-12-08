@@ -59,11 +59,18 @@ impl ClaudeCode {
     /// The headless resume of a worker that ran on `harness` (`claude-code`, or `claude-ds`,
     /// which adapts this plan): a worker answers one message, then exits again (it never listens).
     pub(crate) fn resume_on(&self, harness: Harness, s: &Session, prompt: &str, config: &Config) -> Result<LaunchPlan, String> {
+        self.resume_conversation_on(harness, s, &s.external_id, prompt, config)
+    }
+
+    pub fn resume_conversation_on(&self, harness: Harness, s: &Session, conversation: &str, prompt: &str, config: &Config) -> Result<LaunchPlan, String> {
+        if conversation.trim().is_empty() {
+            return Err("conversation id is empty".into());
+        }
         let program = self.find(config)?;
         let cwd = s.cwd.as_deref().map(PathBuf::from).filter(|p| p.is_dir());
         let role = s.role.clone().unwrap_or_default();
         let title = s.title.clone().unwrap_or_else(|| role.clone());
-        let mut args = vec!["-p".to_string(), "--resume".into(), s.external_id.clone(), prompt.to_string()];
+        let mut args = vec!["-p".to_string(), "--resume".into(), conversation.to_string(), prompt.to_string()];
         args.extend(["--output-format".into(), "json".into()]);
         let mut settings = config.team.for_skill(&role, cwd.as_deref().unwrap_or(Path::new(".")));
         if settings.harness != harness {
@@ -180,6 +187,21 @@ impl HarnessAdapter for ClaudeCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversation_resume_uses_its_own_harness_id() {
+        let mut config = Config::default();
+        config.commands.claude = Some("/bin/sh".into());
+        let session: Session = serde_json::from_value(serde_json::json!({
+            "id": "hub-id", "harness": "claude-code", "external_id": "desktop-id",
+            "status": "idle", "role": "coordinator", "listen": false, "mirror": false,
+            "archived": false, "awaiting_reply": false, "created_at": 0,
+            "updated_at": 0, "last_seen_at": 0
+        })).unwrap();
+        let plan = ClaudeCode.resume_conversation_on(Harness::ClaudeCode, &session, "terminal-id", "next", &config).unwrap();
+        assert_eq!(&plan.args[..4], ["-p", "--resume", "terminal-id", "next"]);
+        assert_eq!(session.external_id, "desktop-id");
+    }
 
     #[test]
     fn lists_builtin_models() {

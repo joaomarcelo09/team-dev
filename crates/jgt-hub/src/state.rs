@@ -448,6 +448,32 @@ impl Hub {
         });
     }
 
+    pub(crate) fn emit_turn(&self, conversation: &jgt_core::api::Conversation, turn: &jgt_core::api::ConversationTurn) {
+        self.emit(Event::Turn {
+            workspace: conversation.workspace.clone(),
+            conversation_id: conversation.id.clone(),
+            turn_id: turn.id,
+            status: turn.status.clone(),
+        });
+    }
+
+    fn emit_desktop_turn(&self, session: &str, message: i64) {
+        let id = format!("desktop:{session}");
+        if let (Ok(Some(conversation)), Ok(Some(turn))) = (self.db.conversation(&id), self.db.turn_for_legacy_message(&id, message)) {
+            self.emit_turn(&conversation, &turn);
+        }
+    }
+
+    fn emit_desktop_question_turn(&self, question: &Question) {
+        let id = format!("desktop:{}", question.session_id);
+        if let (Ok(Some(conversation)), Ok(Some(mut turn))) = (self.db.conversation(&id), self.db.turn_for_agent_message(&id, question.message_id)) {
+            if self.db.turn_waiting(&id, turn.id).unwrap_or(false) {
+                turn.status = "waiting_for_approval".into();
+            }
+            self.emit_turn(&conversation, &turn);
+        }
+    }
+
     pub(crate) fn emit_question(&self, question: &Question) {
         self.emit(Event::Question {
             question: question.clone(),
@@ -728,6 +754,24 @@ impl Hub {
         if !session.status.is_connected() {
             return Ok(());
         }
+        if session.is_coordinator() && reason == "process exited" {
+            self.db.interrupt_desktop_turn(&session.id)?;
+            let id = format!("desktop:{}", session.id);
+            if let Some(conversation) = self.db.conversation(&id)? {
+                for turn in self.db.conversation_turns(&id)? {
+                    if turn.status == "interrupted" {
+                        self.emit_turn(&conversation, &turn);
+                    }
+                }
+            }
+            if let Some(conversation) = self.db.terminal_conversation_for_session(&session.id)? {
+                for turn in self.db.conversation_turns(&conversation.id)? {
+                    if turn.status == "interrupted" {
+                        self.emit_turn(&conversation, &turn);
+                    }
+                }
+            }
+        }
         self.db
             .set_status(&session.id, SessionStatus::Disconnected, Some(reason))?;
         for q in self.db.expire_questions(Some(&session.id))? {
@@ -871,6 +915,12 @@ impl Hub {
         )?;
         self.db.touch(id)?;
         self.emit_message(&message);
+        if session.is_coordinator() {
+            let conversation_id = format!("desktop:{id}");
+            if let (Some(conversation), Some(turn)) = (self.db.conversation(&conversation_id)?, self.db.turn_for_agent_message(&conversation_id, message.id)?) {
+                self.emit_turn(&conversation, &turn);
+            }
+        }
         self.emit_session(id);
         notifier::message(self, &session, &message);
         Ok(message)
@@ -897,6 +947,9 @@ impl Hub {
         self.db.mark_read(id)?;
         self.bump();
         self.emit_message(&message);
+        if session.is_coordinator() {
+            self.emit_desktop_turn(id, message.id);
+        }
         self.emit_session(id);
         Ok(message)
     }
@@ -963,6 +1016,9 @@ impl Hub {
             self.db.set_awaiting_reply(id, true)?;
             for m in &queued {
                 self.emit_message(m);
+                if session.is_coordinator() {
+                    self.emit_desktop_turn(id, m.id);
+                }
             }
             self.emit_session(id);
         }
@@ -1227,6 +1283,9 @@ impl Hub {
             expires_at: Some(now + (timeout as i64) * 1000),
         };
         self.db.insert_question(&question)?;
+        if session.is_coordinator() {
+            self.emit_desktop_question_turn(&question);
+        }
         self.db.touch(id)?;
         let message = self.db.message(message.id)?.unwrap_or(message);
         self.emit_message(&message);
@@ -1281,6 +1340,7 @@ impl Hub {
             .ok_or(HubError::NotFound("question"))?;
         self.bump();
         self.emit_question(&question);
+        self.emit_desktop_question_turn(&question);
         self.emit_session(&question.session_id);
         Ok(question)
     }
@@ -1292,6 +1352,7 @@ impl Hub {
         }
         for q in expired {
             self.emit_question(&q);
+            self.emit_desktop_question_turn(&q);
         }
         Ok(())
     }
@@ -1385,10 +1446,14 @@ impl Hub {
     /// the request), the parent must be a Coordinator tagged with it, and every path must stay
     /// inside it. The host then starts the same `worker-run` a host Coordinator would.
     pub fn sandbox_session(&self, launch: &jgt_core::sandbox_token::Launch) -> HubResult<Session> {
-        let session = self
-            .db
-            .board::<_, rusqlite::Error>(|b| b.launch_session(&launch.id))?
-            .ok_or_else(|| HubError::Forbidden("an active registered launch is required".into()))?;
+        let session = if launch.executor_parent.is_some() {
+            let (_, _, id) = self.db.board::<_, rusqlite::Error>(|b| b.conversation_executor(&launch.id))?
+                .ok_or_else(|| HubError::Forbidden("an active executor grant is required".into()))?;
+            self.session(&id)?
+        } else {
+            self.db.board::<_, rusqlite::Error>(|b| b.launch_session(&launch.id))?
+                .ok_or_else(|| HubError::Forbidden("an active registered launch is required".into()))?
+        };
         let project = if launch.host {
             session.cwd.as_deref()
         } else {

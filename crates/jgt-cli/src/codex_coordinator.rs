@@ -22,11 +22,11 @@ use crate::auto_reset;
 use anyhow::{Context, Result, bail};
 use jgt_core::{
     COORDINATOR, Harness, HubClient, Message, Session, SessionStatus,
-    api::{EndRequest, MessagesResponse, PatchSessionRequest, RegisterRequest, SessionsResponse, StateRequest, TasksResponse},
+    api::{Conversation, ConversationMemoryRequest, ConversationTurn, EndRequest, MessagesResponse, OpenConversationRequest, PatchSessionRequest, RegisterRequest, SendRequest, SessionsResponse, StateRequest, TasksResponse},
     client::encode_query,
     config::Config,
     format_for_agent,
-    harness::{Codex, HarnessAdapter, codex::coordinator_turn_args, skill_text},
+    harness::{ClaudeCode, Codex, HarnessAdapter, codex::coordinator_turn_args, skill_text},
     team,
 };
 use std::{
@@ -152,7 +152,98 @@ struct Supervisor {
     external_id: String,
 }
 
+pub(crate) async fn dispatch_claude_terminal(client: &HubClient, session: &Session) -> Result<bool> {
+    let config = if jgt_core::sandbox_token::is_present() { client.get("/v1/config").await? } else { Config::load() };
+    let folder = session.cwd.as_deref().map(PathBuf::from).context("Coordinator workspace is unavailable")?;
+    let program = ClaudeCode.find(&config).map_err(anyhow::Error::msg)?;
+    let sup = Supervisor { client: client.clone(), config, folder, program, exe: jgt_core::launch::cli_exe().map_err(anyhow::Error::msg)?, external_id: session.external_id.clone() };
+    sup.terminal_turn(session, &team::files_dir()).await
+}
+
+pub(crate) async fn run_workspace_scheduler(id: &str) -> Result<()> {
+    let client = HubClient::default();
+    loop {
+        let session: Session = client.get(&format!("/v1/sessions/{id}")).await?;
+        if !session.is_coordinator() || !session.status.is_connected() { return Ok(()); }
+        if matches!(session.status, SessionStatus::Listening | SessionStatus::Idle) {
+            dispatch_claude_terminal(&client, &session).await?;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 impl Supervisor {
+    async fn terminal_turn(&self, session: &Session, files: &Path) -> Result<bool> {
+        let next: Option<ConversationTurn> = self.client.get(&format!("/v1/sessions/{}/conversations/next", session.id)).await?;
+        let Some(turn) = next else { return Ok(false) };
+        if turn.conversation_id == format!("desktop:{}", session.id) { return Ok(false); }
+        let base = format!("/v1/sessions/{}/conversations/{}", session.id, turn.conversation_id);
+        let turn_path = format!("{base}/turns/{}", turn.id);
+        let claimed: Result<ConversationTurn, _> = self.client.post(&format!("{turn_path}/claim"), &()).await;
+        match claimed {
+            Ok(_) => {}
+            Err(jgt_core::ClientError::Status { status, .. }) if status.as_u16() == 409 => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        let result = self.execute_terminal(session, files, &turn, &base, &turn_path).await;
+        if result.is_err() {
+            let _: Result<ConversationTurn, _> = self.client.post(&format!("{turn_path}/interrupt"), &()).await;
+        }
+        result.map(|_| true)
+    }
+
+    async fn execute_terminal(&self, session: &Session, files: &Path, turn: &ConversationTurn, base: &str, turn_path: &str) -> Result<()> {
+        let conversation: Conversation = self.client.post(&format!("/v1/sessions/{}/conversations", session.id), &OpenConversationRequest {
+            workspace: self.folder.to_string_lossy().into_owned(), kind: "terminal".into(), allow_unsandboxed: true,
+        }).await?;
+        if conversation.id != turn.conversation_id { bail!("terminal conversation changed"); }
+        let input: SendRequest = self.client.get(&format!("{turn_path}/input")).await?;
+        let input = input.text;
+        let grant: serde_json::Value = self.client.post(&format!("{turn_path}/executor"), &()).await?;
+        let credential = grant.get("token").and_then(serde_json::Value::as_str).context("executor credential is unavailable")?;
+        let prompt = if conversation.harness_thread.is_some() { input } else { format!("{}\n\n---\n\n{}", first_prompt(files, &self.exe, None)?, input) };
+        let outcome = if session.harness == Harness::ClaudeCode {
+            self.claude_terminal_turn(session, turn, base, conversation.harness_thread.as_deref(), &prompt, credential).await?
+        } else {
+            self.turn_for(&turn.conversation_id, conversation.harness_thread.as_deref(), &prompt, Some(credential)).await?
+        };
+        if let Some(thread) = outcome.conversation {
+            let _: Conversation = self.client.post(&format!("{base}/memory"), &ConversationMemoryRequest { harness_thread: Some(thread) }).await?;
+        }
+        let endpoint = if outcome.ok { "reply" } else { "failure" };
+        let text = if outcome.text.trim().is_empty() { "The Coordinator returned no message.".to_string() } else { outcome.text };
+        let _: ConversationTurn = self.client.post(&format!("{turn_path}/{endpoint}"), &SendRequest { text }).await?;
+        Ok(())
+    }
+
+    async fn claude_terminal_turn(&self, session: &Session, turn: &ConversationTurn, base: &str, thread: Option<&str>, prompt: &str, credential: &str) -> Result<jgt_core::harness::Outcome> {
+        let fresh = thread.is_none();
+        let thread = match thread { Some(thread) => thread.to_string(), None => crate::workers::new_uuid()? };
+        if fresh {
+            let _: Conversation = self.client.post(&format!("{base}/memory"), &ConversationMemoryRequest { harness_thread: Some(thread.clone()) }).await?;
+        }
+        let mut args = vec!["-p".to_string(), prompt.to_string()];
+        args.extend([if fresh { "--session-id" } else { "--resume" }.into(), thread]);
+        args.extend(["--output-format".into(), "json".into()]);
+        args.extend(team::coordinator_args(&team::files_dir(), &self.folder, &self.config));
+        let output = tokio::process::Command::new(&self.program)
+            .args(args)
+            .current_dir(&self.folder)
+            .env(team::ROLE_ENV, COORDINATOR)
+            .env(team::HARNESS_ENV, Harness::ClaudeCode.as_str())
+            .env(team::SESSION_ENV, &session.external_id)
+            .env(jgt_core::sandbox_token::EXECUTOR_ENV, credential)
+            .env("JGT_EXECUTOR_SESSION", &session.id)
+            .env("JGT_EXECUTOR_CONVERSATION", &turn.conversation_id)
+            .env("JGT_EXECUTOR_TURN", turn.id.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .output().await.context("starting Claude Code")?;
+        Ok(ClaudeCode.parse_result(&String::from_utf8_lossy(&output.stdout), &String::from_utf8_lossy(&output.stderr), output.status.success()))
+    }
+
     async fn register(&self, source: &str) -> Result<Session> {
         let name = self.folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "project".into());
         let req = RegisterRequest {
@@ -187,19 +278,24 @@ impl Supervisor {
         let secs = self.config.timeouts.listen_secs.clamp(10, 3500);
         let deadline = std::time::Instant::now() + Duration::from_secs(secs);
         loop {
+            if self.terminal_turn(session, &team::files_dir()).await? {
+                continue;
+            }
             let left = deadline.saturating_duration_since(std::time::Instant::now()).as_secs();
             if left < 5 {
                 return Ok(vec![]);
             }
+            let wait = left.min(5);
             match self
                 .client
                 .get_long::<MessagesResponse>(
-                    &format!("/v1/sessions/{}/wait?timeout={left}", session.id),
-                    Duration::from_secs(left + 30),
+                    &format!("/v1/sessions/{}/wait?timeout={wait}", session.id),
+                    Duration::from_secs(wait + 30),
                 )
                 .await
             {
-                Ok(r) => return Ok(r.messages),
+                Ok(r) if !r.messages.is_empty() => return Ok(r.messages),
+                Ok(_) => continue,
                 Err(e @ jgt_core::ClientError::Status { .. }) => return Err(e.into()),
                 Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
             }
@@ -208,6 +304,10 @@ impl Supervisor {
 
     /// One Codex turn on `thread` (or a new thread). Returns the outcome; the thread id is saved.
     async fn turn(&self, thread: Option<&str>, prompt: &str) -> Result<jgt_core::harness::Outcome> {
+        self.turn_for(&self.external_id, thread, prompt, None).await
+    }
+
+    async fn turn_for(&self, conversation: &str, thread: Option<&str>, prompt: &str, credential: Option<&str>) -> Result<jgt_core::harness::Outcome> {
         let mut settings = self.config.team.for_skill(COORDINATOR, &self.folder);
         settings.effort = jgt_core::harness::codex::model_effort(&self.program, &settings.model, &settings.effort);
         let args = coordinator_turn_args(&self.exe, &settings, &self.external_id, thread, prompt);
@@ -221,6 +321,9 @@ impl Supervisor {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if let Some(credential) = credential {
+            cmd.env(jgt_core::sandbox_token::EXECUTOR_ENV, credential);
+        }
         if let Some(dir) = self.program.parent() {
             let path = std::env::var_os("PATH").unwrap_or_default();
             let joined = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&path)));
@@ -239,7 +342,7 @@ impl Supervisor {
         if let Some(id) = outcome.conversation.as_deref()
             && thread != Some(id)
         {
-            write_thread(&self.folder, &self.external_id, id)?;
+            write_thread(&self.folder, conversation, id)?;
         }
         Ok(outcome)
     }
@@ -339,7 +442,17 @@ pub async fn run(args: CodexCoordinatorArgs) -> Result<()> {
     let mut prompt = if fresh {
         first_prompt(&files, &sup.exe, args.prompt.as_deref())?
     } else {
-        let messages = sup.take(&session).await?;
+        let mut messages = sup.take(&session).await?;
+        if messages.is_empty() && sup.terminal_turn(&session, &files).await? {
+            messages = sup.take(&session).await?;
+            if messages.is_empty() && session.listen {
+                messages = sup.listen(&session).await?;
+            }
+            if messages.is_empty() {
+                if session.listen { sup.sleep(&session).await?; }
+                return Ok(());
+            }
+        }
         let wake = wake_prompt(args.prompt.as_deref(), &messages);
         let pending = sup.config.team.for_skill(COORDINATOR, &sup.folder).reset_window
             .filter(|limit| *limit > 0)
@@ -393,6 +506,9 @@ pub async fn run(args: CodexCoordinatorArgs) -> Result<()> {
         if messages.is_empty() && session.listen {
             messages = sup.listen(&session).await?;
         }
+        if messages.is_empty() && !session.listen {
+            while sup.terminal_turn(&session, &files).await? {}
+        }
         if messages.is_empty() {
             if session.listen {
                 sup.sleep(&session).await?;
@@ -413,6 +529,16 @@ pub async fn run(args: CodexCoordinatorArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversation_threads_are_persisted_independently() {
+        let root = std::env::temp_dir().join(format!("jgt-codex-conversations-{}", std::process::id()));
+        write_thread(&root, "desktop", "desktop-thread").unwrap();
+        write_thread(&root, "terminal", "terminal-thread").unwrap();
+        assert_eq!(read_thread(&root, "desktop").as_deref(), Some("desktop-thread"));
+        assert_eq!(read_thread(&root, "terminal").as_deref(), Some("terminal-thread"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn the_first_prompt_carries_the_skill_its_files_and_the_handover() {

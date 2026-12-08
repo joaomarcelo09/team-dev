@@ -13,7 +13,7 @@ use jgt_core::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{path::Path, sync::Mutex};
 
-pub(crate) const SCHEMA_VERSION: i64 = 28;
+pub(crate) const SCHEMA_VERSION: i64 = 31;
 
 const PIPELINE_ROUNDS_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS task_pipeline_rounds (
@@ -278,6 +278,9 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (26, conversations::SCHEMA),
     (27, conversations::LEGACY_ASSOCIATIONS),
     (28, conversations::INITIAL_TURN_ASSOCIATIONS),
+    (29, "ALTER TABLE conversation_turns ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0;"),
+    (30, conversations::INTERRUPTION_TRIGGER),
+    (31, launches::EXECUTOR_SCHEMA),
 ];
 
 /// Columns selected for a `Session`, including the computed counters.
@@ -540,6 +543,9 @@ impl Db {
             conn.execute_batch(conversations::SCHEMA)?;
             conn.execute_batch(conversations::LEGACY_ASSOCIATIONS)?;
             conn.execute_batch(conversations::INITIAL_TURN_ASSOCIATIONS)?;
+            conn.execute_batch("ALTER TABLE conversation_turns ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0;")?;
+            conn.execute_batch(conversations::INTERRUPTION_TRIGGER)?;
+            conn.execute_batch(launches::EXECUTOR_SCHEMA)?;
             ensure_task_display_metadata(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         } else if version < SCHEMA_VERSION {
@@ -553,6 +559,11 @@ impl Db {
                     tx.pragma_update(None, "user_version", to)?;
                     tx.commit()?;
                     continue;
+                } else if *to == 29 {
+                    let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversation_turns') WHERE name = 'interrupted')", [], |row| row.get(0))?;
+                    if !exists {
+                        conn.execute_batch(sql)?;
+                    }
                 } else if *to == 23 {
                     let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_pipeline_rounds') WHERE name = 'active')", [], |row| row.get(0))?;
                     if !exists {
@@ -1164,7 +1175,9 @@ impl Db {
                 let mut stmt = tx.prepare(
                     "SELECT m.id FROM messages m WHERE m.session_id = ?1 AND m.direction = 'to_agent'
                      AND m.delivery = 'queued' AND (
-                       NOT EXISTS (SELECT 1 FROM conversations d JOIN conversations terminal ON terminal.workspace=d.workspace AND terminal.kind='terminal' WHERE d.session_id=?1 AND d.kind='desktop')
+                       NOT EXISTS (SELECT 1 FROM conversations d WHERE d.session_id=?1 AND d.kind='desktop')
+                       OR (CASE WHEN json_valid(m.meta) THEN json_type(m.meta, '$.relay_from') IS NOT NULL ELSE 0 END AND EXISTS
+                         (SELECT 1 FROM conversation_turns active WHERE active.conversation_id='desktop:' || ?1 AND active.status='running' AND active.interrupted=0))
                        OR EXISTS (SELECT 1 FROM conversation_turns t JOIN conversations d ON d.id=t.conversation_id
                          WHERE t.legacy_message_id=m.id AND t.status='queued'
                          AND NOT EXISTS (SELECT 1 FROM conversation_turns other JOIN conversations c ON c.id=other.conversation_id
@@ -1174,6 +1187,17 @@ impl Db {
                     .collect::<rusqlite::Result<Vec<i64>>>()?
             };
             for id in &ids {
+                tx.execute(
+                    "INSERT OR IGNORE INTO conversation_legacy_messages (message_id,turn_id)
+                     SELECT m.id, active.id FROM messages m JOIN conversation_turns active ON active.conversation_id='desktop:' || m.session_id AND active.status='running' AND active.interrupted=0
+                     WHERE m.id=?1 AND CASE WHEN json_valid(m.meta) THEN json_type(m.meta, '$.relay_from') IS NOT NULL ELSE 0 END ORDER BY active.id LIMIT 1",
+                    [id],
+                )?;
+                tx.execute(
+                    "DELETE FROM conversation_turns WHERE legacy_message_id=?1 AND status='queued'
+                     AND EXISTS (SELECT 1 FROM conversation_legacy_messages WHERE message_id=?1)",
+                    [id],
+                )?;
                 tx.execute(
                     "UPDATE messages SET delivery = 'delivered', delivered_at = ?2 WHERE id = ?1",
                     params![id, now],

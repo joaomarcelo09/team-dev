@@ -15,9 +15,22 @@ pub const ENV: &str = "JGT_SANDBOX_TOKEN";
 /// Coordinator credential on the host listener. It never selects the sandbox socket.
 pub const HOST_ENV: &str = "JGT_HOST_COORDINATOR";
 pub const RESUME_ENV: &str = "JGT_RESUME_EXTERNAL";
+pub const EXECUTOR_ENV: &str = "JGT_EXECUTOR_CREDENTIAL";
 
 pub fn coordinator_credential() -> Option<String> {
-    from_env().or_else(|| std::env::var(HOST_ENV).ok())
+    match executor_credential(std::env::var(EXECUTOR_ENV)) {
+        Ok(Some(token)) => Some(token),
+        Ok(None) => from_env().or_else(|| std::env::var(HOST_ENV).ok()),
+        Err(()) => None,
+    }
+}
+
+fn executor_credential(value: Result<String, std::env::VarError>) -> Result<Option<String>, ()> {
+    match value {
+        Ok(token) if valid_token(&token) => Ok(Some(token)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        _ => Err(()),
+    }
 }
 
 /// Private handoff from the hub to the host worker runner. Never passed into the sandbox.
@@ -78,6 +91,8 @@ pub struct Launch {
     pub resume: bool,
     pub host: bool,
     pub harness: Option<crate::Harness>,
+    #[serde(default)]
+    pub executor_parent: Option<String>,
 }
 
 pub fn issue_launch(
@@ -106,6 +121,7 @@ pub fn issue_launch_for_harness(
         resume,
         host: false,
         harness: (role == Some(crate::COORDINATOR)).then_some(harness),
+        executor_parent: None,
     };
     store_launch(data_dir, launch)
 }
@@ -127,8 +143,20 @@ pub fn issue_host_coordinator(
         resume: resume.is_some(),
         host: true,
         harness: Some(harness),
+        executor_parent: None,
     };
     Ok(store_launch(data_dir, launch)?.0)
+}
+
+pub fn issue_conversation_executor(data_dir: &Path, parent: &Launch, external_id: &str) -> Result<(String, Launch), String> {
+    if parent.role.as_deref() != Some(crate::COORDINATOR) || parent.executor_parent.is_some() || external_id.is_empty() {
+        return Err("executor requires a coordinator launch".into());
+    }
+    let mut launch = parent.clone();
+    launch.id = random_token()?;
+    launch.external_id = Some(external_id.to_owned());
+    launch.executor_parent = Some(parent.id.clone());
+    store_launch(data_dir, launch)
 }
 
 /// The trusted runner has selected the actual harness. Consume its private handoff before
@@ -294,6 +322,25 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn malformed_executor_credential_never_falls_back() {
+        assert!(executor_credential(Ok("invalid".into())).is_err());
+        assert_eq!(executor_credential(Err(std::env::VarError::NotPresent)).unwrap(), None);
+        let placeholder = "a".repeat(64);
+        assert_eq!(executor_credential(Ok(placeholder.clone())).unwrap(), Some(placeholder));
+    }
+
+    #[test]
+    fn executor_launch_is_bound_to_its_parent() {
+        let temp = TempDir::new();
+        let (_, parent) = issue_launch_for_harness(&temp.0, &temp.0, Some(crate::COORDINATOR), None, Some("coordinator"), true, crate::Harness::Codex).unwrap();
+        let (_, executor) = issue_conversation_executor(&temp.0, &parent, "coordinator").unwrap();
+        assert_eq!(executor.executor_parent.as_deref(), Some(parent.id.as_str()));
+        assert_eq!(executor.project, parent.project);
+        assert_eq!(executor.harness, parent.harness);
+        assert!(issue_conversation_executor(&temp.0, &executor, "coordinator").is_err());
     }
 
     #[test]

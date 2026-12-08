@@ -59,6 +59,8 @@ enum Command {
     /// Runs a Coordinator on Codex, one turn at a time (started by `start` and reconnect).
     #[command(hide = true)]
     CodexCoordinator(codex_coordinator::CodexCoordinatorArgs),
+    #[command(hide = true)]
+    WorkspaceScheduler { session: String },
     /// Legacy token storage; Git workers use the host's gh or glab login.
     GitToken {
         /// Registered team project; defaults to the current directory.
@@ -176,6 +178,7 @@ async fn main() {
         Command::Workers { parent } => workers::list(parent).await,
         Command::WorkerRun(args) => workers::run(args).await,
         Command::CodexCoordinator(args) => codex_coordinator::run(args).await,
+        Command::WorkspaceScheduler { session } => codex_coordinator::run_workspace_scheduler(&session).await,
         Command::GitToken { project } => scoped_git::install(project),
         Command::ScopedGitRun { host, repository, provider, command } => scoped_git::run(host, repository, provider, command),
         Command::Snapshot(args) => snapshot::run(args).await,

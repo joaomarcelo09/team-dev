@@ -76,6 +76,7 @@ const MCP_FORWARDED_ENV: &[&str] = &[
     crate::sandbox_token::ENV,
     crate::sandbox_token::HOST_ENV,
     crate::sandbox_token::MOUNT_ENV,
+    crate::sandbox_token::EXECUTOR_ENV,
     crate::team::ROLE_ENV,
     crate::team::PARENT_ENV,
     crate::team::TASK_ENV,

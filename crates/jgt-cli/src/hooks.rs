@@ -70,16 +70,36 @@ arrives while you wait between turns is shown twice (as Stop hook feedback and a
 message, not an error.";
 
 pub async fn run(event: HookEvent, role: Option<String>) -> anyhow::Result<()> {
+    let executor = std::env::var_os(jgt_core::sandbox_token::EXECUTOR_ENV).is_some();
+    if executor && !matches!(event, HookEvent::PermissionRequest | HookEvent::PostToolUse) {
+        return Ok(());
+    }
     let mut raw = String::new();
     std::io::stdin().read_to_string(&mut raw)?;
     let input: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     let hook = Hook { client: HubClient::default().with_timeout(Duration::from_secs(3)), input, role };
-    match hook.handle(event).await {
+    let result = if executor {
+        match event {
+            HookEvent::PermissionRequest => hook.executor_permission().await,
+            HookEvent::PostToolUse => hook.executor_activity().await,
+            _ => Ok(None),
+        }
+    } else { hook.handle(event).await };
+    match result {
         Ok(Some(output)) => println!("{output}"),
         Ok(None) => {}
-        Err(e) => eprintln!("jg-team-dev: {e}"),
+        Err(e) => {
+            if block_on_hook_error(event, hook.resolve_role().as_deref(), executor) {
+                println!("{}", json!({ "decision": "block", "reason": "The workspace scheduler is unavailable. Try again when the Coordinator reconnects." }));
+            }
+            eprintln!("jg-team-dev: {e}");
+        }
     }
     Ok(())
+}
+
+fn block_on_hook_error(event: HookEvent, role: Option<&str>, executor: bool) -> bool {
+    !executor && matches!(event, HookEvent::UserPromptSubmit) && role == Some(jgt_core::COORDINATOR)
 }
 
 struct Hook {
@@ -89,6 +109,50 @@ struct Hook {
 }
 
 impl Hook {
+    async fn executor_activity(&self) -> anyhow::Result<Option<Value>> {
+        let session = std::env::var("JGT_EXECUTOR_SESSION")?;
+        let tool = self.str("tool_name").unwrap_or("tool");
+        let _: Message = self.client.post(&format!("/v1/sessions/{session}/messages"), &jgt_core::api::AgentMessageRequest {
+            kind: MessageKind::Event,
+            body: format!("Used {tool}"),
+            meta: Value::Null,
+        }).await?;
+        Ok(None)
+    }
+
+    async fn executor_permission(&self) -> anyhow::Result<Option<Value>> {
+        let config = if jgt_core::sandbox_token::is_present() { self.client.get("/v1/config").await? } else { Config::load() };
+        if config.permissions.route == "never" { return Ok(None); }
+        let session = std::env::var("JGT_EXECUTOR_SESSION")?;
+        let conversation = std::env::var("JGT_EXECUTOR_CONVERSATION")?;
+        let turn: i64 = std::env::var("JGT_EXECUTOR_TURN")?.parse()?;
+        let base = format!("/v1/sessions/{session}/conversations/{conversation}/turns/{turn}/questions");
+        let tool = self.str("tool_name").unwrap_or("a tool");
+        let input = self.input.get("tool_input").cloned().unwrap_or(Value::Null);
+        let timeout = config.timeouts.permission_secs.max(10);
+        let question: jgt_core::Question = self.client.post(&base, &QuestionRequest {
+            kind: MessageKind::Permission,
+            prompt: describe_tool(tool, &input),
+            options: vec!["Allow".into(), "Deny".into()],
+            meta: json!({ "tool": tool, "input": input }),
+            timeout_secs: Some(timeout),
+        }).await?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(timeout);
+        loop {
+            let question: jgt_core::Question = self.client.get(&format!("{base}/{}", question.id)).await?;
+            if question.status == QuestionStatus::Answered {
+                let decision = match question.answer.as_deref() {
+                    Some("Allow") => json!({ "behavior": "allow" }),
+                    Some(answer) => json!({ "behavior": "deny", "message": answer }),
+                    None => return Ok(None),
+                };
+                return Ok(Some(json!({ "hookSpecificOutput": { "hookEventName": "PermissionRequest", "decision": decision } })));
+            }
+            if question.status != QuestionStatus::Pending || std::time::Instant::now() >= deadline { return Ok(None); }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
     fn str(&self, key: &str) -> Option<&str> {
         self.input.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
     }
@@ -172,6 +236,14 @@ impl Hook {
                     }
                     Err(error) => return Err(error),
                 };
+                if session.is_coordinator() {
+                    std::process::Command::new(std::env::current_exe()?)
+                        .args(["workspace-scheduler", &session.id])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()?;
+                }
                 let mut note = CONNECTED_NOTE.to_string();
                 if session.is_coordinator()
                     && let Ok(exe) = std::env::current_exe()
@@ -191,7 +263,18 @@ impl Hook {
             }
             HookEvent::UserPromptSubmit => {
                 let session = self.session().await?;
-                self.set_state(&session, SessionStatus::Active, None).await?;
+                if session.is_coordinator() {
+                    loop {
+                        let result: Result<Session, _> = self.client.post(&format!("/v1/sessions/{}/native-begin", session.id), &()).await;
+                        match result {
+                            Ok(_) => break,
+                            Err(jgt_core::ClientError::Status { status, .. }) if status.as_u16() == 409 => tokio::time::sleep(Duration::from_secs(1)).await,
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                } else {
+                    self.set_state(&session, SessionStatus::Active, None).await?;
+                }
                 let messages = self.take(&session).await?;
                 Ok((!messages.is_empty()).then(|| {
                     json!({ "hookSpecificOutput": {
@@ -288,18 +371,20 @@ impl Hook {
                 if left < 5 {
                     break;
                 }
+                let wait = left.min(5);
                 match self
                     .client
                     .get_long::<MessagesResponse>(
-                        &format!("/v1/sessions/{}/wait?timeout={left}", session.id),
-                        Duration::from_secs(left + 30),
+                        &format!("/v1/sessions/{}/wait?timeout={wait}", session.id),
+                        Duration::from_secs(wait + 30),
                     )
                     .await
                 {
-                    Ok(r) => {
+                    Ok(r) if !r.messages.is_empty() => {
                         messages = r.messages;
                         break;
                     }
+                    Ok(_) => continue,
                     Err(e @ jgt_core::client::ClientError::Status { .. }) => return Err(e.into()),
                     Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
                 }
@@ -481,6 +566,14 @@ pub fn describe_tool(tool: &str, input: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coordinator_prompt_fails_closed_when_scheduler_errors() {
+        assert!(block_on_hook_error(HookEvent::UserPromptSubmit, Some("coordinator"), false));
+        assert!(!block_on_hook_error(HookEvent::UserPromptSubmit, Some("coder"), false));
+        assert!(!block_on_hook_error(HookEvent::UserPromptSubmit, Some("coordinator"), true));
+        assert!(!block_on_hook_error(HookEvent::Stop, Some("coordinator"), false));
+    }
 
     #[test]
     fn hook_resolves_role_from_arg_first_then_env() {
