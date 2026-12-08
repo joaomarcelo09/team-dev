@@ -512,6 +512,7 @@ impl Hub {
     }
 
     pub(crate) fn emit_question(&self, question: &Question) {
+        if self.db.message(question.message_id).ok().flatten().is_some_and(|message| message.meta["worker_question"] == true) { return; }
         self.emit(Event::Question {
             question: question.clone(),
         });
@@ -833,8 +834,12 @@ impl Hub {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&session.id);
-        for m in self.db.fail_queued(&session.id)? {
-            self.emit_message(&m);
+        if session.is_coordinator() && reason.starts_with(RETIRED) {
+            self.db.reset_turns(&session.id)?;
+        } else {
+            for m in self.db.fail_queued(&session.id)? {
+                self.emit_message(&m);
+            }
         }
         for q in self.db.expire_questions(Some(&session.id))? {
             self.emit_question(&q);
@@ -994,6 +999,17 @@ impl Hub {
         Ok(message)
     }
 
+    pub(crate) fn worker_can_relay(&self, worker: &Session, target: &str) -> HubResult<bool> {
+        let Some(parent_id) = worker.parent_id.as_deref() else { return Ok(false); };
+        if parent_id == target { return Ok(true); }
+        let parent = self.session(parent_id)?;
+        let replacement = self.session(target)?;
+        let Some(workspace) = parent.sandbox_project.as_deref().or(parent.cwd.as_deref()) else { return Ok(false); };
+        Ok(parent.is_retired() && replacement.is_coordinator()
+            && replacement.sandbox_project.as_deref().or(replacement.cwd.as_deref()) == Some(workspace)
+            && self.db.current_coordinator(workspace)?.is_some_and(|s| s.id == target))
+    }
+
     /// Queues a message from one agent to another (a worker's result for its Coordinator).
     /// It reaches the agent like the user's own messages, but does not mark the chat read.
     pub fn relay(&self, id: &str, req: &RelayRequest) -> HubResult<Message> {
@@ -1007,6 +1023,28 @@ impl Hub {
             return Err(HubError::BadRequest("message is empty".into()));
         }
         let meta = serde_json::json!({ "relay_from": req.from_session });
+        if let Some(sender) = req.from_session.as_deref()
+            && self.db.session(sender)?.is_none()
+        {
+            let routed = self.db.board::<_, rusqlite::Error>(|b| {
+                crate::db::insert_worker_conversation_message(b.c, sender, id, &req.text, &meta)
+            })?;
+            if let Some((message, conversation, turn)) = routed {
+                self.emit_turn(&conversation, &turn);
+                self.bump();
+                return Ok(message);
+            }
+        }
+        if let Some(worker) = req.from_session.as_deref().and_then(|id| self.db.session(id).ok().flatten())
+            && self.worker_can_relay(&worker, id)?
+            && let Some((message, conversation, turn)) = self.db.board::<_, rusqlite::Error>(|b| {
+                crate::db::insert_worker_conversation_message(b.c, &worker.external_id, id, &req.text, &meta)
+            })?
+        {
+            self.emit_turn(&conversation, &turn);
+            self.bump();
+            return Ok(message);
+        }
         let message = self.db.insert_message(
             id,
             Direction::ToAgent,
@@ -1103,6 +1141,22 @@ impl Hub {
         unacked: bool,
         launch: Option<&jgt_core::sandbox_token::Launch>,
     ) -> HubResult<Vec<Message>> {
+        if let Some(launch) = launch
+            && launch.executor_parent.is_some()
+        {
+            let (conversation, turn, owner) = self.db.board::<_, rusqlite::Error>(|b| b.conversation_executor(&launch.id))?.ok_or_else(|| HubError::Forbidden("executor turn is no longer active".into()))?;
+            if owner != id { return Err(HubError::Forbidden("executor belongs to another coordinator".into())); }
+            if conversation != format!("desktop:{id}") {
+                let messages = self.wait_for(timeout, || {
+                    if self.db.board::<_, rusqlite::Error>(|b| b.conversation_executor(&launch.id))?.is_none() {
+                        return Err(HubError::Forbidden("executor turn is no longer active".into()));
+                    }
+                    let messages = self.db.take_terminal_worker_messages(&conversation, turn)?;
+                    Ok((!messages.is_empty()).then_some(messages))
+                }).await?;
+                return Ok(messages.unwrap_or_default());
+            }
+        }
         let session = self.session(id)?;
         if session.status == SessionStatus::Ended {
             return Err(HubError::Gone("session has ended".into()));
@@ -1194,19 +1248,19 @@ impl Hub {
             return Err(HubError::BadRequest("a live worker and a nonempty question are required".into()));
         }
         let parent_id = worker.parent_id.as_deref().ok_or_else(|| HubError::Forbidden("worker has no coordinator".into()))?;
-        let parent = self.session(parent_id)?;
-        let workspace = parent.cwd.as_deref().map(jgt_core::team::project_folder).ok_or_else(|| HubError::Forbidden("coordinator has no workspace".into()))?;
+        let original = self.session(parent_id)?;
+        let workspace = original.cwd.as_deref().map(jgt_core::team::project_folder).ok_or_else(|| HubError::Forbidden("coordinator has no workspace".into()))?;
+        let parent = self.db.current_coordinator(workspace)?.ok_or_else(|| HubError::Forbidden("coordinator is unavailable".into()))?;
         if !parent.is_coordinator() || !parent.status.accepts_messages()
-            || self.db.current_coordinator(workspace)?.is_none_or(|s| s.id != parent.id)
+            || !self.worker_can_relay(worker, &parent.id)?
             || self.config().team.team_type_in(&self.data_dir, Path::new(workspace)) != jgt_core::config::TeamType::Independent
         { return Err(HubError::Forbidden("worker needs its current independent-team coordinator".into())); }
         let task = self.task(&req.task, Some(workspace))?;
         let now = now_ms();
         let timeout = req.timeout_secs.unwrap_or(900).clamp(10, 3600);
         let question_id = ulid::Ulid::generate().to_string();
-        let metadata = serde_json::json!({"worker_question": true, "task_id": task.id, "coordinator_id": parent.id});
         let body = format!("[jg-team-dev] Worker {} asks about {} (question {}):\n{}\nAnswer using worker_answer with this question ID.", jgt_core::short_id(&worker.external_id), task.key, question_id, req.question.trim());
-        let (worker_message, coordinator_message, event) = self.db.board(|b| {
+        let (coordinator_message, routed, event) = self.db.board(|b| {
             let current = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
             if current.archived || current.status == jgt_core::TaskStatus::Done || current.workspace != task.workspace {
                 return Err(HubError::Forbidden("task is no longer active".into()));
@@ -1216,16 +1270,23 @@ impl Hub {
                     && e.meta["worker"].as_str() == Some(&worker.external_id)
             ).is_some_and(|e| e.kind == jgt_core::TaskEventKind::WorkerStarted);
             if !started { return Err(HubError::Forbidden("worker is not recorded on this task".into())); }
+            let origin = crate::db::conversations::worker_conversation_origin(b.c, &worker.external_id, &parent.id)?;
+            let metadata = serde_json::json!({"worker_question": true, "task_id": task.id, "coordinator_id": parent.id, "conversation_id": origin.as_ref().map(|c| &c.id)});
             b.c.execute("INSERT INTO messages (session_id,direction,kind,body,meta,delivery,created_at,delivered_at) VALUES (?1,'from_agent','text',?2,?3,'delivered',?4,?4)", rusqlite::params![worker.id, req.question.trim(), metadata.to_string(), now])?;
             let message_id = b.c.last_insert_rowid();
             b.c.execute("INSERT INTO questions (id,session_id,message_id,kind,prompt,options,answer,status,created_at,answered_at,expires_at) VALUES (?1,?2,?3,'question',?4,'[]',NULL,'pending',?5,NULL,?6)", rusqlite::params![question_id, worker.id, message_id, req.question.trim(), now, now + (timeout as i64)*1000])?;
-            b.c.execute("INSERT INTO messages (session_id,direction,kind,body,meta,delivery,created_at) VALUES (?1,'to_agent','text',?2,?3,'queued',?4)", rusqlite::params![parent.id, body, serde_json::json!({"relay_from":worker.id,"worker_question":question_id}).to_string(), now])?;
-            let relay_id = b.c.last_insert_rowid();
-            let event = b.insert_event(&task.id, jgt_core::TaskEventKind::Question, &jgt_core::Actor::Worker { session: worker.id.clone() }, req.question.trim(), &serde_json::json!({"question_id":question_id}))?;
-            Ok::<_, HubError>((message_id, relay_id, event))
+            let relay_meta = serde_json::json!({"relay_from":worker.id,"worker_question":question_id});
+            let routed = crate::db::insert_worker_conversation_message(b.c, &worker.external_id, &parent.id, &body, &relay_meta)?;
+            let relay_id = if routed.is_none() {
+                b.c.execute("INSERT INTO messages (session_id,direction,kind,body,meta,delivery,created_at) VALUES (?1,'to_agent','text',?2,?3,'queued',?4)", rusqlite::params![parent.id, body, relay_meta.to_string(), now])?;
+                Some(b.c.last_insert_rowid())
+            } else { None };
+            let event = b.insert_event(&task.id, jgt_core::TaskEventKind::Question, &jgt_core::Actor::Worker { session: worker.id.clone() }, "Worker asked a question", &serde_json::json!({"question_id":question_id}))?;
+            Ok::<_, HubError>((relay_id, routed, event))
         })?;
         self.bump();
-        for id in [worker_message, coordinator_message] { if let Some(message) = self.db.message(id)? { self.emit_message(&message); } }
+        if let Some(id) = coordinator_message { if let Some(message) = self.db.message(id)? { self.emit_message(&message); } }
+        if let Some((_, conversation, turn)) = routed { self.emit_turn(&conversation, &turn); }
         self.emit(Event::TaskEvent { event });
         self.emit_session(&parent.id);
         crate::monitor::wake(parent);
@@ -1257,14 +1318,21 @@ impl Hub {
         Ok(question)
     }
 
-    pub fn answer_worker_question(&self, coordinator: &Session, id: &str, answer: &str) -> HubResult<Question> {
+    pub fn answer_worker_question(&self, coordinator: &Session, conversation: Option<&str>, id: &str, answer: &str) -> HubResult<Question> {
         if answer.trim().is_empty() || answer.len() > 8192 { return Err(HubError::BadRequest("a nonempty answer is required".into())); }
         let (question, meta) = self.worker_question_context(id)?;
         let worker = self.session(&question.session_id)?;
         if !coordinator.is_coordinator() || !coordinator.status.is_connected()
-            || worker.parent_id.as_deref() != Some(coordinator.id.as_str())
-            || meta["coordinator_id"].as_str() != Some(coordinator.id.as_str())
+            || !self.worker_can_relay(&worker, &coordinator.id)?
+            || (meta["coordinator_id"].as_str() != Some(coordinator.id.as_str())
+                && meta["coordinator_id"].as_str() != worker.parent_id.as_deref())
         { return Err(HubError::Forbidden("question belongs to another coordinator".into())); }
+        if let Some(origin) = meta["conversation_id"].as_str() {
+            let source = self.db.conversation(origin)?.ok_or_else(|| HubError::Forbidden("question origin is unavailable".into()))?;
+            let authorized = conversation.and_then(|id| self.db.conversation(id).ok().flatten())
+                .is_some_and(|target| target.id == source.id || (source.kind == "desktop" && target.kind == "desktop" && source.workspace == target.workspace));
+            if !authorized { return Err(HubError::Forbidden("question belongs to another conversation".into())); }
+        }
         let task_id = meta["task_id"].as_str().ok_or_else(|| HubError::Forbidden("question has no task".into()))?;
         let task = self.task(task_id, None)?;
         if self.db.current_coordinator(&task.workspace)?.is_none_or(|s| s.id != coordinator.id) {
@@ -1274,12 +1342,11 @@ impl Hub {
         let event = self.db.board(|b| {
             let changed = b.c.execute("UPDATE questions SET answer=?2,status='answered',answered_at=?3 WHERE id=?1 AND status='pending' AND (expires_at IS NULL OR expires_at>?3)", rusqlite::params![id, answer.trim(), now])?;
             if changed != 1 { return Err(HubError::Conflict("question is no longer pending".into())); }
-            Ok::<_, HubError>(b.insert_event(task_id, jgt_core::TaskEventKind::Answer, &jgt_core::Actor::Coordinator { session: coordinator.id.clone() }, answer.trim(), &serde_json::json!({"question_id":id}))?)
+            Ok::<_, HubError>(b.insert_event(task_id, jgt_core::TaskEventKind::Answer, &jgt_core::Actor::Coordinator { session: coordinator.id.clone() }, "Worker question answered", &serde_json::json!({"question_id":id}))?)
         })?;
         self.bump();
         self.emit(Event::TaskEvent { event });
         let question = self.db.question(id)?.ok_or(HubError::NotFound("question"))?;
-        self.emit_question(&question);
         Ok(question)
     }
 
@@ -1767,13 +1834,19 @@ impl Hub {
                 }
                 board::ensure_task_can_run(&task)?;
             }
-            if let Some(worker) = &req.resume_worker {
+            let prior = if let Some(worker) = &req.resume_worker {
                 let record = jgt_core::coder_resume::load(&self.data_dir, &req.session_id)
                     .map_err(|_| HubError::Forbidden("coder continuation record unavailable".into()))?;
                 b.reserve_coder_resume(&launch, worker, &record).map(Some)
             } else {
                 b.reserve_worker(&launch, review_task, req.review_round).map(|()| None)
+            }?;
+            if let Some((conversation, turn, _)) = b.conversation_executor(&coordinator.id)? {
+                b.c.execute("INSERT INTO worker_conversation_origins (launch_id,worker_external_id,coordinator_id,conversation_id,turn_id) VALUES (?1,?2,?3,?4,?5)", rusqlite::params![launch.id,req.session_id,req.parent,conversation,turn])?;
+            } else {
+                b.c.execute("INSERT INTO worker_conversation_origins (launch_id,worker_external_id,coordinator_id,conversation_id,turn_id) VALUES (?1,?2,?3,'',0)", rusqlite::params![launch.id,req.session_id,req.parent])?;
             }
+            Ok::<_, HubError>(prior)
         }) {
             Ok(prior) => prior,
             Err(error) => { let _ = std::fs::remove_file(grant_file); return Err(error); }
@@ -1787,6 +1860,7 @@ impl Hub {
             let _ = std::fs::remove_file(&brief_copy);
             let _ = std::fs::remove_file(grant_file);
             self.db.board::<_, rusqlite::Error>(|b| {
+                b.c.execute("DELETE FROM worker_conversation_origins WHERE launch_id=?1", [&launch.id])?;
                 if let Some(prior) = &prior_launch {
                     b.c.execute("DELETE FROM sandbox_launches WHERE id=?1 AND reported=1", [&launch.id])?;
                     b.c.execute("UPDATE sandbox_launches SET retired=0 WHERE id=?1", [prior])

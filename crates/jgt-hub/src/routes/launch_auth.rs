@@ -212,6 +212,20 @@ async fn authorize_launch(
             return e.into_response();
         }
     }
+    if !sandbox && request.method() == "POST" && path.ends_with("/relay") && launch.parent.is_some() && launch.external_id.is_some() {
+        let valid = hub.db.board::<_, rusqlite::Error>(|b| b.c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM worker_conversation_origins o WHERE o.launch_id=?1 AND o.worker_external_id=?2 AND o.coordinator_id=?3 AND o.rowid=(SELECT MAX(newer.rowid) FROM worker_conversation_origins newer WHERE newer.worker_external_id=o.worker_external_id)) OR EXISTS(SELECT 1 FROM sandbox_launches l WHERE l.id=?1 AND l.external_id=?2 AND l.retired=0 AND NOT EXISTS(SELECT 1 FROM worker_conversation_origins o WHERE o.worker_external_id=l.external_id))",
+            rusqlite::params![launch.id, launch.external_id, launch.parent], |r| r.get::<_, bool>(0)))
+            .unwrap_or(false);
+        let reserved = if launch.role.as_deref() == Some("reporter") { true } else {
+            hub.db.board::<_, rusqlite::Error>(|b| b.c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sandbox_launches l WHERE l.id=?1 AND l.external_id=?2 AND l.retired=0 AND (l.task_id IS NULL OR EXISTS(SELECT 1 FROM tasks t WHERE t.id=l.task_id AND t.status='review' AND t.archived=0 AND t.review_rounds+1=l.review_round)))",
+                rusqlite::params![launch.id, launch.external_id], |r| r.get::<_, bool>(0))).unwrap_or(false)
+        };
+        if !valid || !reserved { return denied().into_response(); }
+        request.extensions_mut().insert(SandboxOrigin(launch, sandbox));
+        return next.run(request).await;
+    }
     if path != "/v1/sessions/register" {
         let executor = match hub.db.board::<_, rusqlite::Error>(|b| b.conversation_executor(&launch.id)) {
             Ok(executor) => executor,
@@ -269,7 +283,7 @@ async fn authorize_launch(
                 session.is_coordinator() && *id == session.id
             }
             ("POST", ["", "v1", "sessions", id, "relay"]) => {
-                session.parent_id.as_deref() == Some(*id)
+                hub.worker_can_relay(&session, id).unwrap_or(false)
             }
             ("POST", ["", "v1", "sessions", id, "worker-question"]) => *id == session.id && session.is_worker(),
             ("POST", ["", "v1", "worker-questions", _, "answer"]) => session.is_coordinator(),
@@ -305,9 +319,9 @@ fn executor_request_allowed(method: &str, path: &str, session: &str, conversatio
         ("GET", ["", "v1", "config" | "sessions"]) | ("GET", ["", "v1", "sessions", _]) => true,
         ("POST", ["", "v1", "sessions", id, "messages" | "reset" | "take"]) => *id == session,
         ("GET", ["", "v1", "sandbox", "git-policy"]) => true,
-        ("GET", ["", "v1", "sessions", id, "wait"]) => *id == session && conversation == format!("desktop:{session}"),
+        ("GET", ["", "v1", "sessions", id, "wait"]) => *id == session,
         ("GET", ["", "v1", "sessions", id, "conversations", conv, "messages" | "turns"]) => *id == session && *conv == conversation,
-        ("POST", ["", "v1", "sessions", id, "conversations", conv, "turns", requested, "ack" | "questions"]) => *id == session && *conv == conversation && requested.parse::<i64>() == Ok(turn),
+        ("POST", ["", "v1", "sessions", id, "conversations", conv, "turns", requested, "ack" | "questions" | "workers"]) => *id == session && *conv == conversation && requested.parse::<i64>() == Ok(turn),
         ("GET", ["", "v1", "sessions", id, "conversations", conv, "turns", requested, "questions", _]) => *id == session && *conv == conversation && requested.parse::<i64>() == Ok(turn),
         ("GET" | "POST" | "PATCH", ["", "v1", "tasks", ..]) => true,
         ("POST", ["", "v1", "workers", "start"]) => true,
@@ -327,6 +341,9 @@ mod executor_tests {
         assert!(!executor_request_allowed("POST", "/v1/sessions/s/conversations/c/turns/7/executor", "s", "c", 7));
         assert!(!executor_request_allowed("POST", "/v1/sessions/s/conversations/reconcile", "s", "c", 7));
         assert!(!executor_request_allowed("POST", "/v1/sessions/s/conversations/c/turns/8/reply", "s", "c", 7));
+        assert!(executor_request_allowed("POST", "/v1/sessions/s/conversations/c/turns/7/workers", "s", "c", 7));
+        assert!(!executor_request_allowed("POST", "/v1/sessions/s/conversations/c/turns/8/workers", "s", "c", 7));
+        assert!(!executor_request_allowed("POST", "/v1/sessions/s/conversations/other/turns/7/workers", "s", "c", 7));
         assert!(!executor_request_allowed("POST", "/v1/sessions/s/conversations/other/turns/7/reply", "s", "c", 7));
         assert!(executor_request_allowed("POST", "/v1/sessions/s/messages", "s", "c", 7));
         assert!(!executor_request_allowed("POST", "/v1/sessions/other/messages", "s", "c", 7));

@@ -19,6 +19,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS current_conversation_executor ON conversation_
 pub(super) const SUPERVISOR_SCHEMA: &str =
     "ALTER TABLE sandbox_launches ADD COLUMN supervisor INTEGER NOT NULL DEFAULT 0;";
 
+pub(super) const WORKER_ORIGIN_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS worker_conversation_origins (
+    launch_id TEXT PRIMARY KEY,
+    worker_external_id TEXT NOT NULL,
+    coordinator_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    turn_id INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS worker_conversation_external ON worker_conversation_origins(worker_external_id);
+";
+
 pub(super) const LAUNCH_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS sandbox_launches (
     id TEXT PRIMARY KEY,

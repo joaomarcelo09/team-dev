@@ -386,19 +386,29 @@ async fn send(
 async fn relay(
     State(hub): State<SharedHub>,
     session: RequestSession,
+    origin: Option<Extension<SandboxOrigin>>,
     Path(id): Path<String>,
     Json(req): Json<RelayRequest>,
 ) -> ApiResult<jgt_core::Message> {
-    if session.is_none()
-        && let Some(sender) = &req.from_session
-        && hub.session(sender)?.sandbox_project.is_some()
-    {
-        return Err(denied());
-    }
-    if let Some(Extension(session)) = session
-        && req.from_session.as_deref() != Some(&session.id)
-    {
-        return Err(denied());
+    if let Some(Extension(origin)) = origin.filter(|o| !o.1) {
+        let external = origin.0.external_id.as_deref().ok_or_else(denied)?;
+        let sender = req.from_session.as_deref().ok_or_else(denied)?;
+        let worker = hub.db.session(sender)?;
+        if sender != external && worker.as_ref().is_none_or(|s| s.external_id != external) { return Err(denied()); }
+        let parent = origin.0.parent.as_deref().ok_or_else(denied)?;
+        if parent != id {
+            let old = hub.session(parent)?;
+            let target = hub.session(&id)?;
+            let workspace = old.sandbox_project.as_deref().or(old.cwd.as_deref()).ok_or_else(denied)?;
+            if !old.is_retired() || !target.is_coordinator() || target.sandbox_project.as_deref().or(target.cwd.as_deref()) != Some(workspace)
+                || hub.db.current_coordinator(workspace)?.is_none_or(|s| s.id != id) { return Err(denied()); }
+        }
+    } else if let Some(Extension(session)) = session {
+        if req.from_session.as_deref() != Some(&session.id) || !hub.worker_can_relay(&session, &id)? { return Err(denied()); }
+    } else if let Some(sender) = &req.from_session {
+        let worker = hub.db.session(sender)?.ok_or_else(denied)?;
+        let has_origin = hub.db.board::<_, rusqlite::Error>(|b| Ok(crate::db::conversations::worker_conversation_origin(b.c, &worker.external_id, &id)?.is_some()))?;
+        if worker.sandbox_project.is_some() || has_origin || !hub.worker_can_relay(&worker, &id)? { return Err(denied()); }
     }
     Ok(Json(hub.relay(&id, &req)?))
 }
@@ -411,9 +421,9 @@ async fn take(
     if let Some(Extension(origin)) = origin
         && origin.0.executor_parent.is_some()
     {
-        let (conversation, _, _) = hub.db.board::<_, rusqlite::Error>(|b| b.conversation_executor(&origin.0.id))?.ok_or_else(denied)?;
+        let (conversation, turn, _) = hub.db.board::<_, rusqlite::Error>(|b| b.conversation_executor(&origin.0.id))?.ok_or_else(denied)?;
         if conversation != format!("desktop:{id}") {
-            return Ok(Json(MessagesResponse { messages: vec![] }));
+            return Ok(Json(MessagesResponse { messages: hub.db.take_terminal_worker_messages(&conversation, turn)? }));
         }
     }
     Ok(Json(MessagesResponse { messages: hub.take(&id)? }))
@@ -473,10 +483,13 @@ async fn wait_worker_question(
 }
 
 async fn answer_worker_question(
-    State(hub): State<SharedHub>, session: RequestSession, Path(id): Path<String>, Json(req): Json<AnswerRequest>,
+    State(hub): State<SharedHub>, session: RequestSession, origin: Option<Extension<SandboxOrigin>>, Path(id): Path<String>, Json(req): Json<AnswerRequest>,
 ) -> ApiResult<jgt_core::Question> {
     let Some(Extension(coordinator)) = session else { return Err(denied()); };
-    Ok(Json(hub.answer_worker_question(&coordinator, &id, &req.answer)?))
+    let conversation = if let Some(Extension(origin)) = origin {
+        hub.db.board::<_, rusqlite::Error>(|b| b.conversation_executor(&origin.0.id))?.map(|(conversation, _, _)| conversation)
+    } else { None };
+    Ok(Json(hub.answer_worker_question(&coordinator, conversation.as_deref(), &id, &req.answer)?))
 }
 
 async fn reconnect(

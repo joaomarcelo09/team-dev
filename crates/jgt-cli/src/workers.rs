@@ -692,6 +692,11 @@ async fn start_on_host(
     };
     let mut plan =
         jgt_core::launch::worker_run_plan(std::env::current_exe()?, &spec, &paths::data_dir());
+    let report_token = if let (Ok(conversation), Ok(turn)) = (std::env::var("JGT_EXECUTOR_CONVERSATION"), std::env::var("JGT_EXECUTOR_TURN")) {
+        let response: jgt_core::api::SendRequest = client.post(&format!("/v1/sessions/{}/conversations/{conversation}/turns/{turn}/workers", parent.id), &jgt_core::api::SendRequest { text: prepared.id.clone() }).await?;
+        Some(response.text)
+    } else { None };
+    if let Some(token) = report_token { plan.env.push(("JGT_WORKER_REPORT".into(), token)); }
     if let Some(record) = &continuation { plan.args.extend(["--resume-thread".into(), record.thread.clone()]); }
     jgt_core::launch::spawn(&plan).map_err(anyhow::Error::msg)?;
     announce_worker_started(client, &parent, &prepared, &args.skill, &args.task).await?;
@@ -1049,13 +1054,27 @@ trait StartReport {
 struct HubReport<'a> {
     client: &'a HubClient,
     parent: &'a str,
+    worker: &'a str,
+    token: Option<&'a str>,
+}
+
+async fn relay_report(client: &HubClient, parent: &str, worker: &str, token: Option<&str>, text: &str) -> Result<()> {
+    let Some(token) = token else { return team::relay(client, parent, Some(worker), text).await.map_err(anyhow::Error::msg); };
+    let first: Session = client.get(&format!("/v1/sessions/{parent}")).await?;
+    let target = if first.is_retired() {
+        match first.cwd.as_deref() {
+            Some(cwd) => team::current_coordinator(client, cwd).await.map_err(anyhow::Error::msg)?.unwrap_or(first),
+            None => first,
+        }
+    } else { first };
+    let authenticated = client.clone().with_token(Some(token.to_string()));
+    let _: jgt_core::Message = authenticated.post(&format!("/v1/sessions/{}/relay", target.id), &jgt_core::api::RelayRequest { from_session: Some(worker.into()), text: text.into() }).await?;
+    team::wake(client, &target).await.map_err(anyhow::Error::msg)
 }
 
 impl StartReport for HubReport<'_> {
     async fn relay(&self, text: &str) -> Result<()> {
-        team::relay(self.client, self.parent, None, text)
-            .await
-            .map_err(anyhow::Error::msg)
+        relay_report(self.client, self.parent, self.worker, self.token, text).await
     }
 
     async fn log(&self, task: &str, body: String, meta: Value) -> Result<()> {
@@ -1124,7 +1143,7 @@ fn apply_continuation(
 }
 
 /// Resolves the worker's settings, writes what its harness loads, and starts it.
-fn start_worker(config: &Config, args: &WorkerRunArgs, title: &str) -> Result<Started> {
+fn start_worker(config: &Config, args: &WorkerRunArgs, title: &str, report_token: &mut Option<String>) -> Result<Started> {
     let (settings, notes) = worker_settings(
         config,
         &args.skill,
@@ -1162,6 +1181,7 @@ fn start_worker(config: &Config, args: &WorkerRunArgs, title: &str) -> Result<St
             env,
         })
         .map_err(anyhow::Error::msg)?;
+    plan.env_remove.push("JGT_WORKER_REPORT".into());
     plan = apply_continuation(plan, &args.skill, settings.harness, args.resume_thread.as_deref())?;
     let forced = forced_project();
     if (forced.is_some() || sandbox::is_independent(&args.cwd)) && !plan.env.iter().any(|(k,_)| k == team::SESSION_ENV) {
@@ -1171,6 +1191,7 @@ fn start_worker(config: &Config, args: &WorkerRunArgs, title: &str) -> Result<St
         anyhow::ensure!(forced.is_some(), "worker launch requires a sandbox project");
         let credential = jgt_core::sandbox_token::worker_credential(&paths::data_dir(), &token, settings.harness)
             .map_err(anyhow::Error::msg)?;
+        *report_token = Some(credential.clone());
         plan.env.push((jgt_core::sandbox_token::ENV.into(), credential));
     }
     let sandboxed = match forced {
@@ -1235,6 +1256,7 @@ fn forced_project() -> Option<PathBuf> {
 pub async fn run(args: WorkerRunArgs) -> Result<()> {
     let config = Config::load();
     let client = HubClient::default();
+    let mut report_token = std::env::var("JGT_WORKER_REPORT").ok().or_else(|| std::env::var(jgt_core::sandbox_token::WORKER_ENV).ok());
     let title = team::worker_title(&args.skill, &args.task);
     let started = Instant::now();
     let _continuation_lock = if args.resume_thread.is_some() {
@@ -1249,13 +1271,15 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
         brief,
         child,
         token,
-    } = match start_worker(&config, &args, &title) {
+    } = match start_worker(&config, &args, &title, &mut report_token) {
         Ok(s) => s,
         Err(e) => {
             could_not_start(
                 &HubReport {
                     client: &client,
                     parent: &args.parent,
+                    worker: &args.session_id,
+                    token: report_token.as_deref(),
                 },
                 &args,
                 &title,
@@ -1534,14 +1558,14 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
         None => head,
     };
     let text = digest(&head, &detail, &notes, result_file.as_deref());
-    team::relay(
-        &client,
+    relay_report(
+        &HubClient::new(client.socket().to_path_buf()),
         &args.parent,
-        worker.as_ref().map(|w| w.id.as_str()),
+        worker.as_ref().map(|w| w.id.as_str()).unwrap_or(&args.session_id),
+        report_token.as_deref(),
         &text,
     )
-        .await
-        .map_err(anyhow::Error::msg)?;
+        .await?;
     let _ = std::fs::remove_file(&args.brief_file);
     // The Coordinator closed the run while this worker ran: hide its chat like the others.
     if let (Some(w), Some(run)) = (&worker, runs::load_in(files, &args.run_dir))
@@ -1887,7 +1911,7 @@ mod tests {
             resume_thread: None,
         };
         // Fails before it writes any file: a bad `--effort`, or no `claude` here.
-        let err = match start_worker(&Config::default(), &args, "tester · check") {
+        let err = match start_worker(&Config::default(), &args, "tester · check", &mut None) {
             Err(e) => e,
             Ok(_) => panic!("started with a bad effort"),
         };
