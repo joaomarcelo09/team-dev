@@ -557,30 +557,41 @@ impl JgtMcp {
             Err(e) => return tool_error(e),
         };
         let timeout = args.timeout_secs.unwrap_or(900).clamp(10, 3600);
-        let question = self
-            .client
-            .post::<_, jgt_core::Question>(
-                &format!("/v1/sessions/{}/questions", session.id),
-                &QuestionRequest {
-                    kind: MessageKind::Question,
-                    prompt: args.question,
-                    options: args.options,
-                    meta: serde_json::Value::Null,
-                    timeout_secs: Some(timeout),
-                },
-            )
-            .await;
+        let turn = std::env::var("JGT_EXECUTOR_CONVERSATION").ok().zip(
+            std::env::var("JGT_EXECUTOR_TURN").ok().and_then(|id| id.parse::<i64>().ok()),
+        );
+        let base = match &turn {
+            Some((conversation, turn)) => format!("/v1/sessions/{}/conversations/{conversation}/turns/{turn}/questions", session.id),
+            None => format!("/v1/sessions/{}/questions", session.id),
+        };
+        let question = self.client.post::<_, jgt_core::Question>(&base, &QuestionRequest {
+            kind: MessageKind::Question,
+            prompt: args.question,
+            options: args.options,
+            meta: serde_json::Value::Null,
+            timeout_secs: Some(timeout),
+        }).await;
         let question = match question {
             Ok(q) => q,
             Err(e) => return tool_error(describe(&e)),
         };
-        let answered = self
-            .client
-            .get_long::<jgt_core::Question>(
+        let answered = if turn.is_some() {
+            let deadline = std::time::Instant::now() + Duration::from_secs(timeout + 2);
+            loop {
+                let result = self.client.get::<jgt_core::Question>(&format!("{base}/{}", question.id)).await;
+                if !matches!(&result, Ok(q) if q.status == QuestionStatus::Pending)
+                    || std::time::Instant::now() >= deadline
+                {
+                    break result;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        } else {
+            self.client.get_long::<jgt_core::Question>(
                 &format!("/v1/questions/{}/wait?timeout={}", question.id, timeout + 2),
                 Duration::from_secs(timeout + 30),
-            )
-            .await;
+            ).await
+        };
         match answered {
             Ok(q) if q.status == QuestionStatus::Answered => ok(format!(
                 "The user answered: {}",

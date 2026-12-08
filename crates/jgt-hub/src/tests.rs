@@ -250,7 +250,7 @@ async fn serve_hub(router: axum::Router, socket: &std::path::Path) -> tokio::tas
     let _ = std::fs::remove_file(socket);
     let listener = tokio::net::UnixListener::bind(socket).unwrap();
     tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
+        let _ = axum::serve(listener, router.into_make_service_with_connect_info::<crate::routes::SandboxPeer>()).await;
     })
 }
 
@@ -773,8 +773,8 @@ fn a_sandboxed_reset_plans_the_replacement_in_the_tokens_project() {
     assert_eq!(prepared.plan.cwd.as_deref(), Some(project.as_path()));
     assert_eq!(
         prepared.plan.args.first().map(String::as_str),
-        Some("-p"),
-        "a sandboxed Coordinator runs in the foreground"
+        Some("workspace-scheduler"),
+        "the host supervises the sandboxed Coordinator"
     );
     assert!(
         !prepared.plan.wait,
@@ -784,8 +784,8 @@ fn a_sandboxed_reset_plans_the_replacement_in_the_tokens_project() {
         prepared.plan.log.is_some(),
         "the replacement keeps the team's log"
     );
-    let prompt = prepared.plan.args.get(1).unwrap();
-    assert!(prompt.starts_with("/jg-team-dev:coordinator "), "{prompt}");
+    assert!(prepared.plan.args.iter().any(|arg| arg == "--sandboxed"));
+    let prompt = prepared.plan.args.windows(2).find(|pair| pair[0] == "--prompt").unwrap()[1].as_str();
     assert!(prompt.contains(".team/tasks/task-1.md"), "{prompt}");
     let _ = std::fs::remove_dir_all(&data_dir);
 }

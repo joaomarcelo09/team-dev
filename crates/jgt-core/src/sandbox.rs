@@ -477,6 +477,86 @@ pub fn wrap_plan_tagged_from(
         .ok_or_else(|| "the sandboxed session could not be wrapped".to_string())
 }
 
+pub fn claude_executor_transcript(
+    data_dir: &Path,
+    project: &Path,
+    thread: &str,
+    terminal: bool,
+    sandboxed: bool,
+) -> Option<PathBuf> {
+    if thread.is_empty() || !thread.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') {
+        return None;
+    }
+    let state = session_state_dir(data_dir, project);
+    let projects = if !sandboxed {
+        std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from)
+            .unwrap_or_else(|| paths::home_dir().join(".claude"))
+            .join("projects")
+    } else if terminal {
+        state.join("terminal/claude/projects")
+    } else {
+        state.join("claude/projects")
+    };
+    let session = format!("{thread}.jsonl");
+    fs::read_dir(projects).into_iter().flatten().flatten()
+        .map(|entry| entry.path().join(&session))
+        .find(|path| path.is_file())
+}
+
+pub fn wrap_workspace_executor(
+    plan: &LaunchPlan,
+    config: &Config,
+    project: &Path,
+    data_dir: &Path,
+    exe: &Path,
+    token: &str,
+    terminal: bool,
+) -> Result<SandboxCommand, String> {
+    let home = home_from_env()?;
+    wrap_workspace_executor_with_home(plan, config, project, data_dir, exe, token, terminal, &home)
+}
+
+fn wrap_workspace_executor_with_home(
+    plan: &LaunchPlan,
+    config: &Config,
+    project: &Path,
+    data_dir: &Path,
+    exe: &Path,
+    token: &str,
+    terminal: bool,
+    home: &Path,
+) -> Result<SandboxCommand, String> {
+    let grant = crate::sandbox_token::launch(data_dir, token).ok_or("invalid executor grant")?;
+    if grant.host || grant.executor_parent.is_none() || grant.project != project {
+        return Err("executor grant does not belong to this workspace".into());
+    }
+    let mut spec = team_spec_with_paths(config, project, home, data_dir, &plan.program, exe, true)?
+        .ok_or("could not isolate the workspace executor")?;
+    let root = session_state_dir(data_dir, project);
+    spec.session_state.retain(|(_, target)| {
+        target.ends_with(".claude/projects") || target.ends_with(".codex/sessions")
+    });
+    if terminal {
+        for (source, _) in &mut spec.session_state {
+            let relative = source.strip_prefix(&root).map_err(|_| "invalid session state path")?;
+            *source = root.join("terminal").join(relative);
+            create_private_dir(source, "terminal session state")?;
+        }
+    }
+    spec.allowed_env.retain(|(name, _)| ![ROLE_ENV, PARENT_ENV, TASK_ENV, SESSION_ENV].iter().any(|key| name == *key));
+    spec.allowed_env.push(("JGT_TEAM_FILES_DIR".into(), crate::team::files_dir_in(data_dir).into_os_string()));
+    spec.allowed_env.push((crate::sandbox_token::MOUNT_ENV.into(), "1".into()));
+    let executor_env = [
+        ROLE_ENV, crate::team::HARNESS_ENV, SESSION_ENV,
+        "JGT_EXECUTOR_SESSION", "JGT_EXECUTOR_CONVERSATION", "JGT_EXECUTOR_TURN",
+    ];
+    for name in executor_env {
+        spec.allowed_env.push((name.into(), OsString::new()));
+    }
+    spec.session_credential = Some(crate::sandbox_token::mount_source(data_dir, token)?);
+    wrap(&SandboxLaunch::from(plan), &spec)
+}
+
 fn current_exe() -> Result<PathBuf, String> {
     let exe = std::env::current_exe()
         .map_err(|error| format!("locating the jg-team-dev executable: {error}"))?;
@@ -1114,6 +1194,50 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn workspace_executor_mounts_only_its_own_grant_and_conversation_state() {
+        use crate::sandbox_token;
+
+        let temp = TempDir::new();
+        let project = temp.0.join("project");
+        let data = temp.0.join("data");
+        let home = temp.0.join("home");
+        let tools = temp.0.join("tools");
+        for directory in [&project, &home, &tools] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        for harness in [crate::Harness::ClaudeCode, crate::Harness::Codex] {
+            let (parent_token, parent) = sandbox_token::issue_workspace_supervisor(
+                &data, &project, "workspace-session", false, harness, true,
+            ).unwrap();
+            assert!(sandbox_token::mount_source(&data, &parent_token).is_err());
+            let (token, grant) = sandbox_token::issue_conversation_executor(&data, &parent, "workspace-session").unwrap();
+            let plan = LaunchPlan {
+                program: tools.join(harness.as_str()),
+                args: vec![],
+                cwd: Some(project.clone()),
+                path_prepend: None,
+                wait: true,
+                log: None,
+                env: vec![
+                    (sandbox_token::ENV.into(), parent_token.clone()),
+                    (sandbox_token::HOST_ENV.into(), parent_token.clone()),
+                    (sandbox_token::EXECUTOR_ENV.into(), parent_token.clone()),
+                ],
+                env_remove: vec![],
+            };
+            let wrapped = wrap_workspace_executor_with_home(
+                &plan, &Config::default(), &project, &data, &tools.join("jg-team-dev"), &token, true, &home,
+            ).unwrap();
+            let source = data.join("sandbox-bearers").join(grant.id);
+            assert!(has_mount(&wrapped.args, "--ro-bind", &source, Path::new(sandbox_token::MOUNT)));
+            assert!(wrapped.args.iter().all(|arg| arg.to_string_lossy() != parent_token));
+            let state = session_state_dir(&data, &project).join("terminal");
+            assert!(has_mount(&wrapped.args, "--bind", &state.join("claude/projects"), &home.join(".claude/projects")));
+            assert!(has_mount(&wrapped.args, "--bind", &state.join("codex/sessions"), &home.join(".codex/sessions")));
         }
     }
 

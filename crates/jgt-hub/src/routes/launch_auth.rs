@@ -37,6 +37,8 @@ impl
 }
 
 impl SandboxPeer {
+    pub(super) fn pid(self) -> Option<i64> { self.0 }
+
     pub(super) fn host_ancestor(&self, reported: i64) -> Option<i64> {
         let peer = self.0?;
         let namespace = std::fs::read_link(format!("/proc/{peer}/ns/pid")).ok()?;
@@ -75,6 +77,11 @@ pub(super) async fn authorize_host(
     request: Request,
     next: Next,
 ) -> Response {
+    if !request.headers().contains_key(jgt_core::sandbox_token::HEADER)
+        && terminal_operator_request(&hub, &request)
+    {
+        return next.run(request).await;
+    }
     if matches!(request.uri().path().split('/').collect::<Vec<_>>().as_slice(), ["", "v1", "sessions", _, "conversations", ..]) {
         return authorize_launch(hub, request, next, false).await;
     }
@@ -86,9 +93,17 @@ pub(super) async fn authorize_host(
         else {
             return denied().into_response();
         };
+        if launch.executor_parent.is_some() {
+            return authorize_launch(hub, request, next, false).await;
+        }
+        match hub.db.board::<_, rusqlite::Error>(|b| b.is_conversation_executor(&launch.id)) {
+            Ok(true) => return authorize_launch(hub, request, next, false).await,
+            Err(_) => return denied().into_response(),
+            Ok(false) => {}
+        }
         // Default teams retain the host API for ordinary operations. Registration and
         // worker starts still authenticate the Coordinator that issued the request.
-        if !launch.host
+        if launch.supervisor || !launch.host
             || matches!(
                 request.uri().path(),
                 "/v1/sessions/register" | "/v1/workers/start"
@@ -102,7 +117,7 @@ pub(super) async fn authorize_host(
     // inbox delivery and reports for a scoped reviewer require its session credential here too.
     let parts: Vec<_> = request.uri().path().split('/').collect();
     let agent_target = match (request.method().as_str(), parts.as_slice()) {
-        ("POST", ["", "v1", "sessions", id, "conversations", _, "turns", _, "claim" | "ack" | "reply" | "fail" | "questions"]) => Some(id),
+        ("POST", ["", "v1", "sessions", id, "conversations", _, "turns", _, "claim" | "ack" | "interrupt" | "reply" | "fail" | "failure" | "questions"]) => Some(id),
         ("POST", ["", "v1", "sessions", id, "conversations", _, "memory"]) => Some(id),
         (
             "POST",
@@ -111,7 +126,7 @@ pub(super) async fn authorize_host(
                 "v1",
                 "sessions",
                 id,
-                "state" | "end" | "take" | "ack" | "messages" | "questions",
+                "state" | "native-submit" | "end" | "take" | "ack" | "messages" | "questions",
             ],
         )
         | ("GET" | "HEAD", ["", "v1", "sessions", id, "wait"]) => Some(id),
@@ -132,6 +147,22 @@ pub(super) async fn authorize_host(
         }
     }
     next.run(request).await
+}
+
+fn terminal_operator_request(hub: &SharedHub, request: &Request) -> bool {
+    let parts: Vec<_> = request.uri().path().split('/').collect();
+    let (session, conversation) = match (request.method().as_str(), parts.as_slice()) {
+        ("GET", ["", "v1", "sessions", session, "conversations", conversation])
+        | ("GET", ["", "v1", "sessions", session, "conversations", conversation, "messages" | "turns"])
+        | ("POST", ["", "v1", "sessions", session, "conversations", conversation, "messages"])
+        | ("POST", ["", "v1", "sessions", session, "conversations", conversation, "turns", _, "read"])
+        | ("GET", ["", "v1", "sessions", session, "conversations", conversation, "turns", _, "questions", _])
+        | ("POST", ["", "v1", "sessions", session, "conversations", conversation, "turns", _, "questions", _, "answer"]) => (*session, *conversation),
+        _ => return false,
+    };
+    request.extensions().get::<axum::extract::ConnectInfo<SandboxPeer>>()
+        .and_then(|peer| peer.0.pid())
+        .is_some_and(|pid| hub.has_terminal_attachment(pid, session, conversation))
 }
 
 async fn authorize_launch(
@@ -158,10 +189,17 @@ async fn authorize_launch(
     else {
         return denied().into_response();
     };
-    if sandbox && launch.host {
+    if (sandbox && (launch.supervisor || launch.host)) || (launch.executor_parent.is_some() && launch.host == sandbox) {
         return denied().into_response();
     }
     let path = request.uri().path();
+    let delegated = match hub.db.board::<_, rusqlite::Error>(|b| b.is_conversation_executor(&launch.id)) {
+        Ok(delegated) => delegated,
+        Err(_) => return denied().into_response(),
+    };
+    if launch.executor_parent.is_some() != delegated || (delegated && path == "/v1/sessions/register") {
+        return denied().into_response();
+    }
     if request.method() != "GET" || path.ends_with("/wait") {
         let Some(nonce) = request
             .headers()
@@ -175,10 +213,40 @@ async fn authorize_launch(
         }
     }
     if path != "/v1/sessions/register" {
+        let executor = match hub.db.board::<_, rusqlite::Error>(|b| b.conversation_executor(&launch.id)) {
+            Ok(executor) => executor,
+            Err(_) => return denied().into_response(),
+        };
+        if let Some((conversation, turn, session_id)) = executor {
+            let session = match hub.session(&session_id) {
+                Ok(session) => session,
+                Err(_) => return denied().into_response(),
+            };
+            let project = if launch.host { session.cwd.as_deref() } else { session.sandbox_project.as_deref() };
+            if session.role != launch.role || session.parent_id != launch.parent
+                || project.map(std::path::Path::new) != Some(launch.project.as_path())
+                || launch.external_id.as_deref() != Some(session.external_id.as_str())
+                || !executor_request_allowed(request.method().as_str(), path, &session_id, &conversation, turn)
+            {
+                return denied().into_response();
+            }
+            request.extensions_mut().insert(session);
+            request.extensions_mut().insert(SandboxOrigin(launch, sandbox));
+            return next.run(request).await;
+        }
+        if delegated {
+            return denied().into_response();
+        }
         let session = match hub.sandbox_session(&launch) {
             Ok(session) => session,
             Err(error) => return error.into_response(),
         };
+        if launch.supervisor {
+            let peer = request.extensions().get::<axum::extract::ConnectInfo<SandboxPeer>>().and_then(|info| info.0.pid());
+            if peer.is_none() || peer != session.pid || !peer.is_some_and(|pid| jgt_core::procs::is_alive(pid, session.pid_start)) {
+                return denied().into_response();
+            }
+        }
         let supervisor_report = !sandbox
             && (request.method() == "GET" && path == "/v1/resolve"
                 || path.ends_with("/messages")
@@ -212,7 +280,7 @@ async fn authorize_launch(
                     "v1",
                     "sessions",
                     id,
-                    "state" | "end" | "messages" | "take" | "ack" | "read" | "questions",
+                    "state" | "native-submit" | "end" | "messages" | "take" | "ack" | "read" | "questions",
                 ],
             ) => *id == session.id,
             ("POST", ["", "v1", "workers", "start"]) => session.is_coordinator(),
@@ -230,10 +298,49 @@ async fn authorize_launch(
     next.run(request).await
 }
 
+fn executor_request_allowed(method: &str, path: &str, session: &str, conversation: &str, turn: i64) -> bool {
+    let parts: Vec<_> = path.split('/').collect();
+    match (method, parts.as_slice()) {
+        ("GET", ["", "v1", "resolve"]) => true,
+        ("GET", ["", "v1", "config" | "sessions"]) | ("GET", ["", "v1", "sessions", _]) => true,
+        ("POST", ["", "v1", "sessions", id, "messages" | "reset" | "take"]) => *id == session,
+        ("GET", ["", "v1", "sandbox", "git-policy"]) => true,
+        ("GET", ["", "v1", "sessions", id, "wait"]) => *id == session && conversation == format!("desktop:{session}"),
+        ("GET", ["", "v1", "sessions", id, "conversations", conv, "messages" | "turns"]) => *id == session && *conv == conversation,
+        ("POST", ["", "v1", "sessions", id, "conversations", conv, "turns", requested, "ack" | "questions"]) => *id == session && *conv == conversation && requested.parse::<i64>() == Ok(turn),
+        ("GET", ["", "v1", "sessions", id, "conversations", conv, "turns", requested, "questions", _]) => *id == session && *conv == conversation && requested.parse::<i64>() == Ok(turn),
+        ("GET" | "POST" | "PATCH", ["", "v1", "tasks", ..]) => true,
+        ("POST", ["", "v1", "workers", "start"]) => true,
+        ("POST", ["", "v1", "worker-questions", _, "answer"]) => true,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod executor_tests {
+    use super::executor_request_allowed;
+
+    #[test]
+    fn executor_requests_are_confined_to_the_assigned_turn() {
+        assert!(executor_request_allowed("POST", "/v1/sessions/s/conversations/c/turns/7/ack", "s", "c", 7));
+        assert!(!executor_request_allowed("POST", "/v1/sessions/s/conversations/c/turns/7/reply", "s", "c", 7));
+        assert!(!executor_request_allowed("POST", "/v1/sessions/s/conversations/c/turns/7/executor", "s", "c", 7));
+        assert!(!executor_request_allowed("POST", "/v1/sessions/s/conversations/reconcile", "s", "c", 7));
+        assert!(!executor_request_allowed("POST", "/v1/sessions/s/conversations/c/turns/8/reply", "s", "c", 7));
+        assert!(!executor_request_allowed("POST", "/v1/sessions/s/conversations/other/turns/7/reply", "s", "c", 7));
+        assert!(executor_request_allowed("POST", "/v1/sessions/s/messages", "s", "c", 7));
+        assert!(!executor_request_allowed("POST", "/v1/sessions/other/messages", "s", "c", 7));
+        assert!(executor_request_allowed("GET", "/v1/sessions/s/conversations/c/turns/7/questions/q", "s", "c", 7));
+        assert!(!executor_request_allowed("GET", "/v1/sessions/s/conversations/c/turns/8/questions/q", "s", "c", 7));
+        assert!(!executor_request_allowed("POST", "/v1/sessions/register", "s", "c", 7));
+    }
+}
+
 pub(super) type RequestSession = Option<Extension<jgt_core::Session>>;
 
 pub(super) fn requires_credential(hub: &SharedHub, session: &jgt_core::Session) -> bool {
-    session.sandbox_project.is_some()
+    hub.db.board::<_, rusqlite::Error>(|board| board.supervised(&session.id)).unwrap_or(true)
+        || session.sandbox_project.is_some()
         || (session.is_coordinator()
             && session.cwd.as_deref().is_some_and(|cwd| {
                 jgt_core::sandbox::is_independent_in(hub.data_dir(), std::path::Path::new(cwd))

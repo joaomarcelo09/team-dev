@@ -1517,24 +1517,23 @@ fn status_banner<'a>(app: &'a App, s: &'a Session, theme: &Theme) -> Option<Elem
             };
             let actions = s.harness.can_reconnect().then(|| {
                 let enabled = !app.reconnecting;
-                row![
-                    tip(
-                        button(text(if app.reconnecting { "Starting…" } else { "Reconnect" }).size(style::fs(13)))
-                            .on_press_maybe(enabled.then_some(Msg::Reconnect(ReconnectMode::Background)))
-                            .style(style::primary_button)
-                            .padding([6, 12]),
-                        "Resume the session in the background; it stays reachable from JG Team Dev",
-                    ),
-                    tip(
+                let mut actions = row![tip(
+                    button(text(if app.reconnecting { "Starting…" } else { "Reconnect" }).size(style::fs(13)))
+                        .on_press_maybe(enabled.then_some(Msg::Reconnect(ReconnectMode::Background)))
+                        .style(style::primary_button)
+                        .padding([6, 12]),
+                    "Resume the session in the background; it stays reachable from JG Team Dev",
+                )];
+                if !s.uses_workspace_scheduler() {
+                    actions = actions.push(tip(
                         button(text("Open in terminal").size(style::fs(13)))
                             .on_press_maybe(enabled.then_some(Msg::Reconnect(ReconnectMode::Terminal)))
                             .style(style::pill_button)
                             .padding([6, 12]),
                         "Resume the session in a new terminal window",
-                    ),
-                ]
-                .spacing(8)
-                .into()
+                    ));
+                }
+                actions.spacing(8).into()
             });
             (
                 p.warning.base.color,

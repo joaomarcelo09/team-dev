@@ -2356,6 +2356,7 @@ impl App {
     fn on_event(&mut self, event: Event) -> Task<Msg> {
         match event {
             Event::Hello { .. } => Task::none(),
+            Event::Turn { .. } => Task::none(),
             Event::Task { task } => {
                 self.upsert_task(task);
                 Task::none()

@@ -13,7 +13,8 @@ use jgt_core::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{path::Path, sync::Mutex};
 
-pub(crate) const SCHEMA_VERSION: i64 = 29;
+pub(crate) const SCHEMA_VERSION: i64 = 34;
+pub(crate) const LEGACY_COORDINATOR_HANDOFF: &str = "handed off to workspace scheduler";
 
 const PIPELINE_ROUNDS_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS task_pipeline_rounds (
@@ -278,7 +279,12 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (26, conversations::SCHEMA),
     (27, conversations::LEGACY_ASSOCIATIONS),
     (28, conversations::INITIAL_TURN_ASSOCIATIONS),
-    (29, conversations::ACTIVE_INITIAL_TURNS),
+    (29, "ALTER TABLE conversation_turns ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0;"),
+    (30, conversations::INTERRUPTION_TRIGGER),
+    (31, launches::EXECUTOR_SCHEMA),
+    (32, launches::SUPERVISOR_SCHEMA),
+    (33, conversations::CLAIM_OWNER_SCHEMA),
+    (34, conversations::ACTIVE_INITIAL_TURNS),
 ];
 
 /// Columns selected for a `Session`, including the computed counters.
@@ -541,12 +547,29 @@ impl Db {
             conn.execute_batch(conversations::SCHEMA)?;
             conn.execute_batch(conversations::LEGACY_ASSOCIATIONS)?;
             conn.execute_batch(conversations::INITIAL_TURN_ASSOCIATIONS)?;
+            conn.execute_batch("ALTER TABLE conversation_turns ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0;")?;
+            conn.execute_batch(conversations::INTERRUPTION_TRIGGER)?;
+            conn.execute_batch(launches::EXECUTOR_SCHEMA)?;
+            conn.execute_batch(launches::SUPERVISOR_SCHEMA)?;
+            conn.execute_batch(conversations::CLAIM_OWNER_SCHEMA)?;
             conn.execute_batch(conversations::ACTIVE_INITIAL_TURNS)?;
             ensure_task_display_metadata(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         } else if version < SCHEMA_VERSION {
             for (to, sql) in MIGRATIONS.iter().filter(|(to, _)| *to > version) {
-                if *to == 21 {
+                if matches!(*to, 32 | 33) {
+                    let tx = conn.unchecked_transaction()?;
+                    let (table, column) = if *to == 32 { ("sandbox_launches", "supervisor") } else { ("conversation_turns", "claim_owner") };
+                    let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)", params![table, column], |row| row.get(0))?;
+                    if !exists {
+                        tx.execute_batch(sql)?;
+                    } else if *to == 33 {
+                        tx.execute_batch(sql.strip_prefix("\nALTER TABLE conversation_turns ADD COLUMN claim_owner TEXT;\n").unwrap())?;
+                    }
+                    tx.pragma_update(None, "user_version", to)?;
+                    tx.commit()?;
+                    continue;
+                } else if *to == 21 {
                     let tx = conn.unchecked_transaction()?;
                     tx.execute_batch("ALTER TABLE task_pipeline_rounds RENAME TO task_pipeline_rounds_old;")?;
                     tx.execute_batch(PIPELINE_ROUNDS_SCHEMA)?;
@@ -555,6 +578,14 @@ impl Db {
                     tx.pragma_update(None, "user_version", to)?;
                     tx.commit()?;
                     continue;
+                } else if *to == 29 || *to == 30 {
+                    let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversation_turns') WHERE name = 'interrupted')", [], |row| row.get(0))?;
+                    if !exists {
+                        conn.execute_batch("ALTER TABLE conversation_turns ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0;")?;
+                    }
+                    if *to == 30 {
+                        conn.execute_batch(sql)?;
+                    }
                 } else if *to == 23 {
                     let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_pipeline_rounds') WHERE name = 'active')", [], |row| row.get(0))?;
                     if !exists {
@@ -803,7 +834,7 @@ impl Db {
                     c.execute(
                             "UPDATE sessions SET
                                 cwd = CASE
-                                    WHEN ?12 IS NOT NULL THEN ?2
+                                    WHEN ?12 IS NOT NULL OR ?13 THEN ?2
                                     WHEN COALESCE(?9, role) = 'coordinator' THEN
                                         CASE
                                             WHEN cwd IS NULL
@@ -836,6 +867,7 @@ impl Db {
                                 r.parent_id,
                                 coord_cwd,
                                 r.sandbox_project,
+                                launch.is_some_and(|launch| launch.supervisor),
                             ],
                         )?;
                     s.id.clone()
@@ -1166,16 +1198,30 @@ impl Db {
                 let mut stmt = tx.prepare(
                     "SELECT m.id FROM messages m WHERE m.session_id = ?1 AND m.direction = 'to_agent'
                      AND m.delivery = 'queued' AND (
-                       NOT EXISTS (SELECT 1 FROM conversations d JOIN conversations terminal ON terminal.workspace=d.workspace AND terminal.kind='terminal' WHERE d.session_id=?1 AND d.kind='desktop')
+                       NOT EXISTS (SELECT 1 FROM conversations d WHERE d.session_id=?1 AND d.kind='desktop')
+                       OR (CASE WHEN json_valid(m.meta) THEN json_type(m.meta, '$.relay_from') IS NOT NULL ELSE 0 END AND EXISTS
+                         (SELECT 1 FROM conversation_turns active WHERE active.conversation_id='desktop:' || ?1 AND active.status='running' AND active.interrupted=0))
                        OR EXISTS (SELECT 1 FROM conversation_turns t JOIN conversations d ON d.id=t.conversation_id
                          WHERE t.legacy_message_id=m.id AND t.status='queued'
+                         AND NOT EXISTS (SELECT 1 FROM sandbox_launches l WHERE l.session_id=?1 AND l.retired=0)
                          AND NOT EXISTS (SELECT 1 FROM conversation_turns other JOIN conversations c ON c.id=other.conversation_id
-                           WHERE c.workspace=d.workspace AND (c.kind='terminal' OR EXISTS(SELECT 1 FROM sessions active_session WHERE active_session.id=c.session_id AND active_session.status!='ended')) AND (other.status='running' OR (other.status='queued' AND other.id<t.id))))) ORDER BY m.id",
+                           WHERE c.workspace=d.workspace AND (c.kind='terminal' OR EXISTS(SELECT 1 FROM sessions active_session WHERE active_session.id=c.session_id AND active_session.status!='ended')) AND ((other.status='running' AND other.interrupted=0) OR (other.status='queued' AND other.id<t.id))))) ORDER BY m.id",
                 )?;
                 stmt.query_map([session_id], |r| r.get(0))?
                     .collect::<rusqlite::Result<Vec<i64>>>()?
             };
             for id in &ids {
+                tx.execute(
+                    "INSERT OR IGNORE INTO conversation_legacy_messages (message_id,turn_id)
+                     SELECT m.id, active.id FROM messages m JOIN conversation_turns active ON active.conversation_id='desktop:' || m.session_id AND active.status='running' AND active.interrupted=0
+                     WHERE m.id=?1 AND CASE WHEN json_valid(m.meta) THEN json_type(m.meta, '$.relay_from') IS NOT NULL ELSE 0 END ORDER BY active.id LIMIT 1",
+                    [id],
+                )?;
+                tx.execute(
+                    "DELETE FROM conversation_turns WHERE legacy_message_id=?1 AND status='queued'
+                     AND EXISTS (SELECT 1 FROM conversation_legacy_messages WHERE message_id=?1)",
+                    [id],
+                )?;
                 tx.execute(
                     "UPDATE messages SET delivery = 'delivered', delivered_at = ?2 WHERE id = ?1",
                     params![id, now],

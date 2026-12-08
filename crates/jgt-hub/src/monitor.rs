@@ -22,14 +22,26 @@ pub fn start(hub: SharedHub) {
 fn check(hub: &SharedHub, slow: bool) -> Result<(), crate::state::HubError> {
     for session in hub.db.connected_sessions()? {
         if let Some(pid) = session.pid
-            && !procs::is_alive(pid, session.pid_start)
+            && if session.uses_workspace_scheduler() {
+                session.process_has_exited().unwrap_or(false)
+            } else {
+                !procs::is_alive(pid, session.pid_start)
+            }
         {
             tracing::info!("session {} lost its process {pid}", session.id);
             hub.mark_disconnected(&session, "process exited")?;
         }
     }
+    for session in hub.db.sessions(false)? {
+        if ready_for_scheduler(hub, &session)? {
+            wake(session);
+        }
+    }
     if slow {
         for session in hub.db.sessions_with_status(SessionStatus::Disconnected)? {
+            if session.uses_workspace_scheduler() && !session.process_has_exited().unwrap_or(false) {
+                continue;
+            }
             let gone = session.harness == Harness::ClaudeCode
                 && !sandboxed_transcript(&session)
                 && session
@@ -51,6 +63,25 @@ fn check(hub: &SharedHub, slow: bool) -> Result<(), crate::state::HubError> {
     hub.expire_questions()?;
     hub.check_reconnects()?;
     Ok(())
+}
+
+pub(super) fn ready_for_scheduler(hub: &SharedHub, session: &jgt_core::Session) -> anyhow::Result<bool> {
+    if !session.uses_workspace_scheduler() || !session.status.accepts_messages() {
+        return Ok(false);
+    }
+    let Some(workspace) = session.cwd.as_deref() else { return Ok(false) };
+    if !hub.db.current_coordinator(workspace)?.is_some_and(|owner| owner.id == session.id)
+        || hub.db.next_workspace_turn(workspace)?.is_none()
+    {
+        return Ok(false);
+    }
+    if session.status == SessionStatus::Disconnected && session.process_has_exited().unwrap_or(false) {
+        return Ok(true);
+    }
+    if let Err(error) = hub.db.stop_idle_native_coordinator(session, workspace) {
+        tracing::warn!("could not stop native Coordinator {}: {error}", session.id);
+    }
+    Ok(false)
 }
 
 /// Whether `session` keeps its transcript inside the sandbox's per-team state folder. The path it
@@ -77,7 +108,9 @@ fn sandboxed_transcript(session: &jgt_core::Session) -> bool {
 /// agent: no app or CLI is there to do it at the reset time. It runs the same reconnect plan the
 /// app would, in the background; the queued message reaches the Coordinator either way.
 pub(crate) fn wake(session: jgt_core::Session) {
-    if !(session.is_coordinator() && session.status == SessionStatus::Disconnected) {
+    if !(session.is_coordinator() && session.status == SessionStatus::Disconnected)
+        || (session.uses_workspace_scheduler() && !session.process_has_exited().unwrap_or(false))
+    {
         return;
     }
     tokio::spawn(async move {
