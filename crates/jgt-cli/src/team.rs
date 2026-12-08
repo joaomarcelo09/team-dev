@@ -780,6 +780,14 @@ where
 }
 
 pub async fn start(folder: Option<PathBuf>) -> Result<()> {
+    start_inner(folder, false).await
+}
+
+pub(crate) async fn start_for_terminal(folder: PathBuf) -> Result<()> {
+    start_inner(Some(folder), true).await
+}
+
+async fn start_inner(folder: Option<PathBuf>, quiet: bool) -> Result<()> {
     let folder = folder.map(Ok).unwrap_or_else(std::env::current_dir)?;
     let folder = folder
         .canonicalize()
@@ -821,22 +829,24 @@ pub async fn start(folder: Option<PathBuf>) -> Result<()> {
     };
     if let Some(session) = existing_session {
         if session.status.is_connected() {
-            println!(
-                "The Coordinator for {} is already running ({}).",
-                folder.display(),
-                session.id
-            );
+            if !quiet {
+                println!(
+                    "The Coordinator for {} is already running ({}).",
+                    folder.display(),
+                    session.id
+                );
+            }
         } else {
             let output = launch::reconnect(&client, &session, ReconnectMode::Background)
                 .await
                 .map_err(anyhow::Error::msg)?;
-            println!("Waking the Coordinator for {}: {output}", folder.display());
+            if !quiet { println!("Waking the Coordinator for {}: {output}", folder.display()); }
         }
         return Ok(());
     }
 
     let claude_json = paths::home_dir().join(".claude.json");
-    if trust(&claude_json, &folder)? {
+    if trust(&claude_json, &folder)? && !quiet {
         println!("Marked {} as trusted in ~/.claude.json", folder.display());
     }
     let files = prepare_files()?;
@@ -845,7 +855,7 @@ pub async fn start(folder: Option<PathBuf>) -> Result<()> {
     agents
         .write(&folder)
         .with_context(|| format!("writing .team/agents.json for {}", folder.display()))?;
-    println!("{}", agents.describe());
+    if !quiet { println!("{}", agents.describe()); }
 
     let plan = launch::start_coordinator_plan(&folder, &files, &config, None, sandboxed)
         .map_err(anyhow::Error::msg)?;
@@ -913,7 +923,7 @@ pub async fn start(folder: Option<PathBuf>) -> Result<()> {
         output = out;
     }
 
-    println!("Started the Coordinator for {}: {output}", folder.display());
+    if !quiet { println!("Started the Coordinator for {}: {output}", folder.display()); }
     Ok(())
 }
 

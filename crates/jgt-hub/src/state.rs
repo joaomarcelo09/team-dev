@@ -475,6 +475,12 @@ impl Hub {
         Ok(())
     }
 
+    pub(crate) fn has_attached_terminal(&self, session: &str) -> bool {
+        let mut attachments = self.terminal_attachments.lock().unwrap_or_else(|error| error.into_inner());
+        attachments.retain(|&pid, grant| procs::is_alive(pid, Some(grant.start)));
+        attachments.values().any(|grant| grant.session == session)
+    }
+
     pub(crate) fn has_terminal_attachment(&self, pid: i64, session: &str, conversation: &str) -> bool {
         let attachments = self.terminal_attachments.lock().unwrap_or_else(|error| error.into_inner());
         attachments.get(&pid).is_some_and(|grant| {

@@ -8,11 +8,13 @@ pub(super) fn routes() -> Router<SharedHub> {
     Router::new()
         .route("/v1/sessions/{id}/conversations", post(open))
         .route("/v1/sessions/{id}/conversations/next", get(next))
+        .route("/v1/sessions/{id}/conversations/terminal-attached", get(terminal_attached))
         .route("/v1/sessions/{id}/conversations/reconcile", post(reconcile))
         .route("/v1/sessions/{id}/conversations/{conversation}", get(get_conversation))
         .route("/v1/sessions/{id}/conversations/{conversation}/memory", post(memory))
         .route("/v1/sessions/{id}/conversations/{conversation}/messages", get(history).post(send))
         .route("/v1/sessions/{id}/conversations/{conversation}/turns", get(turns))
+        .route("/v1/sessions/{id}/conversations/{conversation}/activity", get(activity))
         .route("/v1/sessions/{id}/conversations/{conversation}/turns/{turn}/claim", post(claim))
         .route("/v1/sessions/{id}/conversations/{conversation}/turns/{turn}/input", get(input))
         .route("/v1/sessions/{id}/conversations/{conversation}/turns/{turn}/memory", post(turn_memory))
@@ -46,6 +48,12 @@ async fn worker_origin(State(hub): State<SharedHub>, Extension(origin): Extensio
 fn supervisor(origin: &SandboxOrigin) -> Result<(), HubError> {
     if !origin.0.supervisor || origin.1 { return Err(denied()); }
     Ok(())
+}
+
+async fn terminal_attached(State(hub): State<SharedHub>, Extension(origin): Extension<SandboxOrigin>, Path(session): Path<String>) -> ApiResult<bool> {
+    supervisor(&origin)?;
+    workspace(&hub, &session)?;
+    Ok(Json(hub.has_attached_terminal(&session)))
 }
 
 async fn next(State(hub): State<SharedHub>, Extension(origin): Extension<SandboxOrigin>, Path(session): Path<String>) -> ApiResult<Option<Turn>> {
@@ -178,6 +186,11 @@ async fn turn_memory(
         return Err(HubError::Conflict("turn is not running".into()));
     }
     Ok(Json(hub.db.conversation(&id)?.ok_or(HubError::NotFound("conversation"))?))
+}
+
+async fn activity(State(hub): State<SharedHub>, Path((session,id)): Path<(String,String)>) -> ApiResult<Turns> {
+    let conversation = authorized(&hub, &session, &id)?;
+    Ok(Json(Turns { turns: hub.db.workspace_activity(&conversation.workspace)? }))
 }
 
 async fn turns(State(hub): State<SharedHub>, Path((session,id)): Path<(String,String)>) -> ApiResult<Turns> {

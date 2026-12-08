@@ -310,6 +310,13 @@ impl Db {
         })
     }
 
+    pub fn workspace_activity(&self, workspace: &str) -> anyhow::Result<Vec<Turn>> {
+        self.with(|c| {
+            let mut stmt = c.prepare("SELECT t.id,t.conversation_id,CASE WHEN t.interrupted=1 AND t.status='running' THEN 'interrupted' WHEN t.status='running' AND (EXISTS(SELECT 1 FROM conversation_questions q WHERE q.turn_id=t.id AND q.status='pending' AND (q.expires_at IS NULL OR q.expires_at>?2)) OR EXISTS(SELECT 1 FROM questions q JOIN conversation_legacy_messages x ON x.message_id=q.message_id WHERE x.turn_id=t.id AND q.status='pending' AND (q.expires_at IS NULL OR q.expires_at>?2))) THEN 'waiting_for_approval' ELSE t.status END,t.acknowledged,t.created_at FROM conversation_turns t JOIN conversations c ON c.id=t.conversation_id WHERE c.workspace=?1 AND (t.status IN ('queued','running') OR t.id IN (SELECT recent.id FROM conversation_turns recent JOIN conversations rc ON rc.id=recent.conversation_id WHERE rc.workspace=?1 ORDER BY recent.id DESC LIMIT 200)) ORDER BY t.id")?;
+            stmt.query_map(params![workspace,now_ms()], turn)?.collect()
+        })
+    }
+
     pub fn next_workspace_turn(&self, workspace: &str) -> anyhow::Result<Option<Turn>> {
         self.with(|c| c.query_row("SELECT t.id,t.conversation_id,t.status,t.acknowledged,t.created_at FROM conversation_turns t JOIN conversations c ON c.id=t.conversation_id WHERE c.workspace=?1 AND t.status='queued' AND (c.kind='terminal' OR EXISTS(SELECT 1 FROM sessions s WHERE s.id=c.session_id AND s.status!='ended')) AND NOT EXISTS(SELECT 1 FROM conversation_turns running JOIN conversations active ON active.id=running.conversation_id WHERE active.workspace=?1 AND running.status='running' AND running.interrupted=0 AND (active.kind='terminal' OR EXISTS(SELECT 1 FROM sessions s WHERE s.id=active.session_id AND s.status!='ended'))) ORDER BY t.id LIMIT 1", [workspace], turn).optional())
     }
@@ -1398,6 +1405,9 @@ mod tests {
         let db = Db::open(&path).unwrap();
         let (_, origin, relay) = db.board::<_, rusqlite::Error>(|b| super::insert_worker_conversation_message(b.c, "w", "s", "delayed", &serde_json::json!({"relay_from":"w"}))).unwrap().unwrap();
         assert_eq!(origin.id, terminal.id);
+        assert!(db.terminal_messages(&terminal.id, None, 100).unwrap().iter().any(|m| m.message.body == "worker result" && m.message.meta.get("relay_from").is_some()));
+        let other = db.open_conversation("/other", "s", "terminal").unwrap();
+        assert!(!db.terminal_messages(&other.id, None, 100).unwrap().iter().any(|m| m.message.body == "worker result"));
         assert_eq!(relay.status, "queued");
         assert_eq!(db.terminal_messages(&terminal.id, None, 100).unwrap().last().unwrap().message.body, "delayed");
         drop(db);
@@ -1495,6 +1505,26 @@ mod tests {
         assert_eq!(db.terminal_input(&terminal.id, relay.id).unwrap().as_deref(), Some("worker result"));
         assert!(!db.desktop_messages("s", &desktop.id, None, 100).unwrap().iter().any(|m| m.message.body == "worker result"));
         assert!(db.board::<_, rusqlite::Error>(|b| super::insert_worker_conversation_message(b.c, "other", "s", "no", &serde_json::Value::Null)).unwrap().is_none());
+    }
+
+    #[test]
+    fn workspace_activity_shares_only_turn_state_and_tracks_approvals() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        create_session(&db, "s");
+        let terminal = db.open_conversation("/workspace", "s", "terminal").unwrap();
+        let attached = db.open_conversation("/workspace", "s", "terminal").unwrap();
+        assert_eq!(terminal.id, attached.id);
+        let turn = db.terminal_send(&terminal.id, "s", "private prompt").unwrap();
+        assert!(db.claim_turn(&terminal.id, turn.id).unwrap());
+        let req = QuestionRequest { kind: MessageKind::Permission, prompt: "private approval".into(), options: vec![], meta: serde_json::Value::Null, timeout_secs: Some(60) };
+        let question = db.terminal_question(&terminal.id, turn.id, "s", &req, 60).unwrap().unwrap();
+        let activity = db.workspace_activity("/workspace").unwrap();
+        assert_eq!(activity[0].status, "waiting_for_approval");
+        let serialized = serde_json::to_string(&activity).unwrap();
+        assert!(!serialized.contains("private"));
+        assert!(db.workspace_activity("/other").unwrap().is_empty());
+        assert!(db.terminal_answer(&terminal.id, turn.id, &question.id, "yes").unwrap());
+        assert_eq!(db.workspace_activity("/workspace").unwrap()[0].status, "running");
     }
 
     #[test]

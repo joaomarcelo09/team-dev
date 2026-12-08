@@ -153,7 +153,7 @@ fn terminal_operator_request(hub: &SharedHub, request: &Request) -> bool {
     let parts: Vec<_> = request.uri().path().split('/').collect();
     let (session, conversation) = match (request.method().as_str(), parts.as_slice()) {
         ("GET", ["", "v1", "sessions", session, "conversations", conversation])
-        | ("GET", ["", "v1", "sessions", session, "conversations", conversation, "messages" | "turns"])
+        | ("GET", ["", "v1", "sessions", session, "conversations", conversation, "messages" | "turns" | "activity"])
         | ("POST", ["", "v1", "sessions", session, "conversations", conversation, "messages"])
         | ("POST", ["", "v1", "sessions", session, "conversations", conversation, "turns", _, "read"])
         | ("GET", ["", "v1", "sessions", session, "conversations", conversation, "turns", _, "questions", _])
