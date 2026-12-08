@@ -61,7 +61,7 @@ fn reset_marker(folder: &Path, session_id: &str) -> PathBuf {
     folder.join(".team").join("codex").join("reset-notice").join(session_id)
 }
 
-fn read_thread(folder: &Path, external_id: &str) -> Option<String> {
+pub(crate) fn read_thread(folder: &Path, external_id: &str) -> Option<String> {
     std::fs::read_to_string(thread_file(folder, external_id)).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
 }
 
@@ -191,15 +191,17 @@ impl Supervisor {
             if left < 5 {
                 return Ok(vec![]);
             }
+            let wait = left.min(5);
             match self
                 .client
                 .get_long::<MessagesResponse>(
-                    &format!("/v1/sessions/{}/wait?timeout={left}", session.id),
-                    Duration::from_secs(left + 30),
+                    &format!("/v1/sessions/{}/wait?timeout={wait}", session.id),
+                    Duration::from_secs(wait + 30),
                 )
                 .await
             {
-                Ok(r) => return Ok(r.messages),
+                Ok(r) if !r.messages.is_empty() => return Ok(r.messages),
+                Ok(_) => continue,
                 Err(e @ jgt_core::ClientError::Status { .. }) => return Err(e.into()),
                 Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
             }
@@ -413,6 +415,16 @@ pub async fn run(args: CodexCoordinatorArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversation_threads_are_persisted_independently() {
+        let root = std::env::temp_dir().join(format!("jgt-codex-conversations-{}", std::process::id()));
+        write_thread(&root, "desktop", "desktop-thread").unwrap();
+        write_thread(&root, "terminal", "terminal-thread").unwrap();
+        assert_eq!(read_thread(&root, "desktop").as_deref(), Some("desktop-thread"));
+        assert_eq!(read_thread(&root, "terminal").as_deref(), Some("terminal-thread"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn the_first_prompt_carries_the_skill_its_files_and_the_handover() {

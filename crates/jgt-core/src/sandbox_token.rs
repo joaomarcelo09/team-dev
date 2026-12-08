@@ -15,9 +15,26 @@ pub const ENV: &str = "JGT_SANDBOX_TOKEN";
 /// Coordinator credential on the host listener. It never selects the sandbox socket.
 pub const HOST_ENV: &str = "JGT_HOST_COORDINATOR";
 pub const RESUME_ENV: &str = "JGT_RESUME_EXTERNAL";
+pub const EXECUTOR_ENV: &str = "JGT_EXECUTOR_CREDENTIAL";
+
+pub fn executor_from_env() -> Option<String> {
+    executor_credential(std::env::var(EXECUTOR_ENV)).ok().flatten()
+}
 
 pub fn coordinator_credential() -> Option<String> {
-    from_env().or_else(|| std::env::var(HOST_ENV).ok())
+    match executor_credential(std::env::var(EXECUTOR_ENV)) {
+        Ok(Some(token)) => Some(token),
+        Ok(None) => from_env().or_else(|| std::env::var(HOST_ENV).ok()),
+        Err(()) => None,
+    }
+}
+
+fn executor_credential(value: Result<String, std::env::VarError>) -> Result<Option<String>, ()> {
+    match value {
+        Ok(token) if valid_token(&token) => Ok(Some(token)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        _ => Err(()),
+    }
 }
 
 /// Private handoff from the hub to the host worker runner. Never passed into the sandbox.
@@ -46,7 +63,9 @@ pub fn dir(data_dir: &Path) -> PathBuf {
 
 /// The file holding one token under `data_dir`.
 pub fn file(data_dir: &Path, token: &str) -> PathBuf {
-    dir(data_dir).join(token)
+    use sha2::{Digest, Sha256};
+
+    dir(data_dir).join(format!("sha256-{:x}", Sha256::digest(token.as_bytes())))
 }
 
 /// The token in this process's environment, if this process runs inside a sandbox.
@@ -78,6 +97,10 @@ pub struct Launch {
     pub resume: bool,
     pub host: bool,
     pub harness: Option<crate::Harness>,
+    #[serde(default)]
+    pub executor_parent: Option<String>,
+    #[serde(default)]
+    pub supervisor: bool,
 }
 
 pub fn issue_launch(
@@ -106,6 +129,8 @@ pub fn issue_launch_for_harness(
         resume,
         host: false,
         harness: (role == Some(crate::COORDINATOR)).then_some(harness),
+        executor_parent: None,
+        supervisor: false,
     };
     store_launch(data_dir, launch)
 }
@@ -127,8 +152,44 @@ pub fn issue_host_coordinator(
         resume: resume.is_some(),
         host: true,
         harness: Some(harness),
+        executor_parent: None,
+        supervisor: false,
     };
     Ok(store_launch(data_dir, launch)?.0)
+}
+
+pub fn issue_workspace_supervisor(
+    data_dir: &Path,
+    project: &Path,
+    external_id: &str,
+    resume: bool,
+    harness: crate::Harness,
+    sandboxed: bool,
+) -> Result<(String, Launch), String> {
+    store_launch(data_dir, Launch {
+        id: random_token()?,
+        project: project.canonicalize().map_err(|_| "unknown coordinator project")?,
+        role: Some(crate::COORDINATOR.into()),
+        parent: None,
+        external_id: Some(external_id.into()),
+        resume,
+        host: !sandboxed,
+        harness: Some(harness),
+        executor_parent: None,
+        supervisor: true,
+    })
+}
+
+pub fn issue_conversation_executor(data_dir: &Path, parent: &Launch, external_id: &str) -> Result<(String, Launch), String> {
+    if parent.role.as_deref() != Some(crate::COORDINATOR) || parent.executor_parent.is_some() || external_id.is_empty() {
+        return Err("executor requires a coordinator launch".into());
+    }
+    let mut launch = parent.clone();
+    launch.id = random_token()?;
+    launch.external_id = Some(external_id.to_owned());
+    launch.executor_parent = Some(parent.id.clone());
+    launch.supervisor = false;
+    store_launch(data_dir, launch)
 }
 
 /// The trusted runner has selected the actual harness. Consume its private handoff before
@@ -160,7 +221,7 @@ fn store_launch(data_dir: &Path, launch: Launch) -> Result<(String, Launch), Str
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(directory.join(&token))
+        .open(file(data_dir, &token))
         .map_err(|_| "could not create sandbox launch record")?;
     let bytes = serde_json::to_vec(&launch).map_err(|_| "could not encode sandbox launch")?;
     file.write_all(&bytes)
@@ -173,7 +234,19 @@ pub fn launch(data_dir: &Path, token: &str) -> Option<Launch> {
         return None;
     }
     let path = file(data_dir, token);
-    let age = fs::metadata(&path).ok()?.modified().ok()?.elapsed().ok()?;
+    let (path, metadata) = match fs::symlink_metadata(&path) {
+        Ok(metadata) => (path, metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let legacy = dir(data_dir).join(token);
+            let metadata = fs::symlink_metadata(&legacy).ok()?;
+            (legacy, metadata)
+        }
+        Err(_) => return None,
+    };
+    if !metadata.is_file() {
+        return None;
+    }
+    let age = metadata.modified().ok()?.elapsed().ok()?;
     if age.as_millis() > MAX_AGE_MS as u128 {
         return None;
     }
@@ -189,7 +262,7 @@ pub fn project(data_dir: &Path, token: &str) -> Option<PathBuf> {
 /// filename nor bubblewrap's command line contains the bearer.
 pub fn mount_source(data_dir: &Path, token: &str) -> Result<PathBuf, String> {
     let launch = launch(data_dir, token).ok_or("invalid sandbox launch")?;
-    if launch.host {
+    if launch.supervisor || launch.host {
         return Err("host credential cannot be mounted".into());
     }
     let directory = data_dir.join("sandbox-bearers");
@@ -294,6 +367,42 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn malformed_executor_credential_never_falls_back() {
+        assert!(executor_credential(Ok("invalid".into())).is_err());
+        assert_eq!(executor_credential(Err(std::env::VarError::NotPresent)).unwrap(), None);
+        let placeholder = "a".repeat(64);
+        assert_eq!(executor_credential(Ok(placeholder.clone())).unwrap(), Some(placeholder));
+    }
+
+    #[test]
+    fn host_grants_are_not_mountable_and_bearers_are_not_in_record_names() {
+        let temp = TempDir::new();
+        let (token, parent) = issue_workspace_supervisor(
+            &temp.0, &temp.0, "coordinator", false, crate::Harness::Codex, false,
+        ).unwrap();
+        let (executor, _) = issue_conversation_executor(&temp.0, &parent, "coordinator").unwrap();
+        for bearer in [&token, &executor] {
+            assert!(!dir(&temp.0).join(bearer).exists());
+            assert!(file(&temp.0, bearer).is_file());
+            assert!(launch(&temp.0, bearer).is_some());
+            assert!(mount_source(&temp.0, bearer).is_err());
+        }
+        fs::rename(file(&temp.0, &token), dir(&temp.0).join(&token)).unwrap();
+        assert_eq!(launch(&temp.0, &token).unwrap().id, parent.id);
+    }
+
+    #[test]
+    fn executor_launch_is_bound_to_its_parent() {
+        let temp = TempDir::new();
+        let (_, parent) = issue_launch_for_harness(&temp.0, &temp.0, Some(crate::COORDINATOR), None, Some("coordinator"), true, crate::Harness::Codex).unwrap();
+        let (_, executor) = issue_conversation_executor(&temp.0, &parent, "coordinator").unwrap();
+        assert_eq!(executor.executor_parent.as_deref(), Some(parent.id.as_str()));
+        assert_eq!(executor.project, parent.project);
+        assert_eq!(executor.harness, parent.harness);
+        assert!(issue_conversation_executor(&temp.0, &executor, "coordinator").is_err());
     }
 
     #[test]

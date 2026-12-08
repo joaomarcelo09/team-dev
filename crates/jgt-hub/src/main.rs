@@ -64,6 +64,7 @@ async fn main() -> Result<()> {
         Config::try_create_default_if_missing(&paths::config_path()).context("initializing new host settings")?;
     }
     let db = db::Db::open(&db_path).with_context(|| format!("opening {}", db_path.display()))?;
+    db.interrupt_claimed_turns()?;
     // Waiters from a previous run are gone; their hooks re-park when they reconnect.
     let reset = db.reset_listening()?;
     if reset > 0 {
@@ -95,7 +96,7 @@ async fn main() -> Result<()> {
     let wait_stop = |mut stopped: tokio::sync::watch::Receiver<bool>| async move {
         let _ = stopped.wait_for(|stop| *stop).await;
     };
-    let server = axum::serve(listener, routes::router(hub.clone()))
+    let server = axum::serve(listener, routes::router(hub.clone()).into_make_service_with_connect_info::<routes::SandboxPeer>())
         .with_graceful_shutdown(wait_stop(stopped.clone()));
     let sandbox_server = axum::serve(sandbox_listener, routes::sandbox_router(hub).into_make_service_with_connect_info::<routes::SandboxPeer>())
         .with_graceful_shutdown(wait_stop(stopped.clone()));

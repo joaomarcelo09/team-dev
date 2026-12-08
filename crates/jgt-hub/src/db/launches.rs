@@ -1,8 +1,23 @@
 //! Host-issued launches and their one-time association with registered sessions.
-use super::{Board, Registration, SESSION_COLUMNS, session_from_row};
+use super::{Board, LEGACY_COORDINATOR_HANDOFF, Registration, SESSION_COLUMNS, session_from_row};
 use crate::state::{HubError, HubResult};
 use jgt_core::{Session, SessionStatus, now_ms, sandbox_token::Launch};
 use rusqlite::{OptionalExtension, params};
+
+pub(super) const EXECUTOR_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS conversation_executors (
+    launch_id TEXT PRIMARY KEY,
+    parent_launch_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    turn_id INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    retired INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS current_conversation_executor ON conversation_executors(turn_id) WHERE retired=0;
+";
+
+pub(super) const SUPERVISOR_SCHEMA: &str =
+    "ALTER TABLE sandbox_launches ADD COLUMN supervisor INTEGER NOT NULL DEFAULT 0;";
 
 pub(super) const LAUNCH_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS sandbox_launches (
@@ -32,6 +47,30 @@ BEGIN UPDATE sandbox_launches SET retired = 1 WHERE task_id = NEW.id; END;
 ";
 
 impl Board<'_> {
+    pub fn reserve_conversation_executor(&self, launch: &Launch, parent: &Launch, session: &Session, conversation: &str, turn: i64) -> HubResult<()> {
+        let denied = || HubError::Forbidden("executor does not belong to the active coordinator turn".into());
+        if !parent.supervisor || launch.supervisor || launch.id == parent.id || launch.executor_parent.as_deref() != Some(parent.id.as_str()) || parent.executor_parent.is_some() || launch.project != parent.project || launch.host != parent.host || launch.harness != parent.harness
+            || launch.role.as_deref() != Some(jgt_core::COORDINATOR)
+            || parent.role.as_deref() != Some(jgt_core::COORDINATOR)
+            || launch.external_id.as_deref() != Some(session.external_id.as_str())
+            || launch.parent.is_some() || parent.parent.is_some() || !session.is_coordinator()
+        {
+            return Err(denied());
+        }
+        let valid: bool = self.c.query_row("SELECT EXISTS(SELECT 1 FROM sandbox_launches p JOIN sessions s ON s.id=p.session_id JOIN conversations c ON c.id=?3 JOIN conversation_turns t ON t.conversation_id=c.id WHERE p.id=?1 AND p.retired=0 AND p.supervisor=1 AND s.id=?2 AND s.role='coordinator' AND s.status!='ended' AND c.workspace=?4 AND t.id=?5 AND t.claim_owner=p.id AND t.status='running' AND t.interrupted=0 AND NOT EXISTS(SELECT 1 FROM sessions newer WHERE newer.role='coordinator' AND newer.status!='ended' AND COALESCE(newer.sandbox_project,newer.cwd)=c.workspace AND (newer.created_at>s.created_at OR (newer.created_at=s.created_at AND newer.id>s.id))))", params![parent.id,session.id,conversation,launch.project.to_string_lossy(),turn], |row| row.get(0))?;
+        if !valid { return Err(denied()); }
+        self.c.execute("INSERT INTO conversation_executors (launch_id,parent_launch_id,conversation_id,turn_id,session_id) VALUES (?1,?2,?3,?4,?5)", params![launch.id,parent.id,conversation,turn,session.id])?;
+        Ok(())
+    }
+
+    pub fn conversation_executor(&self, launch: &str) -> rusqlite::Result<Option<(String, i64, String)>> {
+        self.c.query_row("SELECT e.conversation_id,e.turn_id,e.session_id FROM conversation_executors e JOIN sandbox_launches p ON p.id=e.parent_launch_id JOIN sessions s ON s.id=e.session_id JOIN conversations c ON c.id=e.conversation_id JOIN conversation_turns t ON t.id=e.turn_id AND t.conversation_id=c.id WHERE e.launch_id=?1 AND t.claim_owner=p.id AND e.retired=0 AND p.retired=0 AND p.session_id=e.session_id AND s.role='coordinator' AND s.status!='ended' AND t.status='running' AND t.interrupted=0 AND NOT EXISTS(SELECT 1 FROM sessions newer WHERE newer.role='coordinator' AND newer.status!='ended' AND COALESCE(newer.sandbox_project,newer.cwd)=c.workspace AND (newer.created_at>s.created_at OR (newer.created_at=s.created_at AND newer.id>s.id)))", [launch], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()
+    }
+
+    pub fn is_conversation_executor(&self, launch: &str) -> rusqlite::Result<bool> {
+        self.c.query_row("SELECT EXISTS(SELECT 1 FROM conversation_executors WHERE launch_id=?1)", [launch], |row| row.get(0))
+    }
+
     pub(super) fn authorize_registration(
         &self,
         r: &Registration,
@@ -47,6 +86,16 @@ impl Board<'_> {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
+        let supervisor = launch.is_some_and(|launch| launch.supervisor);
+        if let Some(session) = previous.filter(|session| session.uses_workspace_scheduler()) {
+            let same_process = session.pid == r.pid && session.pid_start == r.pid_start;
+            if (supervisor || !same_process) && !session.process_has_exited().unwrap_or(false) {
+                return Err(HubError::Conflict("the existing Coordinator still owns the workspace".into()));
+            }
+            if !supervisor && session.ended_reason.as_deref() == Some(LEGACY_COORDINATOR_HANDOFF) {
+                return Err(denied());
+            }
+        }
         let Some(launch) = launch else {
             if reserved.is_some() || previous.is_some_and(|s| s.sandbox_project.is_some()) {
                 return Err(denied());
@@ -63,6 +112,16 @@ impl Board<'_> {
                 .is_some_and(|id| id != r.external_id)
         {
             return Err(denied());
+        }
+        if launch.supervisor {
+            let owner: Option<String> = self.c.query_row(
+                "SELECT id FROM sessions WHERE cwd=?1 AND role='coordinator' AND status!='ended'
+                 ORDER BY created_at DESC,id DESC LIMIT 1",
+                [launch.project.to_string_lossy()], |row| row.get(0),
+            ).optional()?;
+            if owner.is_some() && owner.as_deref() != previous.map(|session| session.id.as_str()) {
+                return Err(denied());
+            }
         }
         if let Some((id, owner)) = &reserved
             && id == &launch.id
@@ -118,14 +177,21 @@ impl Board<'_> {
                 return Err(denied());
             }
             self.c.execute(
-                "INSERT INTO sandbox_launches(id, external_id) VALUES(?1,?2)",
-                params![launch.id, r.external_id],
+                "INSERT INTO sandbox_launches(id, external_id, supervisor) VALUES(?1,?2,?3)",
+                params![launch.id, r.external_id, launch.supervisor],
             )?;
         }
         if r.role == Some("reviewer") && !self.current_parent(r.parent_id, r.sandbox_project)? {
             return Err(denied());
         }
         Ok(())
+    }
+
+    pub fn supervised(&self, session: &str) -> rusqlite::Result<bool> {
+        self.c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sandbox_launches WHERE session_id=?1 AND retired=0 AND supervisor=1)",
+            [session], |row| row.get(0),
+        )
     }
 
     pub fn current_parent(

@@ -55,7 +55,9 @@ impl WaitQuery {
 }
 
 pub fn router(hub: SharedHub) -> Router {
-    shared_routes(hub.clone()).layer(axum::middleware::from_fn_with_state(hub, authorize_host))
+    shared_routes(hub.clone())
+        .route("/v1/sessions/{id}/terminal-attach", post(conversations::attach_terminal).with_state(hub.clone()))
+        .layer(axum::middleware::from_fn_with_state(hub, authorize_host))
 }
 
 fn shared_routes(hub: SharedHub) -> Router {
@@ -72,6 +74,7 @@ fn shared_routes(hub: SharedHub) -> Router {
         .route("/v1/workspaces", delete(delete_workspace))
         .route("/v1/sessions/{id}/claim-coordinator", post(claim_coordinator_handler))
         .route("/v1/sessions/{id}/state", post(set_state))
+        .route("/v1/sessions/{id}/native-submit", post(native_submit))
         .route("/v1/sessions/{id}/end", post(end_session))
         .route("/v1/sessions/{id}/messages", get(list_messages).post(agent_message))
         .route("/v1/sessions/{id}/send", post(send))
@@ -169,8 +172,18 @@ struct ListQuery {
     archived: bool,
 }
 
-async fn list_sessions(State(hub): State<SharedHub>, Query(q): Query<ListQuery>) -> ApiResult<SessionsResponse> {
-    Ok(Json(SessionsResponse { sessions: hub.db.sessions(q.archived)? }))
+async fn list_sessions(
+    State(hub): State<SharedHub>,
+    origin: Option<Extension<SandboxOrigin>>,
+    actor: RequestSession,
+    Query(q): Query<ListQuery>,
+) -> ApiResult<SessionsResponse> {
+    let mut sessions = hub.db.sessions(q.archived)?;
+    if origin.is_some_and(|Extension(origin)| origin.0.executor_parent.is_some()) {
+        let Extension(actor) = actor.ok_or_else(denied)?;
+        sessions.retain(|session| session.id == actor.id || session.parent_id.as_deref() == Some(&actor.id));
+    }
+    Ok(Json(SessionsResponse { sessions }))
 }
 
 async fn register(
@@ -189,6 +202,12 @@ async fn register(
             {
                 return Err(denied());
             }
+            if launch.supervisor {
+                let pid = peer.and_then(|Extension(info)| info.0.pid()).ok_or_else(denied)?;
+                if sandbox || req.pid != Some(pid) {
+                    return Err(denied());
+                }
+            }
             if sandbox {
                 req.pid = req
                     .pid
@@ -204,8 +223,18 @@ async fn register(
     Ok(Json(session))
 }
 
-async fn get_session(State(hub): State<SharedHub>, Path(id): Path<String>) -> ApiResult<jgt_core::Session> {
-    Ok(Json(hub.session(&id)?))
+async fn get_session(
+    State(hub): State<SharedHub>, origin: Option<Extension<SandboxOrigin>>, actor: RequestSession,
+    Path(id): Path<String>,
+) -> ApiResult<jgt_core::Session> {
+    let session = hub.session(&id)?;
+    if origin.is_some_and(|Extension(origin)| origin.0.executor_parent.is_some()) {
+        let Extension(actor) = actor.ok_or_else(denied)?;
+        if session.id != actor.id && session.parent_id.as_deref() != Some(&actor.id) {
+            return Err(denied());
+        }
+    }
+    Ok(Json(session))
 }
 
 #[derive(Deserialize)]
@@ -271,6 +300,22 @@ async fn set_state(
     Ok(Json(hub.set_state(&id, &req)?))
 }
 
+async fn native_submit(
+    State(hub): State<SharedHub>,
+    actor: RequestSession,
+    Path(id): Path<String>,
+    Json(req): Json<SendRequest>,
+) -> ApiResult<jgt_core::Message> {
+    let session = hub.session(&id)?;
+    if !session.is_coordinator() || !session.status.is_connected() {
+        return Err(denied());
+    }
+    if actor.as_ref().is_some_and(|Extension(actor)| actor.id != id) {
+        return Err(denied());
+    }
+    Ok(Json(hub.send_from_user(&id, &req.text)?))
+}
+
 async fn end_session(
     State(hub): State<SharedHub>,
     Path(id): Path<String>,
@@ -303,8 +348,30 @@ async fn list_messages(
 async fn agent_message(
     State(hub): State<SharedHub>,
     Path(id): Path<String>,
+    origin: Option<Extension<SandboxOrigin>>,
     Json(req): Json<AgentMessageRequest>,
 ) -> ApiResult<jgt_core::Message> {
+    if let Some(Extension(origin)) = origin
+        && origin.0.executor_parent.is_some()
+    {
+        let (conversation, turn, session) = hub.db.board::<_, rusqlite::Error>(|b| b.conversation_executor(&origin.0.id))?.ok_or_else(denied)?;
+        if session != id || req.body.trim().is_empty() { return Err(denied()); }
+        let target = hub.db.conversation(&conversation)?.ok_or_else(denied)?;
+        if target.kind == "desktop" {
+            let message = hub.db.desktop_agent_message(&conversation, turn, &id, &req)?.ok_or_else(denied)?;
+            hub.emit_message(&message);
+            hub.emit_session(&id);
+            hub.bump();
+            crate::notifier::message(&hub, &hub.session(&id)?, &message);
+            return Ok(Json(message));
+        }
+        let message = hub.db.terminal_agent_message(&conversation, turn, &id, &req)?.ok_or_else(denied)?;
+        if let (Some(conversation), Some(turn)) = (hub.db.conversation(&conversation)?, hub.db.conversation_turn(&conversation, turn)?) {
+            hub.emit_turn(&conversation, &turn);
+        }
+        hub.bump();
+        return Ok(Json(message));
+    }
     Ok(Json(hub.agent_message(&id, &req)?))
 }
 
@@ -336,7 +403,19 @@ async fn relay(
     Ok(Json(hub.relay(&id, &req)?))
 }
 
-async fn take(State(hub): State<SharedHub>, Path(id): Path<String>) -> ApiResult<MessagesResponse> {
+async fn take(
+    State(hub): State<SharedHub>,
+    origin: Option<Extension<SandboxOrigin>>,
+    Path(id): Path<String>,
+) -> ApiResult<MessagesResponse> {
+    if let Some(Extension(origin)) = origin
+        && origin.0.executor_parent.is_some()
+    {
+        let (conversation, _, _) = hub.db.board::<_, rusqlite::Error>(|b| b.conversation_executor(&origin.0.id))?.ok_or_else(denied)?;
+        if conversation != format!("desktop:{id}") {
+            return Ok(Json(MessagesResponse { messages: vec![] }));
+        }
+    }
     Ok(Json(MessagesResponse { messages: hub.take(&id)? }))
 }
 

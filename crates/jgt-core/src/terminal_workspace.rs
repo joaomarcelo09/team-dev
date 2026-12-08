@@ -205,6 +205,18 @@ impl TerminalWorkspace {
         Ok(())
     }
 
+    pub async fn attach(&self, client: &HubClient, session: &Session) -> Result<crate::api::Conversation, String> {
+        self.authorize_session(session)?;
+        client.post(
+            &format!("/v1/sessions/{}/terminal-attach", session.id),
+            &crate::api::OpenConversationRequest {
+                workspace: self.project.to_string_lossy().into_owned(),
+                kind: "terminal".into(),
+                allow_unsandboxed: self.allow_unsandboxed,
+            },
+        ).await.map_err(|error| error.to_string())
+    }
+
     pub fn spawn(&self, plan: &LaunchPlan, config: &Config) -> Result<String, String> {
         self.check_policy()?;
         if plan.cwd.as_deref() != Some(self.project.as_path()) {

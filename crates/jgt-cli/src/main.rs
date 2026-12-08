@@ -4,6 +4,7 @@
 mod agents;
 mod auto_reset;
 mod codex_coordinator;
+mod workspace_scheduler;
 mod commands;
 mod hooks;
 mod git_flow;
@@ -59,6 +60,8 @@ enum Command {
     /// Runs a Coordinator on Codex, one turn at a time (started by `start` and reconnect).
     #[command(hide = true)]
     CodexCoordinator(codex_coordinator::CodexCoordinatorArgs),
+    #[command(hide = true)]
+    WorkspaceScheduler(workspace_scheduler::Args),
     /// Legacy token storage; Git workers use the host's gh or glab login.
     GitToken {
         /// Registered team project; defaults to the current directory.
@@ -120,7 +123,7 @@ enum Command {
     Reconnect {
         /// Session id, id prefix or title.
         session: String,
-        /// Open it in a terminal instead of the background.
+        /// Open a native terminal for sessions that support it. Claude Coordinators use the workspace scheduler.
         #[arg(long)]
         terminal: bool,
     },
@@ -176,6 +179,7 @@ async fn main() {
         Command::Workers { parent } => workers::list(parent).await,
         Command::WorkerRun(args) => workers::run(args).await,
         Command::CodexCoordinator(args) => codex_coordinator::run(args).await,
+        Command::WorkspaceScheduler(args) => workspace_scheduler::run(args).await,
         Command::GitToken { project } => scoped_git::install(project),
         Command::ScopedGitRun { host, repository, provider, command } => scoped_git::run(host, repository, provider, command),
         Command::Snapshot(args) => snapshot::run(args).await,
