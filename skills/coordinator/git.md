@@ -41,7 +41,8 @@ Before any commit, push, pull request or merge, run `jg-team-dev git-policy` fir
 
 Outside the prerequisite fetch and review-boundary procedures below, Git state changes only through the `git-coder`, and only when:
 
-1. the reviewer approved the change, the card is past Review, and local tests passed in team mode (a
+1. the review gate passed (reviewer approval or the hub's three-completed-review rule), the card
+   is past Review, and local tests passed in team mode (a
    default-team Git column, or independent To merge / Done); "review skipped: <why>" on the card
    meets the "reviewer approved" gate (then say "reviewed: skipped (<why>)"); say so if a gate was
    skipped, and why,
@@ -91,7 +92,9 @@ other Claude/model/tool attribution.
 
 Never commit, merge or push on the default branch, never force-push (`--force`,
 `--force-with-lease`, `+refspec`), never rewrite published history or delete branches the team did
-not create. Treat `PR_LINK_REQUIRED` and bounded waiting as handoffs, not failed Git steps. For actual failures such as a rejected push, missing authentication or merge conflict, stop and report the completed steps and actionable blocker. Default-team approval requirements remain unchanged.
+not create. Treat `PR_LINK_REQUIRED` and bounded waiting as handoffs. For an independent PR with
+a verified merge conflict, follow the repair procedure below. Report other Git failures with the
+completed steps and actionable blocker. Default-team approval requirements remain unchanged.
 
 If a coder stops because its base lacks merged prerequisites, fetch the
 trusted origin default branch using a fetch-only Git-coder on that task. Read the
@@ -135,6 +138,28 @@ Use the same move for a review-only card routed into To merge before any Git wor
 The hub preserves the prior result in the activity log and opens a fresh review cycle. A task
 whose specification requires human live-gameplay observations needs those observations before
 completion. This flow does not apply when there are implementation changes to ship.
+
+## Independent merge-conflict repair
+
+When an independent GitHub PR reports a merge conflict, keep the existing task branch, PR and
+run. Send a fetch-only Git-coder to run `jg-team-dev snapshot --task JGT-n --fetch-base` while
+the card is in To merge. After that worker finishes, move the card to Working with
+`reason="merge conflict: <full fetched default commit ID>"`. The hub checks the open PR, its
+reviewed head, the exact default base, the clean task worktree, and the WIP slot. This starts a
+new review cycle while preserving the prior review events and linked findings.
+
+Run `jg-team-dev snapshot --task JGT-n --begin` before modifying the task worktree. Authorize a
+Git-coder to prepare the merge on that worktree with
+`git merge --no-ff --no-commit --no-autostash <verified default commit ID>`.
+Leave the operation in progress. Brief one coder to resolve the conflicts within the approved
+scope, then have a Git-coder stage the exact resolution in the task worktree. Move to Review and
+ask the reviewer to check the resolution against both the original task head and the pinned
+default parent. Record the actual result and save it with `jg-team-dev snapshot --task JGT-n`.
+The saved boundary includes both parents. Use `commit-boundary` for the reviewed tree, then push
+normally to the same branch and run fresh CI and provider checks on the existing PR.
+
+Never rebase, force-push, commit conflict markers, or close and replace the existing PR. Keep
+unrelated findings on their existing cards.
 
 ## Review boundary commits
 
@@ -299,15 +324,15 @@ check the actual live policy and tools.
      - When the user drags the card forward along the line, the hub tells you which steps were
        approved; run them with the `git-coder`.
      - When moving a card out of a git column whose switch is OFF yourself: with the user's OK, call `task_move done reason="<quote>"`; run the returned git_steps (they include the step just OK'd).
-     - **When a step fails** (other than the independent handoffs and deferred cleanup above; the git-coder ends `blocked` or `failed`: push rejected, `gh` not
-       logged in, merge conflict, the branch name already exists), the card may sit
+     - **When a step fails** outside the independent handoff, merge repair and deferred cleanup
+       procedures (for example, a rejected push, missing provider login or branch name collision), the card may sit
        further along than the repository. You cannot move it back: tell the user with `chat_ask`
        what failed, where the card is and what is still not done. For independent teams report the blocker without a routine approval question. Never retry with force.
      - **A legacy default-team To push card** (from before the pull-request flow) whose
        `jgt/<key>` branch no longer exists was already merged into the local default branch. The team does not push
        that branch: start no git-coder, and ask the user with `chat_ask` to push it themselves
        and move the card to Done.
-     - A verified independent CI failure is the only team-initiated route from a git column back
+     - A verified independent CI failure or merge conflict can route a card from To merge back
        to Working; all other backward Git-stage moves retain their existing gates.
      - Git columns do not count toward the WIP limit (the work is finished; only git steps await OK).
      - On reaching Done: `jg-team-dev run finish`, then tell the user the task is finished (and

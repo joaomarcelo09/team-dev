@@ -110,14 +110,31 @@ fn forbidden(path: &str) -> bool {
             .any(|part| matches!(part, ".aws" | ".azure" | ".gcloud"))
 }
 
-fn secret_line(line: &str) -> bool {
+fn is_rust_usage_counter(path: &str, key: &str, value: &str) -> bool {
+    let field = key.trim();
+    if !path.ends_with(".rs") || !matches!(field, "tokens_in" | "tokens_out") {
+        return false;
+    }
+    let Some((receiver, member)) = value.trim().trim_end_matches(',').split_once('.') else {
+        return false;
+    };
+    member == field
+        && receiver.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && receiver.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+fn secret_line(path: &str, line: &str) -> bool {
     let upper = line.to_ascii_uppercase();
     if upper.contains("-----BEGIN ") && upper.contains("PRIVATE KEY-----") {
         return true;
     }
-    let Some((key, value)) = line.split_once('=').or_else(|| line.split_once(':')) else {
+    let assignment = line.split_once('=');
+    let Some((key, value)) = assignment.or_else(|| line.split_once(':')) else {
         return false;
     };
+    if assignment.is_none() && is_rust_usage_counter(path, key, value) {
+        return false;
+    }
     let key = key.to_ascii_uppercase();
     if !["API_KEY", "SECRET", "TOKEN", "PASSWORD"]
         .iter()
@@ -237,7 +254,7 @@ fn safety(dir: &Path, plan: &CommitPlan) -> Result<()> {
                     .lines()
                     .filter_map(|l| l.strip_prefix('+'))
                     .filter(|l| !l.starts_with("++"))
-                    .any(secret_line),
+                    .any(|line| secret_line(path, line)),
                 "possible literal secret in file: {path}"
             );
         }
@@ -254,7 +271,8 @@ fn verify(
     author: Option<&GitAuthor>,
 ) -> Result<()> {
     ensure!(
-        git(dir, &["rev-list", "--parents", "-n", "1", id])? == format!("{id} {parent}")
+        git(dir, &["rev-list", "--parents", "-n", "1", id])?.split_whitespace()
+            .eq([id, parent].into_iter().chain(round.merge_parent.as_deref()))
             && commit_tree(dir, id)? == round.tree,
         "round {} commit differs from saved tree or parent",
         round.number
@@ -455,6 +473,15 @@ fn execute(
     }
     let _lock = RepoLock::take(dir)?;
     let plan = resumable_plan(dir, key)?;
+    let saved_merge_parent = plan.rounds.iter().find_map(|round| round.merge_parent.as_deref());
+    let merge_path = git(dir, &["rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"])?;
+    let live_merge = match fs::read_to_string(&merge_path) {
+        Ok(parent) => Some(parent.trim().to_owned()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(live_merge.as_deref().is_none_or(|parent| Some(parent) == saved_merge_parent),
+        "in-progress merge differs from the saved merge boundary");
     let saved_refs = refs(dir, &epoch_prefix(key, plan.epoch))?
         .into_iter()
         .filter(|name| !name.contains("/commits/"))
@@ -535,6 +562,11 @@ fn execute(
         } else {
             let scratch = Scratch::new(dir, &parent)?;
             git(&scratch.path, &["read-tree", "--reset", "-u", &round.tree])?;
+            if let Some(merge_parent) = &round.merge_parent {
+                let git_dir = git(&scratch.path, &["rev-parse", "--absolute-git-dir"])?;
+                fs::write(Path::new(&git_dir).join("MERGE_HEAD"), format!("{merge_parent}\n"))?;
+                fs::write(Path::new(&git_dir).join("MERGE_MODE"), "no-ff")?;
+            }
             let mut args = Vec::new();
             if let Some(author) = author {
                 args.extend([
@@ -614,6 +646,11 @@ fn execute(
         verified.iter().map(|v| &v.commit).eq(commits.iter()),
         "final committed chain changed"
     );
+    if let Some(parent) = &live_merge {
+        ensure!(fs::read_to_string(merge_path)?.trim() == parent,
+            "merge state changed while committing");
+        git(dir, &["merge", "--quit"])?;
+    }
     Ok(Output {
         task: key.into(),
         branch: branch.into(),
@@ -1079,6 +1116,32 @@ mod tests {
     }
 
     #[test]
+    fn merge_repair_commits_the_exact_saved_tree_with_both_parents_and_retries() {
+        let mut repo = Repo::new(1);
+        let task_head = repo.run(1).unwrap().head;
+        git(&repo.path, &["checkout", "-qb", "main", &repo.base]).unwrap();
+        fs::write(repo.path.join("file"), "upstream\n").unwrap();
+        git(&repo.path, &["commit", "-qam", "upstream"]).unwrap();
+        let upstream = head_commit(&repo.path).unwrap();
+        git(&repo.path, &["checkout", "-q", "task"]).unwrap();
+        assert_eq!(crate::snapshot::begin_round(&repo.path, "JGT-1", 1).unwrap(), 2);
+        assert!(git(&repo.path, &["merge", "--no-ff", "--no-commit", &upstream]).is_err());
+        assert!(crate::snapshot::save_verified_round(&repo.path, "JGT-1", 1, false,
+            Some((&task_head, &upstream))).is_err());
+        fs::write(repo.path.join("file"), "reviewed resolution\n").unwrap();
+        git(&repo.path, &["add", "file"]).unwrap();
+        crate::snapshot::save_verified_round(&repo.path, "JGT-1", 1, false,
+            Some((&task_head, &upstream))).unwrap();
+        repo.subjects = BTreeMap::from([(2, "fix(app): round 2 - resolve conflict".into())]);
+        let result = repo.run(1).unwrap();
+        assert_eq!(git(&repo.path, &["show", "-s", "--format=%P", &result.head]).unwrap(),
+            format!("{task_head} {upstream}"));
+        assert_eq!(git(&repo.path, &["status", "--porcelain"]).unwrap(), "");
+        assert!(target(&repo.path, "MERGE_HEAD").unwrap().is_none());
+        assert_eq!(repo.run(1).unwrap().head, result.head);
+    }
+
+    #[test]
     fn commits_exact_rounds_runs_hooks_and_retries_without_duplicates() {
         let repo = Repo::new(2);
         repo.hook("pre-commit", "git diff --cached --quiet && exit 1\ngit rev-parse HEAD^{tree} >> \"$(git rev-parse --git-common-dir)/observed-parents\"");
@@ -1311,8 +1374,8 @@ mod tests {
 
     #[test]
     fn secret_checks_reject_sensitive_files_and_literal_values() {
-        assert!(!secret_line("API_KEY=example-placeholder"));
-        assert!(secret_line("TOKEN='a9B7c5D3e1F0g2H4'"));
+        assert!(!secret_line("settings.txt", "API_KEY=example-placeholder"));
+        assert!(secret_line("settings.txt", "TOKEN='a9B7c5D3e1F0g2H4'"));
         for line in [
             "TOKEN=process.env.API_TOKEN",
             "PASSWORD=your_password",
@@ -1320,7 +1383,19 @@ mod tests {
             "the TOKEN variable is required",
             "TOKEN=${TOKEN}",
         ] {
-            assert!(!secret_line(line), "{line}");
+            assert!(!secret_line("settings.txt", line), "{line}");
+        }
+        for line in ["tokens_in: outcome.tokens_in,", "tokens_out: outcome.tokens_out,"] {
+            assert!(!secret_line("scheduler.rs", line));
+            assert!(secret_line("settings.yaml", line));
+        }
+        for line in [
+            "tokens_in: \"a9B7c5D3e1F0g2H4\",",
+            "tokens_out: \"outcome.tokens_out\",",
+            "tokens_in = outcome.tokens_in;",
+            "api_token: outcome.tokens_out,",
+        ] {
+            assert!(secret_line("scheduler.rs", line));
         }
         for name in [
             ".env.production",

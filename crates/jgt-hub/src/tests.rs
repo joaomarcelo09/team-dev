@@ -2625,6 +2625,7 @@ mod board {
         on_verify: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
         tree: std::sync::Mutex<Option<ReviewedTree>>,
         pipeline_state: std::sync::Mutex<Option<jgt_core::pipeline::CheckState>>,
+        conflict_heads: Option<(String, String)>,
     }
 
     struct FakeRepositoryResolver {
@@ -2659,11 +2660,17 @@ mod board {
                 on_verify: std::sync::Mutex::new(None),
                 tree: std::sync::Mutex::new(None),
                 pipeline_state: std::sync::Mutex::new(None),
+                conflict_heads: None,
             }
         }
     }
 
     impl MergeVerifier for FakeMergeVerifier {
+        fn merge_conflict(&self, expected: &ExpectedPullRequest, head: &str, base: &str, base_branch: &str) -> Result<bool, MergeVerificationError> {
+            Ok(expected.number == 109 && base_branch == "main"
+                && self.conflict_heads.as_ref().is_some_and(|(h, b)| h == head && b == base))
+        }
+
         fn pipeline(&self, expected: &ExpectedPullRequest, head: &str) -> jgt_core::pipeline::PipelineObservation {
             use jgt_core::pipeline::{PipelineCheck, PipelineEvidence, PipelineIdentity, PipelineObservation};
             let state = *self.pipeline_state.lock().unwrap();
@@ -7330,6 +7337,58 @@ mod board {
         let reviewed = t.pass(&task, ReviewDecision::Approved, vec![]);
         let moved = t.mv_full(&reviewed, Done).unwrap();
         assert_eq!(moved.branch.as_deref(), Some("feature/jgt-1"));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn merge_conflict_reopens_the_bound_pr_without_replacing_it_or_counting_a_ci_fix() {
+        let folder = temp_project("merge-conflict-repair");
+        let t = team_in(folder.to_str().unwrap());
+        set_team_type(&t, TeamType::Independent);
+        let task = t.working("repair conflicting pull request");
+        let head = boundary_fixture(&task, 1);
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&folder).args(args).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["commit", "--allow-empty", "-qm", "new default base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        git(&["update-ref", "refs/remotes/origin/main", &base]);
+        git(&["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+        t.pass(&task, ReviewDecision::Approved, vec![]);
+        assert_eq!(t.mv(&task, Done).unwrap().status, ToMerge);
+        let mut patch = PatchTaskRequest::new(t.coordinator());
+        patch.pr_url = Some(Some("https://example.test/org/project/pull/109".into()));
+        t.hub.patch_task(&task.id, None, &patch).unwrap();
+        let mut verifier = FakeMergeVerifier::new(&t.ws, Ok(Some("org/project".into())), Ok(None));
+        verifier.conflict_heads = Some((head.clone(), base.clone()));
+        t.hub.set_merge_verifier_for_test(std::sync::Arc::new(verifier));
+        assert!(t.mv_with_reason(&task, Working, &format!("merge conflict: {head}")).is_err());
+        let draft = folder.join(".team/worktrees").join(task.key.to_lowercase()).join("draft");
+        std::fs::write(&draft, "unfinished").unwrap();
+        assert!(t.mv_with_reason(&task, Working, &format!("merge conflict: {base}")).is_err());
+        std::fs::remove_file(draft).unwrap();
+        let reopened = t.mv_with_reason(&task, Working, &format!("merge conflict: {base}")).unwrap();
+        assert_eq!(reopened.task.status, Working);
+        assert_eq!(reopened.task.pr_url.as_deref(), Some("https://example.test/org/project/pull/109"));
+        assert!(reopened.task.review_result.is_none());
+        assert!(!reopened.task.pipeline_fix_active);
+        assert!(t.events(&task).iter().any(|e| e.meta["merge_parent"].as_str() == Some(&base)));
+        assert!(t.events(&task).iter().any(|e| e.kind == TaskEventKind::ReviewResult));
+        t.pass(&task, ReviewDecision::Approved, vec![]);
+        assert!(conflict(t.mv(&task, Done)).contains("save the reviewed merge resolution"));
+        let prefix = jgt_core::commit_plan::epoch_prefix(&task.key, 2);
+        let tree = git(&["rev-parse", &format!("{head}^{{tree}}")]);
+        git(&["update-ref", &format!("{prefix}base"), &head]);
+        for field in ["start", "end"] {
+            git(&["update-ref", &format!("{prefix}rounds/000002-000001/{field}"), &tree]);
+        }
+        git(&["update-ref", &format!("{prefix}rounds/000002-000001/merge-parent"), &base]);
+        let routed = t.mv_full(&task, Done).unwrap();
+        assert_eq!(routed.task.status, ToMerge);
+        assert_eq!(routed.task.pr_url, reopened.task.pr_url);
+        assert_eq!(routed.git_steps, ["commit", "push"]);
         let _ = std::fs::remove_dir_all(folder);
     }
 

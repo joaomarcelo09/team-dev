@@ -131,6 +131,9 @@ pub(crate) enum MergeVerificationError {
 ///
 /// Implementations must not derive the expected repository or branch from Coordinator/user claims.
 pub(crate) trait MergeVerifier: Send + Sync {
+    fn merge_conflict(&self, _expected: &ExpectedPullRequest, _head: &str, _base: &str, _base_branch: &str) -> Result<bool, MergeVerificationError> {
+        Err(MergeVerificationError::Unavailable)
+    }
     fn pipeline(&self, _expected: &ExpectedPullRequest, _head: &str) -> PipelineObservation {
         PipelineObservation::Invalid
     }
@@ -1450,6 +1453,30 @@ where
 }
 
 impl MergeVerifier for CliMergeVerifier {
+    fn merge_conflict(&self, expected: &ExpectedPullRequest, head: &str, base: &str, base_branch: &str) -> Result<bool, MergeVerificationError> {
+        let repository = self.trusted_repository(&expected.workspace)?
+            .ok_or(MergeVerificationError::Unavailable)?;
+        let command = match repository.provider {
+            HostingProvider::GitHub => GitHubAdapter::lookup_command(&repository, expected)?,
+            HostingProvider::GitLab => return Err(MergeVerificationError::Unavailable),
+        };
+        let response = self.runner.run(&command).map_err(pipeline_command_error)?;
+        let value: serde_json::Value = serde_json::from_str(&response)
+            .map_err(|_| MergeVerificationError::ProviderError)?;
+        let observed_head = required_object(&value, "head")?;
+        let observed_base = required_object(&value, "base")?;
+        Ok(required_u64(&value, "number")? == expected.number
+            && required_string(&value, "state")? == "open"
+            && value["mergeable"].as_bool() == Some(false)
+            && required_string(observed_head, "sha")? == head
+            && required_string(observed_head, "ref")? == expected.branch
+            && required_string(observed_base, "sha")? == base
+            && required_string(observed_base, "ref")? == base_branch
+            && [observed_head, observed_base].into_iter().all(|branch|
+                branch["repo"]["full_name"].as_str() == Some(repository.repository.as_str()))
+            && self.trusted_repository(&expected.workspace)? == Some(repository))
+    }
+
     fn pipeline(&self, expected: &ExpectedPullRequest, head: &str) -> PipelineObservation {
         let result = match expected.provider {
             HostingProvider::GitHub => self.github_pipeline_inner(expected, head),
@@ -3577,6 +3604,22 @@ pub(crate) fn verify_task_merge(
     })
 }
 
+pub(super) fn verify_task_conflict(
+    verifier: &dyn MergeVerifier, task: &Task, binding: &TaskMergeBinding, head: &str, base: &str, base_branch: &str,
+) -> Result<bool, MergeVerificationError> {
+    if !binding_matches_task(binding, task) {
+        return Ok(false);
+    }
+    let Some(number) = task.pr_url.as_deref().and_then(pr_number_from_url) else { return Ok(false); };
+    let repository = verifier.trusted_repository(&task.workspace)?.ok_or(MergeVerificationError::Unavailable)?;
+    let expected = ExpectedPullRequest {
+        task_id: task.id.clone(), task_updated_at: task.updated_at, workspace: task.workspace.clone(),
+        provider: repository.provider, hostname: repository.hostname, repository: repository.repository,
+        branch: binding.branch.clone(), number,
+    };
+    verifier.merge_conflict(&expected, head, base, base_branch)
+}
+
 fn map_provider_error(error: MergeVerificationError) -> MergeVerificationFailure {
     match error {
         MergeVerificationError::Unavailable => MergeVerificationFailure::Unavailable,
@@ -3688,7 +3731,7 @@ pub(crate) fn task_worktree_head(task: &Task) -> Option<(String, String)> {
 }
 
 /// Resolve the tree of the same task worktree HEAD used for CI observations.
-fn task_worktree_head_tree(task: &Task) -> Option<String> {
+pub(super) fn task_worktree_head_tree(task: &Task) -> Option<String> {
     let name = task.worktree.as_deref().map(str::to_owned).unwrap_or_else(|| task.key.to_lowercase());
     let mut components = Path::new(&name).components();
     if !matches!(components.next(), Some(std::path::Component::Normal(_))) || components.next().is_some() {

@@ -52,6 +52,7 @@ pub struct RoundRefs {
     pub source_round: i64,
     pub start: Option<String>,
     pub end: Option<String>,
+    pub merge_parent: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +61,7 @@ pub struct RoundBoundary {
     pub source_round: i64,
     pub start_tree: String,
     pub tree: String,
+    pub merge_parent: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +157,7 @@ pub fn epoch_rounds(dir: &Path, key: &str, epoch: i64) -> Result<BTreeMap<i64, R
             source_round,
             start: None,
             end: None,
+            merge_parent: None,
         });
         if entry.source_round != source_round {
             bail!("commit plan epoch {epoch} has ambiguous round {number} metadata");
@@ -162,6 +165,7 @@ pub fn epoch_rounds(dir: &Path, key: &str, epoch: i64) -> Result<BTreeMap<i64, R
         match field {
             "start" => entry.start = target(dir, &name)?,
             "end" => entry.end = target(dir, &name)?,
+            "merge-parent" => entry.merge_parent = target(dir, &name)?,
             _ => {}
         }
     }
@@ -228,12 +232,20 @@ fn read_commit_plan(dir: &Path, key: &str, require_base_head: bool) -> Result<Co
                 round.number
             )
         })?;
-        if end != start {
+        if end != start || round.merge_parent.is_some() {
+            if let Some(parent) = &round.merge_parent {
+                if round.source_round != 1 || parent == &base
+                    || git(dir, None, &["cat-file", "-t", parent])? != "commit"
+                {
+                    bail!("invalid saved merge parent for round {}", round.number);
+                }
+            }
             output.push(RoundBoundary {
                 number: round.number,
                 source_round: round.source_round,
                 start_tree: start.to_owned(),
                 tree: end.to_owned(),
+                merge_parent: round.merge_parent.clone(),
             });
         }
         expected_start = end.to_owned();
@@ -272,7 +284,8 @@ pub fn verify_committed_plan(dir: &Path, key: &str) -> Result<(CommitPlan, Vec<V
     for (id, round) in commits.into_iter().zip(&plan.rounds) {
         let parents = git(dir, None, &["rev-list", "--parents", "-n", "1", id])?;
         let parts: Vec<&str> = parents.split_whitespace().collect();
-        if parts.as_slice() != [id, parent] || commit_tree(dir, id)? != round.tree {
+        if !parts.iter().copied().eq([id, parent].into_iter().chain(round.merge_parent.as_deref()))
+            || commit_tree(dir, id)? != round.tree {
             bail!("commit for round {} does not match its planned tree and parent", round.number);
         }
         verified.push(VerifiedCommit { number: round.number, source_round: round.source_round,

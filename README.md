@@ -328,8 +328,8 @@ conversations. Messages sent during a turn wait for the next one. With no messag
 can sleep, and the next message wakes it with its context. A failed turn (an expired Codex login,
 say) is shown in its chat. It runs
 with `danger-full-access` (it starts workers and reaches the hub), or with Codex's sandbox off in
-an independent team, so its git rule is carried by the skill and prompt. The workspace scheduler
-can use reported token usage for its automatic reset notice (`reset_window`).
+an independent team, so its git rule is carried by the skill and prompt. Codex Coordinators use
+native compaction and keep their thread. The `reset_window` setting does not apply to them.
 
 A `claude-ds` worker is Claude Code run as `env -u ANTHROPIC_API_KEY
 CLAUDE_CONFIG_DIR=~/.claude-opencode claude` (the dir is `[commands] claude_ds_config_dir`), with
@@ -338,7 +338,7 @@ e.g. DeepSeek) applies; jg-team-dev never reads it. It shows in **Settings** onl
 exists. Its one model, `deepseek`, passes no `--model` (the dir's `ANTHROPIC_MODEL` decides); any
 other model name is passed as is. Workers only: the Coordinator stays on Claude Code.
 
-The Coordinator's context is managed by the reset below; Claude's auto-compact is only a hard
+The Claude Code Coordinator's context is managed by the reset below; Claude's auto-compact is only a hard
 safety net at `compact_window = 1000000` tokens (the top of the range) unless set under
 `[team.skills.coordinator]` (`0` leaves it to Claude Code). Any Claude Code role takes
 `compact_window` (100000 to 1000000).

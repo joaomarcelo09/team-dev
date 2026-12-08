@@ -131,9 +131,9 @@ pub struct SkillSettings {
     /// the `reset_window` reset manages its context.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compact_window: Option<u64>,
-    /// Context limit for the Coordinator and Codex spec-builder. The Coordinator resets at a safe
-    /// point; the planning worker hands off after a turn. Set 0 to disable. Defaults to 80,000
-    /// for the Coordinator and 300,000 for the spec-builder.
+    /// Context limit for the Claude Code Coordinator and Codex spec-builder. Defaults to 80,000
+    /// for the Coordinator and 300,000 for the spec-builder. Set 0 to disable.
+    /// Codex Coordinators use native compaction and ignore this setting.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset_window: Option<u64>,
     /// What a worker runs on instead when `harness` cannot run here (its program is missing):
@@ -522,6 +522,7 @@ impl Team {
         };
         let reset_window = match merged.reset_window {
             _ if !matches!(skill, crate::model::COORDINATOR | crate::team::SPEC_BUILDER) => None,
+            _ if skill == crate::model::COORDINATOR && harness == Harness::Codex => None,
             Some(0) => None,
             Some(w) => Some(w),
             None if skill == crate::team::SPEC_BUILDER => Some(SPEC_BUILDER_RESET_WINDOW),
@@ -1238,6 +1239,21 @@ mod tests {
         let (coordinator, warnings) = late.team.resolve(COORDINATOR, &none);
         assert_eq!(coordinator.reset_window, Some(1_000_000));
         assert!(warnings.iter().any(|w| w.contains("reset_window 1000000")), "{warnings:?}");
+    }
+
+    #[test]
+    fn codex_coordinators_ignore_global_and_project_reset_limits() {
+        let user: Config = toml::from_str(
+            "[team.skills.coordinator]\nharness = \"codex\"\nreset_window = 20000\n",
+        ).unwrap();
+        let project: ProjectConfig = toml::from_str(
+            "[team.skills.coordinator]\nreset_window = 10000\n",
+        ).unwrap();
+        let (settings, warnings) = user.team.resolve(COORDINATOR, &project.team);
+        assert_eq!(settings.harness, Harness::Codex);
+        assert_eq!(settings.reset_window, None);
+        assert!(warnings.iter().all(|warning| !warning.contains("reset_window")));
+        assert_eq!(user.team.resolve(crate::team::SPEC_BUILDER, &project.team).0.reset_window, Some(300_000));
     }
 
     #[test]

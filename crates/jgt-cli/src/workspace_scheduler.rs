@@ -434,7 +434,7 @@ impl Scheduler {
             .client
             .post(&format!("{path}/{endpoint}"), &SendRequest { text })
             .await?;
-        if outcome.ok {
+        if outcome.ok && self.session.harness != Harness::Codex {
             self.queue_reset_notice(base, terminal, thread.as_deref(), outcome.tokens_in)
                 .await;
         }
