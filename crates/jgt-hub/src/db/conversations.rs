@@ -1405,6 +1405,9 @@ mod tests {
         let db = Db::open(&path).unwrap();
         let (_, origin, relay) = db.board::<_, rusqlite::Error>(|b| super::insert_worker_conversation_message(b.c, "w", "s", "delayed", &serde_json::json!({"relay_from":"w"}))).unwrap().unwrap();
         assert_eq!(origin.id, terminal.id);
+        assert!(db.terminal_messages(&terminal.id, None, 100).unwrap().iter().any(|m| m.message.body == "worker result" && m.message.meta.get("relay_from").is_some()));
+        let other = db.open_conversation("/other", "s", "terminal").unwrap();
+        assert!(!db.terminal_messages(&other.id, None, 100).unwrap().iter().any(|m| m.message.body == "worker result"));
         assert_eq!(relay.status, "queued");
         assert_eq!(db.terminal_messages(&terminal.id, None, 100).unwrap().last().unwrap().message.body, "delayed");
         drop(db);

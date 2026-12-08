@@ -104,7 +104,7 @@ pub async fn run(folder: Option<PathBuf>, allow_unsandboxed: bool) -> Result<()>
     });
     let (command_tx, command_rx) = mpsc::unbounded_channel();
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-    tokio::spawn(network(
+    let network_task = tokio::spawn(network(
         client,
         workspace,
         session.id,
@@ -123,7 +123,9 @@ pub async fn run(folder: Option<PathBuf>, allow_unsandboxed: bool) -> Result<()>
                     Edit::Detach => break,
                     Edit::Submit(text) => {
                         if detach_command(&text) { break; }
-                        if !text.trim().is_empty() { let _ = command_tx.send(text); }
+                        if !text.trim().is_empty() {
+                            command_tx.send(text).map_err(|_| anyhow::anyhow!("Could not send: network task stopped"))?;
+                        }
                     }
                     Edit::Changed => {}
                 }
@@ -141,6 +143,14 @@ pub async fn run(folder: Option<PathBuf>, allow_unsandboxed: bool) -> Result<()>
             }
         }
     }
+    drop(command_tx);
+    while let Some(event) = event_rx.recv().await {
+        match event {
+            UiEvent::Notice(text) => display(&text, &editor.draft)?,
+            UiEvent::Prompt(text) => display(&format!("You: {text}"), &editor.draft)?,
+        }
+    }
+    network_task.await.context("terminal network task failed")?;
     Ok(())
 }
 
@@ -336,6 +346,7 @@ async fn network(
     loop {
         let base = format!("/v1/sessions/{session}/conversations/{conversation}");
         tokio::select! {
+            biased;
             command = commands.recv() => {
                 let Some(command) = command else { break; };
                 match submit(&client, &base, &command, &questions).await {
@@ -343,7 +354,7 @@ async fn network(
                         let _ = events.send(UiEvent::Notice(format!("Terminal turn {}: {}", turn.id, turn.status)));
                         activity.insert(turn.id, turn.status);
                     }
-                    Ok(None) => {}
+                    Ok(None) => { let _ = events.send(UiEvent::Notice("Answer accepted.".into())); }
                     Err(error) => { let _ = events.send(UiEvent::Notice(format!("Could not send: {error:#}. If the connection failed, check history before retrying."))); }
                 }
             }
@@ -435,7 +446,11 @@ async fn refresh(
     for item in history(client, base, *cursor).await? {
         *cursor = (*cursor).max(item.message.id);
         let message = item.message;
-        if message.meta.get("relay_from").is_some() {
+        if message.meta.get("relay_from").is_some()
+            && message.direction == Direction::ToAgent
+            && message.kind == MessageKind::Text
+        {
+            let _ = events.send(UiEvent::Notice(format!("Worker: {}", message.body)));
             continue;
         }
         if let (Some(question), Some(turn)) = (&message.question, item.turn_id) {
@@ -608,5 +623,122 @@ mod tests {
         assert!(request.starts_with("POST /conversation/turns/7/questions/q1/answer "));
         assert!(request.contains("\"answer\":\"yes\""));
         std::fs::remove_file(socket).unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_results_render_once_during_refresh_and_replay() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let socket = std::env::temp_dir().join(format!("jgt-relay-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut bytes = vec![0; 4096];
+                let len = stream.read(&mut bytes).await.unwrap();
+                let request = String::from_utf8_lossy(&bytes[..len]);
+                let body = if request.contains("/messages?") {
+                    serde_json::json!({"messages": [{"turn_id": 1, "message": {
+                        "id": 1, "session_id": "s", "direction": "to_agent", "kind": "text",
+                        "body": "worker result", "meta": {"relay_from": "w"}, "delivery": "queued",
+                        "created_at": 1, "delivered_at": null, "read_at": null
+                    }}]}).to_string()
+                } else {
+                    serde_json::json!({"turns": [{"id": 2, "conversation_id": "desktop", "status": "running", "acknowledged": false, "created_at": 1}]}).to_string()
+                };
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let client = HubClient::new(socket.clone());
+        let (events, mut received) = mpsc::unbounded_channel();
+        let mut cursor = 0;
+        let mut activity = HashMap::new();
+        let mut questions = BTreeMap::new();
+        for _ in 0..2 {
+            refresh(&client, "/conversation", "terminal", &mut cursor, &mut activity, &mut questions, &events).await.unwrap();
+        }
+        let mut notices = Vec::new();
+        while let Ok(event) = received.try_recv() {
+            if let UiEvent::Notice(text) = event { notices.push(text); }
+        }
+        assert_eq!(notices.iter().filter(|text| text.as_str() == "Worker: worker result").count(), 1);
+        assert!(notices.iter().any(|text| text == "Workspace turn 2: running"));
+        server.await.unwrap();
+        std::fs::remove_file(socket).unwrap();
+    }
+
+    #[tokio::test]
+    async fn immediate_detach_drains_prompts_and_answers_in_order() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let socket = std::env::temp_dir().join(format!("jgt-detach-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let question = serde_json::json!({"id":"q1", "session_id":"s", "message_id":1, "kind":"permission", "prompt":"allow?", "options":[], "answer":null, "status":"pending", "created_at":1, "answered_at":null, "expires_at":null});
+            let mut posts = Vec::new();
+            while posts.len() < 3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut bytes = vec![0; 8192];
+                let len = stream.read(&mut bytes).await.unwrap();
+                let request = String::from_utf8_lossy(&bytes[..len]).to_string();
+                let body = if request.starts_with("POST ") {
+                    posts.push(request.clone());
+                    if request.contains("/answer ") { String::new() } else {
+                        serde_json::json!({"id": 8, "conversation_id":"c", "status":"queued", "acknowledged":false, "created_at":1}).to_string()
+                    }
+                } else if request.contains("/messages?") {
+                    serde_json::json!({"messages":[{"turn_id":7,"message":{"id":1,"session_id":"s","direction":"from_agent","kind":"permission","body":"allow?","delivery":"delivered","created_at":1,"delivered_at":1,"read_at":null,"question":question}}]}).to_string()
+                } else if request.contains("/questions/q1 ") {
+                    question.to_string()
+                } else if request.contains("/activity ") {
+                    "{\"turns\":[]}".to_string()
+                } else {
+                    "{\"sessions\":[]}".to_string()
+                };
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+            posts
+        });
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let (events, mut received) = mpsc::unbounded_channel();
+        let task = tokio::spawn(network(HubClient::new(socket.clone()), PathBuf::from("/workspace"), "s".into(), "c".into(), false, command_rx, events));
+        loop {
+            if let Some(UiEvent::Notice(text)) = received.recv().await {
+                if text.starts_with("Question [q1]") { break; }
+            }
+        }
+        commands.send("first".into()).unwrap();
+        commands.send("/answer q1 yes".into()).unwrap();
+        commands.send("second".into()).unwrap();
+        drop(commands);
+        let mut notices = Vec::new();
+        while let Some(event) = received.recv().await {
+            if let UiEvent::Notice(text) = event { notices.push(text); }
+        }
+        task.await.unwrap();
+        let posts = server.await.unwrap();
+        assert!(posts[0].contains("\"text\":\"first\""));
+        assert!(posts[1].starts_with("POST /v1/sessions/s/conversations/c/turns/7/questions/q1/answer "));
+        assert!(posts[2].contains("\"text\":\"second\""));
+        assert!(notices.iter().any(|text| text == "Answer accepted."));
+        assert_eq!(notices.iter().filter(|text| text.starts_with("Terminal turn ")).count(), 2);
+        std::fs::remove_file(socket).unwrap();
+    }
+
+    #[tokio::test]
+    async fn immediate_detach_reports_failed_submission() {
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let (events, mut received) = mpsc::unbounded_channel();
+        commands.send("/answer missing yes".into()).unwrap();
+        drop(commands);
+        let task = tokio::spawn(network(HubClient::new(PathBuf::from("/nonexistent")), PathBuf::from("/workspace"), "s".into(), "c".into(), false, command_rx, events));
+        let mut notices = Vec::new();
+        while let Some(event) = received.recv().await {
+            if let UiEvent::Notice(text) = event { notices.push(text); }
+        }
+        task.await.unwrap();
+        assert!(notices.iter().any(|text| text.contains("Could not send:") && text.contains("question is not pending")));
     }
 }
