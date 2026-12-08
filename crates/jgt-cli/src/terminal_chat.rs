@@ -105,6 +105,12 @@ pub(crate) enum UiCommand {
     Worker(Session, String),
 }
 
+#[derive(Default)]
+struct TurnActivity {
+    initialized: bool,
+    statuses: HashMap<i64, String>,
+}
+
 async fn history(client: &HubClient, base: &str, cursor: i64) -> Result<Vec<ConversationMessage>> {
     let mut before = None;
     let mut pages = Vec::new();
@@ -137,7 +143,7 @@ async fn network(
     events: mpsc::UnboundedSender<UiEvent>,
 ) {
     let mut cursor = 0;
-    let mut activity = HashMap::new();
+    let mut activity = TurnActivity::default();
     let mut questions: BTreeMap<String, i64> = BTreeMap::new();
     let mut connected = true;
     let mut interval = tokio::time::interval(Duration::from_millis(700));
@@ -163,7 +169,9 @@ async fn network(
                     }
                 };
                 match submit(&client, &base, &command, &questions).await {
-                    Ok(Some(_)) => {}
+                    Ok(Some(turn)) => {
+                        activity.statuses.insert(turn.id, turn.status);
+                    }
                     Ok(None) => { let _ = events.send(UiEvent::Notice("Answer accepted.".into())); }
                     Err(error) => { let _ = events.send(UiEvent::Notice(format!("Could not send: {error:#}. If the connection failed, check history before retrying."))); }
                 }
@@ -174,7 +182,7 @@ async fn network(
                         if let Ok(attached) = attach(&client, &workspace, &found.id, allow_unsandboxed).await {
                             if conversation != attached.id {
                                 cursor = 0;
-                                activity.clear();
+                                activity = TurnActivity::default();
                                 questions.clear();
                             }
                             session = found.id;
@@ -258,7 +266,7 @@ async fn refresh(
     base: &str,
     conversation: &str,
     cursor: &mut i64,
-    activity: &mut HashMap<i64, String>,
+    activity: &mut TurnActivity,
     questions: &mut BTreeMap<String, i64>,
     events: &mpsc::UnboundedSender<UiEvent>,
 ) -> Result<()> {
@@ -308,14 +316,26 @@ async fn refresh(
     }
     let turns: ConversationTurns = client.get(&format!("{base}/activity")).await?;
     for turn in turns.turns {
-        if activity.get(&turn.id) != Some(&turn.status) {
-            if matches!(turn.status.as_str(), "failed" | "interrupted") {
-                let source = if turn.conversation_id == conversation { "Terminal" } else { "Workspace" };
-                let _ = events.send(UiEvent::Notice(format!("{source} turn {} {}.", turn.id, turn.status)));
-            }
-            activity.insert(turn.id, turn.status);
+        let previous = activity.statuses.get(&turn.id);
+        if previous == Some(&turn.status) {
+            continue;
         }
+        // The first snapshot includes historical outcomes alongside any turns we just submitted.
+        if (activity.initialized || previous.is_some())
+            && matches!(turn.status.as_str(), "failed" | "interrupted")
+        {
+            let source = if turn.conversation_id == conversation {
+                "Terminal"
+            } else {
+                "Workspace"
+            };
+            let _ = events.send(UiEvent::Notice(format!(
+                "{source} turn {} {}.", turn.id, turn.status
+            )));
+        }
+        activity.statuses.insert(turn.id, turn.status);
     }
+    activity.initialized = true;
     Ok(())
 }
 
@@ -413,13 +433,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_keeps_worker_results_and_turn_failures_without_lifecycle_noise() {
+    async fn refresh_reports_live_turn_failures_without_replaying_historical_outcomes() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let socket = std::env::temp_dir().join(format!("jgt-relay-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&socket);
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(async move {
-            for _ in 0..4 {
+            let mut snapshots = 0;
+            for _ in 0..6 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut bytes = vec![0; 4096];
                 let len = stream.read(&mut bytes).await.unwrap();
@@ -431,11 +452,24 @@ mod tests {
                         "created_at": 1, "delivered_at": null, "read_at": null
                     }}]}).to_string()
                 } else {
-                    let turns = ["queued", "running", "completed", "waiting_for_approval", "failed", "interrupted"]
-                        .iter().enumerate().map(|(id, status)| serde_json::json!({
-                            "id": id, "conversation_id": "desktop", "status": status,
-                            "acknowledged": false, "created_at": 1
-                        })).collect::<Vec<_>>();
+                    let turn = |id, conversation, status| serde_json::json!({
+                        "id": id, "conversation_id": conversation, "status": status,
+                        "acknowledged": false, "created_at": 1
+                    });
+                    let mut turns = vec![
+                        turn(1, "desktop", "interrupted"),
+                        turn(2, "terminal", "failed"),
+                        turn(3, "terminal", "failed"),
+                    ];
+                    if snapshots == 0 {
+                        turns.push(turn(4, "desktop", "running"));
+                        turns.push(turn(5, "desktop", "queued"));
+                    } else {
+                        turns.push(turn(4, "desktop", "interrupted"));
+                        turns.push(turn(5, "desktop", "completed"));
+                        turns.push(turn(6, "terminal", "failed"));
+                    }
+                    snapshots += 1;
                     serde_json::json!({"turns": turns}).to_string()
                 };
                 let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
@@ -445,9 +479,11 @@ mod tests {
         let client = HubClient::new(socket.clone());
         let (events, mut received) = mpsc::unbounded_channel();
         let mut cursor = 0;
-        let mut activity = HashMap::new();
+        let mut activity = TurnActivity::default();
+        // This turn was submitted before the first poll and failed before it appeared there.
+        activity.statuses.insert(3, "queued".into());
         let mut questions = BTreeMap::new();
-        for _ in 0..2 {
+        for _ in 0..3 {
             refresh(&client, "/conversation", "terminal", &mut cursor, &mut activity, &mut questions, &events).await.unwrap();
         }
         let mut notices = Vec::new();
@@ -460,7 +496,11 @@ mod tests {
             }
         }
         assert_eq!(worker_messages, 1);
-        assert_eq!(notices, ["Workspace turn 4 failed.", "Workspace turn 5 interrupted."]);
+        assert_eq!(notices, [
+            "Terminal turn 3 failed.",
+            "Workspace turn 4 interrupted.",
+            "Terminal turn 6 failed.",
+        ]);
         server.await.unwrap();
         std::fs::remove_file(socket).unwrap();
     }
