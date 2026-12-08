@@ -292,6 +292,11 @@ impl Scheduler {
                 }
                 Ok(None) if since.elapsed() < idle => sleep(POLL).await,
                 Ok(None) => {
+                    if self.client.get::<bool>(&format!("{path}/conversations/terminal-attached")).await.unwrap_or(false) {
+                        since = Instant::now();
+                        sleep(POLL).await;
+                        continue;
+                    }
                     settle_executor(&self.executor_record).await?;
                     let _: Session = self
                         .client
@@ -418,7 +423,9 @@ impl Scheduler {
             )
             .await;
         let endpoint = if outcome.ok { "reply" } else { "failure" };
-        let text = if outcome.text.trim().is_empty() {
+        let text = if terminal && !outcome.ok {
+            "The Coordinator turn failed.".into()
+        } else if outcome.text.trim().is_empty() {
             "The Coordinator returned no message.".into()
         } else {
             outcome.text

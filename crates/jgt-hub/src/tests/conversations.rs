@@ -7,6 +7,28 @@ use jgt_core::{
 use std::os::unix::fs::symlink;
 
 #[tokio::test]
+async fn two_terminal_processes_attach_to_the_same_transcript() {
+    let hub = hub();
+    let project = hub.data_dir().join("attachments");
+    std::fs::create_dir(&project).unwrap();
+    let workspace = project.canonicalize().unwrap();
+    let first = hub.db.open_conversation(workspace.to_str().unwrap(), "owner", "terminal").unwrap();
+    let second = hub.db.open_conversation(workspace.to_str().unwrap(), "owner", "terminal").unwrap();
+    assert_eq!(first.id, second.id);
+    let mut child = tokio::process::Command::new("/bin/sleep").arg("30").kill_on_drop(true).spawn().unwrap();
+    let parent_pid = i64::from(std::process::id());
+    let child_pid = i64::from(child.id().unwrap());
+    hub.attach_terminal(parent_pid, "owner".into(), &first, None).unwrap();
+    hub.attach_terminal(child_pid, "owner".into(), &second, None).unwrap();
+    assert!(hub.has_terminal_attachment(parent_pid, "owner", &first.id));
+    assert!(hub.has_terminal_attachment(child_pid, "owner", &first.id));
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+    assert!(hub.has_terminal_attachment(parent_pid, "owner", &first.id));
+    assert!(!hub.has_terminal_attachment(child_pid, "owner", &first.id));
+}
+
+#[tokio::test]
 async fn queued_work_waits_for_an_idle_native_coordinator_to_exit() {
     let hub = hub();
     let project = hub.data_dir().join("project");
@@ -170,6 +192,10 @@ async fn exercise_supervisor(harness: Harness, mode: TeamType) {
         open.allow_unsandboxed = true;
     }
     let conversation: Conversation = operator.post(&attach, &open).await.unwrap();
+    assert!(parent.get::<bool>(&format!("{session_path}/conversations/terminal-attached")).await.unwrap());
+    assert!(operator.get::<bool>(&format!("{session_path}/conversations/terminal-attached")).await.is_err());
+    let activity: jgt_core::api::ConversationTurns = operator.get(&format!("{session_path}/conversations/{}/activity", conversation.id)).await.unwrap();
+    assert!(!serde_json::to_string(&activity).unwrap().contains("private"));
     assert!(
         operator
             .get::<ConversationHistory>(&format!(

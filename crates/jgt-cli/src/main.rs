@@ -16,6 +16,7 @@ mod settings;
 mod snapshot;
 mod tasks;
 mod team;
+mod terminal_chat;
 mod workers;
 mod worktree;
 
@@ -26,11 +27,13 @@ use jgt_core::Harness;
 #[command(name = "jg-team-dev", version, about = "Talk with your AI agents from the jg-team-dev desktop app")]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(about = "Open the workspace terminal chat")]
+    Chat { folder: Option<std::path::PathBuf>, #[arg(long)] allow_unsandboxed: bool },
     /// Start (or wake) the Coordinator for a project folder (the current folder when omitted).
     Start { folder: Option<std::path::PathBuf> },
     /// Start a worker for the Coordinator running this command; returns at once and the result
@@ -169,38 +172,54 @@ async fn main() {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     let cli = Cli::parse();
+    let terminal = matches!(&cli.command, None | Some(Command::Chat { .. }));
     let result = match cli.command {
-        Command::Agents(args) => agents::run(args).await,
-        Command::Mcp { harness } => mcp::run(harness).await,
-        Command::ClaimCoordinator => team::claim_coordinator().await,
-        Command::Hook { role, event } => hooks::run(event, role).await,
-        Command::Start { folder } => team::start(folder).await,
-        Command::Worker(args) => workers::start(args).await,
-        Command::Workers { parent } => workers::list(parent).await,
-        Command::WorkerRun(args) => workers::run(args).await,
-        Command::CodexCoordinator(args) => codex_coordinator::run(args).await,
-        Command::WorkspaceScheduler(args) => workspace_scheduler::run(args).await,
-        Command::GitToken { project } => scoped_git::install(project),
-        Command::ScopedGitRun { host, repository, provider, command } => scoped_git::run(host, repository, provider, command),
-        Command::Snapshot(args) => snapshot::run(args).await,
-        Command::CommitBoundary(args) => boundary_commit::run(args).await,
-        Command::GitFlow => git_flow::run(),
-        Command::Run(cmd) => runs::command(cmd).await,
-        Command::Task(args) => tasks::command(args).await,
-        Command::Sandbox { project, command } => commands::sandbox(project, command),
-        Command::Reset { summary } => team::reset(summary).await,
-        Command::Settings { mcp } => settings::print(mcp),
-        Command::Status => commands::status().await,
-        Command::Sessions { all } => commands::sessions(all).await,
-        Command::Messages { session, count } => commands::messages(&session, count).await,
-        Command::Send { session, text } => commands::send(&session, &text.join(" ")).await,
-        Command::Reconnect { session, terminal } => commands::reconnect(&session, terminal).await,
-        Command::Open { session } => commands::open(session.as_deref()).await,
-        Command::Agent(cmd) => commands::agent(cmd).await,
-        Command::GitPolicy => commands::git_policy().await,
+        None => terminal_chat::run(None, false).await,
+        Some(Command::Chat { folder, allow_unsandboxed }) => terminal_chat::run(folder, allow_unsandboxed).await,
+        Some(Command::Agents(args)) => agents::run(args).await,
+        Some(Command::Mcp { harness }) => mcp::run(harness).await,
+        Some(Command::ClaimCoordinator) => team::claim_coordinator().await,
+        Some(Command::Hook { role, event }) => hooks::run(event, role).await,
+        Some(Command::Start { folder }) => team::start(folder).await,
+        Some(Command::Worker(args)) => workers::start(args).await,
+        Some(Command::Workers { parent }) => workers::list(parent).await,
+        Some(Command::WorkerRun(args)) => workers::run(args).await,
+        Some(Command::CodexCoordinator(args)) => codex_coordinator::run(args).await,
+        Some(Command::WorkspaceScheduler(args)) => workspace_scheduler::run(args).await,
+        Some(Command::GitToken { project }) => scoped_git::install(project),
+        Some(Command::ScopedGitRun { host, repository, provider, command }) => scoped_git::run(host, repository, provider, command),
+        Some(Command::Snapshot(args)) => snapshot::run(args).await,
+        Some(Command::CommitBoundary(args)) => boundary_commit::run(args).await,
+        Some(Command::GitFlow) => git_flow::run(),
+        Some(Command::Run(cmd)) => runs::command(cmd).await,
+        Some(Command::Task(args)) => tasks::command(args).await,
+        Some(Command::Sandbox { project, command }) => commands::sandbox(project, command),
+        Some(Command::Reset { summary }) => team::reset(summary).await,
+        Some(Command::Settings { mcp }) => settings::print(mcp),
+        Some(Command::Status) => commands::status().await,
+        Some(Command::Sessions { all }) => commands::sessions(all).await,
+        Some(Command::Messages { session, count }) => commands::messages(&session, count).await,
+        Some(Command::Send { session, text }) => commands::send(&session, &text.join(" ")).await,
+        Some(Command::Reconnect { session, terminal }) => commands::reconnect(&session, terminal).await,
+        Some(Command::Open { session }) => commands::open(session.as_deref()).await,
+        Some(Command::Agent(cmd)) => commands::agent(cmd).await,
+        Some(Command::GitPolicy) => commands::git_policy().await,
     };
     if let Err(e) = result {
-        eprintln!("jg-team-dev: {e:#}");
+        let message = format!("{e:#}");
+        eprintln!("jg-team-dev: {}", if terminal { terminal_chat::clean(&message) } else { message });
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn chat_entry_points_keep_explicit_commands() {
+        assert!(matches!(Cli::try_parse_from(["jg-team-dev"]).unwrap().command, None));
+        assert!(matches!(Cli::try_parse_from(["jg-team-dev", "chat", "folder", "--allow-unsandboxed"]).unwrap().command, Some(Command::Chat { folder: Some(_), allow_unsandboxed: true })));
+        assert!(matches!(Cli::try_parse_from(["jg-team-dev", "status"]).unwrap().command, Some(Command::Status)));
     }
 }
