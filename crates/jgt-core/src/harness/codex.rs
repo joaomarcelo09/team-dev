@@ -275,8 +275,12 @@ fn coordinator_turn_args_for(
     args.push("--".into());
     if let Some(thread) = thread {
         args.push(thread.to_string());
+        args.push(format!(
+            "JG Team keeps this Codex Coordinator on the current thread through compaction. Ignore any earlier automatic reset notice. Reset only if the user asks or approves.\n\n{prompt}"
+        ));
+    } else {
+        args.push(prompt.to_string());
     }
-    args.push(prompt.to_string());
     args
 }
 
@@ -664,7 +668,9 @@ mod tests {
         assert_eq!(&first[first.len() - 2..], ["--", "-hello"]);
         let next = coordinator_turn_args(exe, &settings, "ext-1", Some("thread-9"), "msg");
         assert_eq!(&next[..2], ["exec", "resume"]);
-        assert_eq!(&next[next.len() - 3..], ["--", "thread-9", "msg"]);
+        assert_eq!(&next[next.len() - 3..next.len() - 1], ["--", "thread-9"]);
+        assert!(next.last().unwrap().contains("Ignore any earlier automatic reset notice."));
+        assert!(next.last().unwrap().ends_with("\n\nmsg"));
         assert!(!next.iter().any(|a| a == "-s" || a == "-C"), "exec resume takes neither: {next:?}");
         settings.permission_mode = "bypassPermissions".into();
         let bypass = coordinator_turn_args(exe, &settings, "ext-1", None, "x");
@@ -681,10 +687,12 @@ mod tests {
         assert!(!forwarded.contains(crate::sandbox_token::ENV));
         assert!(!forwarded.contains(crate::sandbox_token::HOST_ENV));
         assert!(forwarded.contains(crate::sandbox_token::MOUNT_ENV));
-        assert_eq!(&args[args.len() - 3..], ["--", "thread", "prompt"]);
+        assert_eq!(&args[args.len() - 3..args.len() - 1], ["--", "thread"]);
+        assert!(args.last().unwrap().ends_with("\n\nprompt"));
         assert_eq!(&args[..2], ["exec", "resume"]);
         let desktop = coordinator_executor_turn_args(Path::new("/bin/jg-team-dev"), &settings, "ext-1", Some("desktop"), "hi");
-        assert_eq!(&desktop[desktop.len() - 3..], ["--", "desktop", "hi"]);
+        assert_eq!(&desktop[desktop.len() - 3..desktop.len() - 1], ["--", "desktop"]);
+        assert!(desktop.last().unwrap().ends_with("\n\nhi"));
     }
 
     #[test]

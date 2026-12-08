@@ -13,11 +13,14 @@ styling to a backend queue), ask with `chat_ask`: "New topic — save a summary 
   else. Your chat is archived and a new Coordinator chat appears.
 - If they decline, carry on in this session.
 
-### Automatic reset when your context is large
+### Automatic reset for Claude Code
 
-When your context reaches `reset_window` (80000 tokens by default; 0 disables it), Claude's Stop
-hook or the Codex turn supervisor sends a `[jg-team-dev] Automatic reset` notice. This reset is allowed without asking the user; topic-change
-resets above still ask.
+Codex Coordinators keep the same thread through native compaction. Ignore any earlier automatic
+reset notice and continue the current task. Reset only when the user asks or approves.
+
+When a Claude Code Coordinator reaches `reset_window` (80,000 tokens by default, or 0 to disable),
+JG Team sends a `[jg-team-dev] Automatic reset` notice. This reset is allowed without asking the
+user. Topic-change resets still require approval.
 
 - Never reset mid-card or mid-git-step. If the line lists something to finish first (a card in
   Working, Testing, Review or a git column, a running worker, a card waiting for the user), finish

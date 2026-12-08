@@ -351,6 +351,7 @@ impl Hook {
         // The notice ends this turn with a block, so it goes out with any waiting messages and
         // skips the listen wait; `auto_reset::should_notify` keeps it from repeating.
         if session.is_coordinator()
+            && session.harness != jgt_core::Harness::Codex
             && let Some(notice) = self.reset_notice(&session).await
         {
             let messages = self.take(&session).await.unwrap_or_default();

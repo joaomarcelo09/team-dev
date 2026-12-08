@@ -4,8 +4,9 @@
 //! gate is allowed and logged with the gate it skipped.
 
 use super::merge_verification::{
-    MergeVerificationFailure, VerifiedTaskMerge, pr_number_from_url, single_repository_workspace, task_worktree_head,
-    verify_task_merge,
+    MergeVerificationFailure, VerifiedTaskMerge, pr_number_from_url,
+    single_repository_workspace, task_worktree_head, task_worktree_head_tree,
+    verify_task_conflict, verify_task_merge,
 };
 use super::{Hub, HubError, HubResult};
 use crate::db::{Board, NewTask};
@@ -167,6 +168,26 @@ fn task_worktree_branch(task: &Task, expected: &str) -> HubResult<String> {
     let branch = &repos[0].1;
     if repos.iter().any(|(_, b)| b != branch) { return Err(HubError::Conflict("task repositories have different branches".into())); }
     Ok(branch.clone())
+}
+
+fn conflict_base(task: &Task, requested: &str) -> HubResult<String> {
+    single_repository_workspace(task).map_err(|_| HubError::Conflict("merge repair needs a single task repository".into()))?;
+    let [(path, _)] = task_worktrees(task)?.try_into().map_err(|_| HubError::Conflict("merge repair needs one task worktree".into()))?;
+    let git = |args: &[&str]| -> HubResult<String> {
+        let out = std::process::Command::new("git").arg("-C").arg(&path).args(args).output()
+            .map_err(|_| HubError::Conflict("could not verify task worktree".into()))?;
+        if !out.status.success() { return Err(HubError::Conflict("could not verify the fetched default branch or task worktree".into())); }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    let reference = git(&["symbolic-ref", "refs/remotes/origin/HEAD"])?;
+    let branch = reference.strip_prefix("refs/remotes/origin/")
+        .ok_or_else(|| HubError::Conflict("origin HEAD does not name a default branch".into()))?;
+    if git(&["rev-parse", "--verify", &format!("{reference}^{{commit}}")])? != requested
+        || !git(&["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])?.is_empty()
+    {
+        return Err(HubError::Conflict("merge repair needs the exact fetched default head and a clean task worktree".into()));
+    }
+    Ok(branch.to_owned())
 }
 
 fn verify_review_only_worktrees(task: &Task) -> HubResult<()> {
@@ -1310,8 +1331,13 @@ impl Hub {
         if let Some(evidence) = req.reason.as_deref().and_then(|reason| reason.trim().strip_prefix("review-only:")) {
             return self.move_review_only(&task, &actor, req, evidence.trim(), config.team.wip_limit(Path::new(&task.workspace)));
         }
-        // A CI repair is the only team-initiated route back from To merge. The provider
-        // observation is made outside the database lock and rechecked in the transaction.
+        if team_type == TeamType::Independent && matches!(actor, Actor::Coordinator { .. })
+            && task.status == TaskStatus::ToMerge && req.to == TaskStatus::Working
+            && let Some(base) = req.reason.as_deref().and_then(|reason| reason.strip_prefix("merge conflict: "))
+        {
+            return self.start_merge_conflict_repair(&task, &actor, req, base, config.team.wip_limit(Path::new(&task.workspace)));
+        }
+        // CI evidence is observed outside the database lock and rechecked in the transaction.
         let ci_fix_start = team_type == TeamType::Independent
             && matches!(actor, Actor::Coordinator { .. })
             && task.status == TaskStatus::ToMerge
@@ -1626,6 +1652,28 @@ impl Hub {
                     if (from == TaskStatus::Review || independent_ci_fix_return) && gate_skipped.is_none() {
                         let branch = bound_branch.as_ref().expect("Git work has a bound branch");
                         let tree = reviewed_snapshot(b, &task);
+                        if task.snapshot_round() == 1
+                            && let Some(event) = b.events(&task.id)?.into_iter().rev().find(|event|
+                                event.kind == TaskEventKind::Moved && event.meta["to"] == "working")
+                            && let Some(parent) = event.meta["merge_parent"].as_str()
+                        {
+                            use jgt_core::commit_plan::{epoch_base, epoch_rounds, epochs};
+                            let [(path, _)] = task_worktrees(&task)?.try_into()
+                                .map_err(|_| HubError::Conflict("merge repair needs one task worktree".into()))?;
+                            let valid = (|| -> Option<bool> {
+                                let epoch = *epochs(&path, &task.key).ok()?.last()?;
+                                let base = epoch_base(&path, &task.key, epoch).ok()?;
+                                let rounds = epoch_rounds(&path, &task.key, epoch).ok()?;
+                                let round = rounds.values().find(|round| round.source_round == 1)?;
+                                Some(event.meta["head"].as_str() == Some(&base)
+                                    && round.merge_parent.as_deref() == Some(parent)
+                                    && round.end.as_ref() == tree.as_ref() && tree.is_some())
+                            })();
+                            if valid != Some(true) {
+                                return Err(HubError::Conflict("save the reviewed merge resolution with its verified default parent before returning to Git".into()));
+                            }
+                            git_steps.retain(|step| step != "open_pr");
+                        }
                         if independent_ci_fix_return && tree.is_none() {
                             return Err(HubError::Conflict("CI fix needs a matching fix snapshot before returning to Git".into()));
                         }
@@ -1811,6 +1859,56 @@ impl Hub {
             git_steps,
             branch,
         })
+    }
+
+    fn start_merge_conflict_repair(&self, task: &Task, actor: &Actor, req: &MoveTaskRequest, base: &str, wip_limit: u8) -> HubResult<MoveResponse> {
+        let binding = self.db.board(|b| b.task_merge_binding(&task.id))?
+            .ok_or_else(|| HubError::Conflict("merge repair needs a bound task PR".into()))?;
+        let (branch, head) = task_worktree_head(task)
+            .ok_or_else(|| HubError::Conflict("merge repair needs the task branch and reviewed head".into()))?;
+        if branch != binding.branch || binding.reviewed_tree.is_none()
+            || task_worktree_head_tree(task) != binding.reviewed_tree
+        {
+            return Err(HubError::Conflict("merge repair needs the existing reviewed PR head".into()));
+        }
+        let base_branch = conflict_base(task, base)?;
+        let verifier = self.merge_verifier.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let number = task.pr_url.as_deref().and_then(pr_number_from_url)
+            .ok_or_else(|| HubError::Conflict("merge repair needs a numbered PR".into()))?;
+        if !verify_task_conflict(verifier.as_ref(), task, &binding, &head, base, &base_branch).unwrap_or(false) {
+            return Err(HubError::Conflict("could not verify an open conflicting PR at the matching task head and fetched default base".into()));
+        }
+        let mut changes = Changes::default();
+        self.db.board(|b| {
+            let mut current = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
+            let session = match actor { Actor::Coordinator { session } => session, _ => unreachable!() };
+            if current != *task || current.current_worker.is_some()
+                || !b.current_parent(Some(session.as_str()), Some(&task.workspace))?
+                || b.task_merge_binding(&task.id)?.as_ref() != Some(&binding)
+                || task_worktree_head(task) != Some((branch.clone(), head.clone()))
+                || task_worktree_head_tree(task) != binding.reviewed_tree
+                || conflict_base(task, base)? != base_branch
+            {
+                return Err(HubError::Conflict("task, Coordinator, or Git head changed before merge repair".into()));
+            }
+            ensure_task_can_run(&current)?;
+            if b.count_in_progress(&task.workspace, &task.id)? >= i64::from(wip_limit) {
+                return Err(HubError::Conflict("free a WIP slot before starting merge repair".into()));
+            }
+            self.apply_move(b, &mut current, TaskStatus::Working, actor, &mut changes)?;
+            current.pipeline_status = jgt_core::PipelineStatus::Unknown;
+            b.save(&current)?;
+            b.place(&task.id, &task.workspace, TaskStatus::Working, req.position)?;
+            b.clear_task_merge_binding(&task.id)?;
+            changes.log(b, &task.id, TaskEventKind::Moved, actor, "verified merge conflict", json!({
+                "from": TaskStatus::ToMerge, "to": TaskStatus::Working,
+                "head": head, "merge_parent": base, "pr": number,
+            }))?;
+            Ok::<_, HubError>(())
+        })?;
+        self.publish(changes);
+        Ok(MoveResponse { task: self.task(&task.id, None)?, coordinator: None, queued: false,
+            git_steps: Vec::new(), branch: Some(branch) })
     }
 
     fn move_review_only(&self, task: &Task, actor: &Actor, req: &MoveTaskRequest, evidence: &str, wip_limit: u8) -> HubResult<MoveResponse> {

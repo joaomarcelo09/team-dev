@@ -7,7 +7,7 @@
 use crate::tasks::Board;
 use anyhow::{Context, Result, bail, ensure};
 use jgt_core::{Session, Task, TaskStatus};
-use jgt_core::api::{ActorRequest, ReviewBoundaryResponse, SessionsResponse};
+use jgt_core::api::{ActorRequest, ReviewBoundaryResponse, SessionsResponse, TaskEventsResponse};
 use jgt_core::commit_plan::{
     commit_plan, commit_tree, epoch_base, epoch_prefix, epoch_rounds, epochs, head_commit,
     plan_prefix, refs, target, tree,
@@ -336,6 +336,10 @@ pub(crate) fn save(dir: &Path, key: &str, source_round: i64) -> Result<String> {
 }
 
 fn save_round(dir: &Path, key: &str, source_round: i64, allow_empty: bool) -> Result<String> {
+    save_verified_round(dir, key, source_round, allow_empty, None)
+}
+
+pub(crate) fn save_verified_round(dir: &Path, key: &str, source_round: i64, allow_empty: bool, merge: Option<(&str, &str)>) -> Result<String> {
     let _lock = crate::boundary_commit::RepoLock::take(dir)?;
     let current = epochs(dir, key)?.last().copied();
     let current_round = current
@@ -379,8 +383,22 @@ fn save_round(dir: &Path, key: &str, source_round: i64, allow_empty: bool) -> Re
         "{}end",
         round_prefix(key, epoch, round.number, source_round)
     );
+    if let Some((head, parent)) = merge {
+        ensure!(source_round == 1 && base == head
+            && git(dir, None, &["ls-files", "-u"])?.is_empty(),
+            "merge repair needs the original task head and a resolved index");
+        let path = git(dir, None, &["rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"])?;
+        ensure!(std::fs::read_to_string(path)?.trim() == parent,
+            "in-progress merge does not match the Board's verified default parent");
+        git(dir, None, &["diff", "--cached", "--check", &base, "--"])
+            .context("check staged merge resolution for conflict markers and whitespace errors")?;
+        ensure!(git(dir, None, &["write-tree"])? == tree(dir)?,
+            "stage the resolved merge before saving its boundary");
+        let parent_ref = format!("{}merge-parent", round_prefix(key, epoch, round.number, source_round));
+        create_ref(dir, &parent_ref, parent)?;
+    }
     let snapshot = tree(dir)?;
-    if !allow_empty && round.start.as_deref() == Some(snapshot.as_str()) {
+    if !allow_empty && merge.is_none() && round.start.as_deref() == Some(snapshot.as_str()) {
         bail!(
             "task cycle {source_round} has no changes from its start boundary; no separate commit can be planned"
         );
@@ -606,8 +624,9 @@ async fn fetch_task_base(board: &Board, task: &Task, task_dir: &Path, repo: &Pat
             && worker.cwd.as_deref().map(Path::new) == Some(&task_dir)
             && std::env::var(jgt_core::team::TASK_ENV).as_deref() == Ok(task.id.as_str())
             && task.workspace == board.workspace && !task.archived
-            && task.status == TaskStatus::Working && task.snapshot_round() == 1,
-        "base fetch requires the Git-coder assigned to the task's first Working round"
+            && ((task.status == TaskStatus::Working && task.snapshot_round() == 1)
+                || (task.status == TaskStatus::ToMerge && task.pr_url.is_some())),
+        "base fetch requires the task's Git-coder during its first Working round or while its PR awaits merge"
     );
     let repo = review_repository(Path::new(&board.workspace), &task_dir, repo)?;
     println!("{}", fetch_base(&repo)?);
@@ -821,6 +840,27 @@ pub async fn run(args: SnapshotArgs) -> Result<()> {
     }
     let repos = repositories(Path::new(&board.workspace), &dir)?;
     let multi = repos.len() > 1 || repos.first() != Some(&dir.canonicalize()?);
+    let merge = if let Some(task) = &task
+        && task.status == TaskStatus::Review && task.snapshot_round() == 1
+        && args.round.is_none_or(|round| round == 1)
+        && !args.begin && !args.diff && !args.plan && !args.verify_commits
+    {
+        let history: TaskEventsResponse = board.client.get(&board.path(&task.id, "/events")).await?;
+        history.events.into_iter().rev().find(|event| {
+            event.kind == jgt_core::TaskEventKind::Moved && event.meta["to"] == "working"
+        }).and_then(|event| {
+            Some((event.meta["head"].as_str()?.to_owned(), event.meta["merge_parent"].as_str()?.to_owned()))
+        })
+    } else { None };
+    if let Some((head, parent)) = &merge {
+        ensure!(!multi || repos.len() == 1, "merge repair needs a single repository");
+        let repo = repos.first().context("missing task repository")?;
+        let task_dir = task_worktree(Path::new(&board.workspace), task.as_ref(), &key);
+        let repo = review_repository(Path::new(&board.workspace), &task_dir, repo)?;
+        let name = save_verified_round(&repo, &key, 1, false, Some((head, parent)))?;
+        println!("Saved {name} with merge parent {parent}.");
+        return Ok(());
+    }
     for repo in &repos {
         if multi {
             println!(
@@ -872,6 +912,9 @@ fn run_repo(
                 "round={} task_cycle={} from_tree={} tree={}",
                 round.number, round.source_round, round.start_tree, round.tree
             );
+            if let Some(parent) = round.merge_parent {
+                println!("round={} merge_parent={parent}", round.number);
+            }
         }
         return Ok(());
     }

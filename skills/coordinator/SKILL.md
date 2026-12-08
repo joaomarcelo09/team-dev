@@ -16,7 +16,10 @@ skill's base directory (the `skills/coordinator/` folder of the `jg-team-dev` pl
 matching file first:
 
 - A card reaches a git column, or `task_move done` returns `git_steps`: read `git.md`.
-- A `[jg-team-dev] Automatic reset` notice arrives: read `reset.md`.
+- A Git-coder reports an independent PR merge conflict: read **Independent merge-conflict repair**
+  in `git.md`.
+- Claude Code receives a `[jg-team-dev] Automatic reset` notice: read `reset.md`. Codex uses
+  native compaction and continues on the same thread.
 - A usage-limit message appears (`stopped by the usage limit`, `Usage limit reset`): read
   `usage-limit.md`.
 - The user moves to an unrelated topic: read `reset.md`.
@@ -161,8 +164,10 @@ the scope and limitations in the decision, including what was and was not review
 reviewer requests changes before round three, independent teams record the reviewed commit boundary,
 move the card to Working and start one fresh fix coder; default teams wait for the user to send it
 back. The fix round follows the team test policy and gets a fix-only review.
-In both team modes, after three review rounds the review passes; preserve each remaining finding as
-a linked Backlog issue and record the three-round rule and findings with the decision. An independent
+In both team modes, the Board can pass the review gate after three completed reviews. Record the
+reviewer's actual decision and findings. When the third review requests changes, move the card
+using the three-round procedure below. The hub records the rule and creates the linked Backlog
+issues during routing. An independent
 CI failure follows the direct CI-fix flow below; it does not start a reviewer or consume a reviewer
 round. Use exactly one coder for the full initial implementation round and one coder for each
 review-fix round. The reviewer brief lists the coder result and every affected worktree. Every
@@ -323,12 +328,13 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
      - **Changes requested before round three**: for independent teams, record and verify the
        commit boundary, move to Working, then dispatch one coder for all findings using the approved
        criteria and defaults. Default teams notify the user and wait in Review.
-     - **Round three, in either team mode**: the review passes even if findings remain. Preserve
-       every remaining finding with its details and source task in a separate Backlog issue linked
-       to the parent task; record the findings and that approval used the three-round rule. Apply
-       this to existing and new tasks. Do not discard findings or portray the review as clean.
-       If the current Board gate cannot record or route this outcome, stop and report the limitation;
-       do not bypass it or claim an unsupported command exists.
+     - **Round three, in either team mode**: if the reviewer requests changes, record
+       `decision: "changes"` with every finding and save the end snapshot. Once the Board shows
+       three completed reviews, call `task_move done` and follow its returned Git steps.
+       The hub applies the three-round rule while routing, keeps the original review decision,
+       and creates a linked Backlog issue for each remaining finding. Report the rule and the
+       resulting issues. An `approved` result with critical findings is invalid at every round.
+       If the Done move is refused, report the specific routing error.
   6. **Fix rounds.** After the card returns to Working for review findings, start exactly one fresh coder
      with all findings to fix together, then local tests only in team mode, then a review of those fixes. Before fixes begin, fetch
      `task_get` with `boundary_round` set to the previous review round. Check its task id, current
