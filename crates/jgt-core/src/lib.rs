@@ -21,6 +21,7 @@ pub mod sandbox;
 pub mod sandbox_token;
 pub mod task_branch;
 pub mod team;
+pub mod terminal_workspace;
 
 pub use agents::{AgentSetting, AgentSettings, TeamAgents, agents_path};
 pub use client::{ClientError, HubClient};

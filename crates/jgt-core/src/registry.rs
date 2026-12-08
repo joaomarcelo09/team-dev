@@ -236,6 +236,37 @@ pub fn register_team_type(data_dir: &Path, project: &Path, team_type: TeamType) 
     Ok(team_type)
 }
 
+pub fn register_terminal_workspace(data_dir: &Path, folder: &Path) -> io::Result<(PathBuf, TeamType)> {
+    let folder = folder.canonicalize().map_err(|error| {
+        io::Error::new(error.kind(), format!("cannot resolve folder {}: {error}", folder.display()))
+    })?;
+    if !folder.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a folder", folder.display())));
+    }
+    if folder.to_str().is_none() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "workspace path must be valid UTF-8"));
+    }
+    let folder = fallback_project(&folder);
+    let _lock = RegistryLock::acquire(data_dir)?;
+    let mut teams = load_for_update(data_dir)?;
+    if let Some((owner, team_type)) = owner_for_path(&teams, &folder) {
+        return Ok((owner.clone(), team_type));
+    }
+    let existing = folder.ancestors().find(|path| path.join(".team").is_dir());
+    let project = existing.unwrap_or(&folder).to_path_buf();
+    let team_type = if existing.is_some() {
+        crate::config::project_type(&project)
+    } else {
+        TeamType::Independent
+    };
+    if let Some((owner, team_type)) = owner_for_path(&teams, &project) {
+        return Ok((owner.clone(), team_type));
+    }
+    teams.insert(project.clone(), team_type);
+    save(data_dir, &teams)?;
+    Ok((project, team_type))
+}
+
 /// Resolves the owner and records the project's initial type under one cross-process lock.
 pub fn register_team_type_for_path<F>(
     data_dir: &Path,
