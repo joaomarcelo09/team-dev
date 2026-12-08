@@ -13,7 +13,7 @@ use jgt_core::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{path::Path, sync::Mutex};
 
-pub(crate) const SCHEMA_VERSION: i64 = 31;
+pub(crate) const SCHEMA_VERSION: i64 = 33;
 
 const PIPELINE_ROUNDS_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS task_pipeline_rounds (
@@ -281,6 +281,8 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (29, "ALTER TABLE conversation_turns ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0;"),
     (30, conversations::INTERRUPTION_TRIGGER),
     (31, launches::EXECUTOR_SCHEMA),
+    (32, launches::SUPERVISOR_SCHEMA),
+    (33, conversations::CLAIM_OWNER_SCHEMA),
 ];
 
 /// Columns selected for a `Session`, including the computed counters.
@@ -546,11 +548,19 @@ impl Db {
             conn.execute_batch("ALTER TABLE conversation_turns ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0;")?;
             conn.execute_batch(conversations::INTERRUPTION_TRIGGER)?;
             conn.execute_batch(launches::EXECUTOR_SCHEMA)?;
+            conn.execute_batch(launches::SUPERVISOR_SCHEMA)?;
+            conn.execute_batch(conversations::CLAIM_OWNER_SCHEMA)?;
             ensure_task_display_metadata(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         } else if version < SCHEMA_VERSION {
             for (to, sql) in MIGRATIONS.iter().filter(|(to, _)| *to > version) {
-                if *to == 21 {
+                if matches!(*to, 32 | 33) {
+                    let tx = conn.unchecked_transaction()?;
+                    tx.execute_batch(sql)?;
+                    tx.pragma_update(None, "user_version", to)?;
+                    tx.commit()?;
+                    continue;
+                } else if *to == 21 {
                     let tx = conn.unchecked_transaction()?;
                     tx.execute_batch("ALTER TABLE task_pipeline_rounds RENAME TO task_pipeline_rounds_old;")?;
                     tx.execute_batch(PIPELINE_ROUNDS_SCHEMA)?;
@@ -812,7 +822,7 @@ impl Db {
                     c.execute(
                             "UPDATE sessions SET
                                 cwd = CASE
-                                    WHEN ?12 IS NOT NULL THEN ?2
+                                    WHEN ?12 IS NOT NULL OR ?13 THEN ?2
                                     WHEN COALESCE(?9, role) = 'coordinator' THEN
                                         CASE
                                             WHEN cwd IS NULL
@@ -845,6 +855,7 @@ impl Db {
                                 r.parent_id,
                                 coord_cwd,
                                 r.sandbox_project,
+                                launch.is_some_and(|launch| launch.supervisor),
                             ],
                         )?;
                     s.id.clone()
@@ -1180,8 +1191,9 @@ impl Db {
                          (SELECT 1 FROM conversation_turns active WHERE active.conversation_id='desktop:' || ?1 AND active.status='running' AND active.interrupted=0))
                        OR EXISTS (SELECT 1 FROM conversation_turns t JOIN conversations d ON d.id=t.conversation_id
                          WHERE t.legacy_message_id=m.id AND t.status='queued'
+                         AND NOT EXISTS (SELECT 1 FROM sandbox_launches l WHERE l.session_id=?1 AND l.retired=0)
                          AND NOT EXISTS (SELECT 1 FROM conversation_turns other JOIN conversations c ON c.id=other.conversation_id
-                           WHERE c.workspace=d.workspace AND (c.kind='terminal' OR EXISTS(SELECT 1 FROM sessions active_session WHERE active_session.id=c.session_id AND active_session.status!='ended')) AND (other.status='running' OR (other.status='queued' AND other.id<t.id))))) ORDER BY m.id",
+                           WHERE c.workspace=d.workspace AND (c.kind='terminal' OR EXISTS(SELECT 1 FROM sessions active_session WHERE active_session.id=c.session_id AND active_session.status!='ended')) AND ((other.status='running' AND other.interrupted=0) OR (other.status='queued' AND other.id<t.id))))) ORDER BY m.id",
                 )?;
                 stmt.query_map([session_id], |r| r.get(0))?
                     .collect::<rusqlite::Result<Vec<i64>>>()?

@@ -70,7 +70,7 @@ arrives while you wait between turns is shown twice (as Stop hook feedback and a
 message, not an error.";
 
 pub async fn run(event: HookEvent, role: Option<String>) -> anyhow::Result<()> {
-    let executor = std::env::var_os(jgt_core::sandbox_token::EXECUTOR_ENV).is_some();
+    let executor = std::env::var_os("JGT_EXECUTOR_SESSION").is_some();
     if executor && !matches!(event, HookEvent::PermissionRequest | HookEvent::PostToolUse) {
         return Ok(());
     }
@@ -89,6 +89,12 @@ pub async fn run(event: HookEvent, role: Option<String>) -> anyhow::Result<()> {
         Ok(Some(output)) => println!("{output}"),
         Ok(None) => {}
         Err(e) => {
+            if executor && matches!(event, HookEvent::PermissionRequest) {
+                println!("{}", json!({ "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": { "behavior": "deny", "message": "The workspace approval service is unavailable." },
+                }}));
+            }
             if block_on_hook_error(event, hook.resolve_role().as_deref(), executor) {
                 println!("{}", json!({ "decision": "block", "reason": "The workspace scheduler is unavailable. Try again when the Coordinator reconnects." }));
             }
@@ -117,7 +123,13 @@ impl Hook {
             body: format!("Used {tool}"),
             meta: Value::Null,
         }).await?;
-        Ok(None)
+        let messages: MessagesResponse = self.client.post(&format!("/v1/sessions/{session}/take"), &()).await?;
+        Ok((!messages.messages.is_empty()).then(|| json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": format_for_agent(&messages.messages),
+            }
+        })))
     }
 
     async fn executor_permission(&self) -> anyhow::Result<Option<Value>> {
@@ -236,14 +248,6 @@ impl Hook {
                     }
                     Err(error) => return Err(error),
                 };
-                if session.is_coordinator() {
-                    std::process::Command::new(std::env::current_exe()?)
-                        .args(["workspace-scheduler", &session.id])
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn()?;
-                }
                 let mut note = CONNECTED_NOTE.to_string();
                 if session.is_coordinator()
                     && let Ok(exe) = std::env::current_exe()
@@ -264,17 +268,13 @@ impl Hook {
             HookEvent::UserPromptSubmit => {
                 let session = self.session().await?;
                 if session.is_coordinator() {
-                    loop {
-                        let result: Result<Session, _> = self.client.post(&format!("/v1/sessions/{}/native-begin", session.id), &()).await;
-                        match result {
-                            Ok(_) => break,
-                            Err(jgt_core::ClientError::Status { status, .. }) if status.as_u16() == 409 => tokio::time::sleep(Duration::from_secs(1)).await,
-                            Err(error) => return Err(error.into()),
-                        }
-                    }
-                } else {
-                    self.set_state(&session, SessionStatus::Active, None).await?;
+                    let text = self.str("prompt").filter(|text| !text.trim().is_empty())
+                        .ok_or_else(|| anyhow::anyhow!("prompt is missing"))?;
+                    let _: Message = self.client.post(&format!("/v1/sessions/{}/native-submit", session.id),
+                        &jgt_core::api::SendRequest { text: text.into() }).await?;
+                    return Ok(Some(json!({ "decision": "block", "reason": "Prompt queued for the workspace Coordinator." })));
                 }
+                self.set_state(&session, SessionStatus::Active, None).await?;
                 let messages = self.take(&session).await?;
                 Ok((!messages.is_empty()).then(|| {
                     json!({ "hookSpecificOutput": {

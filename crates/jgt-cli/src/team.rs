@@ -961,7 +961,7 @@ pub async fn reset(summary: Option<PathBuf>) -> Result<()> {
     if !old.is_coordinator() {
         bail!("only a Coordinator can reset");
     }
-    match reset_route(jgt_core::sandbox_token::from_env()) {
+    match reset_route(jgt_core::sandbox_token::executor_from_env().or_else(jgt_core::sandbox_token::from_env)) {
         ResetRoute::Sandbox { token } => reset_in_sandbox(&client, &old, &token, summary).await,
         ResetRoute::Host => reset_on_host(&client, &old, summary).await,
     }
@@ -993,7 +993,11 @@ async fn reset_in_sandbox(
     let summary = summary_path(&folder, summary)?;
     // Find the old harness before asking for the replacement, so a missing binary does not leave
     // two Coordinators running.
-    let claude = retired_stopper(old)?;
+    let claude = if std::env::var_os("JGT_EXECUTOR_SESSION").is_some() {
+        None
+    } else {
+        retired_stopper(old)?
+    };
     let response = request_sandbox_reset(client, old, token, &folder, summary).await?;
     if let Some(claude) = &claude {
         stop_retired(claude, &old.external_id)?;

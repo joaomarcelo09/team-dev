@@ -38,6 +38,22 @@ pub fn is_alive(pid: i64, start: Option<i64>) -> bool {
     }
 }
 
+pub fn group_has_live_members(group: i64) -> std::io::Result<bool> {
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse().ok()) else {
+            continue;
+        };
+        let Some(fields) = stat_fields(pid) else {
+            continue;
+        };
+        if fields.first().is_some_and(|state| state != "Z") && fields.get(2).and_then(|id| id.parse().ok()) == Some(group) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Kills the process (and its process group on Unix) if it is alive.
 #[cfg(unix)]
 pub fn kill(pid: i64) {

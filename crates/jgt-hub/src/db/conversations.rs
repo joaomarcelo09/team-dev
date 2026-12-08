@@ -2,6 +2,22 @@ use super::{Db, now_ms};
 use jgt_core::{Question, api::{Conversation, ConversationMessage, ConversationTurn as Turn}};
 use rusqlite::{OptionalExtension, params};
 
+pub(super) const CLAIM_OWNER_SCHEMA: &str = r#"
+ALTER TABLE conversation_turns ADD COLUMN claim_owner TEXT;
+DROP TRIGGER IF EXISTS desktop_conversation_reply;
+CREATE TRIGGER desktop_conversation_reply AFTER INSERT ON messages
+WHEN NEW.direction = 'from_agent'
+BEGIN
+    INSERT OR IGNORE INTO conversation_legacy_messages (message_id, turn_id)
+        SELECT NEW.id, id FROM conversation_turns
+        WHERE conversation_id='desktop:' || NEW.session_id AND status='running' AND interrupted=0
+        ORDER BY id DESC LIMIT 1;
+    UPDATE conversation_turns SET status='completed'
+        WHERE NEW.kind='reply' AND conversation_id='desktop:' || NEW.session_id AND status='running'
+            AND interrupted=0 AND claim_owner IS NULL;
+END;
+"#;
+
 pub(super) const INTERRUPTION_TRIGGER: &str = r#"
 DROP TRIGGER IF EXISTS desktop_conversation_reply;
 CREATE TRIGGER desktop_conversation_reply AFTER INSERT ON messages
@@ -223,11 +239,7 @@ impl Db {
     }
 
     pub fn next_workspace_turn(&self, workspace: &str) -> anyhow::Result<Option<Turn>> {
-        self.with(|c| c.query_row("SELECT t.id,t.conversation_id,t.status,t.acknowledged,t.created_at FROM conversation_turns t JOIN conversations c ON c.id=t.conversation_id WHERE c.workspace=?1 AND t.status='queued' AND (c.kind='terminal' OR EXISTS(SELECT 1 FROM sessions s WHERE s.id=c.session_id AND s.status!='ended')) AND NOT EXISTS(SELECT 1 FROM conversation_turns running JOIN conversations active ON active.id=running.conversation_id WHERE active.workspace=?1 AND running.status='running' AND (active.kind='terminal' OR EXISTS(SELECT 1 FROM sessions s WHERE s.id=active.session_id AND s.status!='ended'))) ORDER BY t.id LIMIT 1", [workspace], turn).optional())
-    }
-
-    pub fn begin_native_coordinator_turn(&self, session: &str) -> anyhow::Result<bool> {
-        self.with(|c| Ok(c.execute("UPDATE sessions SET status='active' WHERE id=?1 AND status IN ('idle','listening','active') AND NOT EXISTS(SELECT 1 FROM conversations desktop JOIN conversations terminal ON terminal.workspace=desktop.workspace AND terminal.kind='terminal' JOIN conversation_turns t ON t.conversation_id=terminal.id WHERE desktop.session_id=?1 AND desktop.kind='desktop' AND t.status IN ('queued','running'))", [session])? == 1))
+        self.with(|c| c.query_row("SELECT t.id,t.conversation_id,t.status,t.acknowledged,t.created_at FROM conversation_turns t JOIN conversations c ON c.id=t.conversation_id WHERE c.workspace=?1 AND t.status='queued' AND (c.kind='terminal' OR EXISTS(SELECT 1 FROM sessions s WHERE s.id=c.session_id AND s.status!='ended')) AND NOT EXISTS(SELECT 1 FROM conversation_turns running JOIN conversations active ON active.id=running.conversation_id WHERE active.workspace=?1 AND running.status='running' AND running.interrupted=0 AND (active.kind='terminal' OR EXISTS(SELECT 1 FROM sessions s WHERE s.id=active.session_id AND s.status!='ended'))) ORDER BY t.id LIMIT 1", [workspace], turn).optional())
     }
 
     pub fn turn_waiting(&self, id: &str, turn_id: i64) -> anyhow::Result<bool> {
@@ -251,14 +263,27 @@ impl Db {
         self.with(|c| c.query_row("SELECT m.body FROM conversation_messages m JOIN conversation_turns t ON t.id=m.turn_id AND t.conversation_id=m.conversation_id WHERE m.conversation_id=?1 AND m.turn_id=?2 AND m.direction='to_agent' AND t.status='running' AND t.interrupted=0 ORDER BY m.id LIMIT 1", params![id,turn_id], |row| row.get(0)).optional())
     }
 
+    pub fn desktop_claim_message(&self, id: &str, turn_id: i64) -> anyhow::Result<Option<jgt_core::Message>> {
+        self.with(|c| c.query_row(
+            "SELECT id,session_id,direction,kind,body,meta,delivery,created_at,delivered_at,read_at FROM messages
+             WHERE id=(SELECT legacy_message_id FROM conversation_turns WHERE conversation_id=?1 AND id=?2)",
+            params![id,turn_id], super::message_from_row,
+        ).optional())
+    }
+
     pub fn desktop_input(&self, id: &str, turn_id: i64) -> anyhow::Result<Option<String>> {
         self.with(|c| c.query_row("SELECT m.body FROM conversation_turns t JOIN conversations d ON d.id=t.conversation_id JOIN messages m ON m.id=t.legacy_message_id WHERE t.conversation_id=?1 AND t.id=?2 AND d.kind='desktop' AND m.direction='to_agent' AND t.status='running' AND t.interrupted=0", params![id,turn_id], |row| row.get(0)).optional())
     }
 
+    #[cfg(test)]
     pub fn claim_turn(&self, id: &str, turn_id: i64) -> anyhow::Result<bool> {
+        self.claim_workspace_turn(id, turn_id, None)
+    }
+
+    pub fn claim_workspace_turn(&self, id: &str, turn_id: i64, owner: Option<&str>) -> anyhow::Result<bool> {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
-            let changed = tx.execute("UPDATE conversation_turns SET status='running' WHERE id=?2 AND conversation_id=?1 AND status='queued' AND NOT EXISTS (SELECT 1 FROM conversation_turns other JOIN conversations oc ON oc.id=other.conversation_id JOIN conversations target ON target.id=?1 WHERE oc.workspace=target.workspace AND (oc.kind='terminal' OR EXISTS(SELECT 1 FROM sessions active_session WHERE active_session.id=oc.session_id AND active_session.status!='ended')) AND (other.status='running' OR (other.status='queued' AND other.id<?2))) AND NOT EXISTS (SELECT 1 FROM conversations target JOIN conversations desktop ON desktop.workspace=target.workspace AND desktop.kind='desktop' JOIN sessions s ON s.id=desktop.session_id WHERE target.id=?1 AND target.kind='terminal' AND s.status='active')", params![id,turn_id])?;
+            let changed = tx.execute("UPDATE conversation_turns SET status='running',claim_owner=?3 WHERE id=?2 AND conversation_id=?1 AND status='queued' AND NOT EXISTS (SELECT 1 FROM conversation_turns other JOIN conversations oc ON oc.id=other.conversation_id JOIN conversations target ON target.id=?1 WHERE oc.workspace=target.workspace AND (oc.kind='terminal' OR EXISTS(SELECT 1 FROM sessions active_session WHERE active_session.id=oc.session_id AND active_session.status!='ended')) AND ((other.status='running' AND other.interrupted=0) OR (other.status='queued' AND other.id<?2))) AND NOT EXISTS (SELECT 1 FROM conversations target JOIN conversations desktop ON desktop.workspace=target.workspace AND desktop.kind='desktop' JOIN sessions s ON s.id=desktop.session_id WHERE target.id=?1 AND s.status='active' AND NOT EXISTS (SELECT 1 FROM sandbox_launches l WHERE l.session_id=s.id AND l.retired=0 AND l.supervisor=1)) AND (?3 IS NULL OR EXISTS (SELECT 1 FROM sandbox_launches l JOIN sessions s ON s.id=l.session_id JOIN conversations c ON c.id=?1 WHERE l.id=?3 AND l.retired=0 AND l.supervisor=1 AND s.status IN ('idle','listening','active') AND s.cwd=c.workspace AND (c.kind='terminal' OR c.session_id=s.id)))", params![id,turn_id,owner])?;
             if changed == 1 {
                 tx.execute("UPDATE conversation_messages SET delivery='delivered',delivered_at=?3 WHERE conversation_id=?1 AND turn_id=?2 AND direction='to_agent' AND delivery='queued'", params![id,turn_id,now_ms()])?;
                 tx.execute("UPDATE messages SET delivery='delivered',delivered_at=?3 WHERE id=(SELECT legacy_message_id FROM conversation_turns WHERE conversation_id=?1 AND id=?2) AND delivery='queued'", params![id,turn_id,now_ms()])?;
@@ -274,7 +299,15 @@ impl Db {
     }
 
     pub fn interrupt_turn(&self, id: &str, turn_id: i64) -> anyhow::Result<bool> {
-        self.with(|c| Ok(c.execute("UPDATE conversation_turns SET interrupted=1, acknowledged=1 WHERE conversation_id=?1 AND id=?2 AND status='running' AND interrupted=0", params![id,turn_id])? == 1))
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let changed = tx.execute("UPDATE conversation_turns SET interrupted=1, acknowledged=1 WHERE conversation_id=?1 AND id=?2 AND status='running' AND interrupted=0", params![id,turn_id])?;
+            if changed == 1 {
+                retire_interrupted(&tx)?;
+            }
+            tx.commit()?;
+            Ok(changed == 1)
+        })
     }
 
     pub fn terminal_reply(&self, id: &str, turn_id: i64, session: &str, body: &str) -> anyhow::Result<bool> {
@@ -347,15 +380,19 @@ impl Db {
     }
 
     pub fn desktop_reply(&self, id: &str, turn_id: i64, session: &str, body: &str) -> anyhow::Result<bool> {
+        self.desktop_outcome(id, turn_id, session, body, true)
+    }
+
+    pub fn desktop_outcome(&self, id: &str, turn_id: i64, session: &str, body: &str, ok: bool) -> anyhow::Result<bool> {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
-            let changed = tx.execute("UPDATE conversation_turns SET status='completed' WHERE conversation_id=?1 AND id=?2 AND status='running' AND interrupted=0 AND NOT EXISTS (SELECT 1 FROM questions q WHERE q.session_id=?3 AND q.status='pending' AND (q.expires_at IS NULL OR q.expires_at>?4) AND COALESCE((SELECT turn_id FROM conversation_legacy_messages WHERE message_id=q.message_id), (SELECT id FROM conversation_turns WHERE conversation_id=?1 AND legacy_message_id<=q.message_id ORDER BY legacy_message_id DESC LIMIT 1))=?2)", params![id,turn_id,session,now_ms()])?;
+            let changed = tx.execute("UPDATE conversation_turns SET status=?5 WHERE conversation_id=?1 AND id=?2 AND status='running' AND interrupted=0 AND NOT EXISTS (SELECT 1 FROM questions q WHERE q.session_id=?3 AND q.status='pending' AND (q.expires_at IS NULL OR q.expires_at>?4) AND COALESCE((SELECT turn_id FROM conversation_legacy_messages WHERE message_id=q.message_id), (SELECT id FROM conversation_turns WHERE conversation_id=?1 AND legacy_message_id<=q.message_id ORDER BY legacy_message_id DESC LIMIT 1))=?2)", params![id,turn_id,session,now_ms(),if ok { "completed" } else { "failed" }])?;
             if changed == 1 {
                 let now = now_ms();
                 tx.execute("INSERT INTO messages (session_id,direction,kind,body,delivery,created_at,delivered_at) VALUES (?1,'from_agent','text',?2,'delivered',?3,?3)", params![session,body,now])?;
                 let message_id = tx.last_insert_rowid();
                 tx.execute("INSERT OR REPLACE INTO conversation_legacy_messages (message_id,turn_id) VALUES (?1,?2)", params![message_id,turn_id])?;
-                tx.execute("UPDATE messages SET kind='reply' WHERE id=?1", [message_id])?;
+                tx.execute("UPDATE messages SET kind=?2 WHERE id=?1", params![message_id, if ok { "reply" } else { "notify" }])?;
             }
             tx.commit()?;
             Ok(changed == 1)
@@ -466,7 +503,7 @@ impl Db {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
             let ids = {
-                let mut stmt = tx.prepare("SELECT legacy_message_id FROM conversation_turns WHERE conversation_id=?1 AND acknowledged=0 AND status='running' AND legacy_message_id IS NOT NULL ORDER BY id")?;
+                let mut stmt = tx.prepare("SELECT legacy_message_id FROM conversation_turns WHERE conversation_id=?1 AND acknowledged=0 AND status='running' AND interrupted=0 AND claim_owner IS NULL AND legacy_message_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM sandbox_launches l WHERE 'desktop:' || l.session_id=?1 AND l.retired=0 AND l.supervisor=1) ORDER BY id")?;
                 stmt.query_map([format!("desktop:{session}")], |row| row.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?
             };
             if !retain {
@@ -486,14 +523,68 @@ impl Db {
 }
 
 
+fn interrupt_coordinator(c: &rusqlite::Connection, session: &str) -> rusqlite::Result<()> {
+    c.execute("UPDATE conversation_turns SET interrupted=1, acknowledged=1 WHERE conversation_id=?1 AND status='running'", [format!("desktop:{session}")])?;
+    c.execute("UPDATE conversation_turns SET interrupted=1, acknowledged=1 WHERE status='running' AND id IN (SELECT turn_id FROM conversation_executors WHERE session_id=?1 AND retired=0)", [session])?;
+    c.execute("UPDATE conversation_turns SET interrupted=1, acknowledged=1 WHERE status='running' AND conversation_id IN (SELECT terminal.id FROM conversations terminal JOIN conversations desktop ON desktop.workspace=terminal.workspace AND desktop.kind='desktop' JOIN sessions owner ON owner.id=desktop.session_id WHERE terminal.kind='terminal' AND desktop.session_id=?1 AND NOT EXISTS(SELECT 1 FROM sessions newer WHERE newer.role='coordinator' AND newer.status!='ended' AND COALESCE(newer.sandbox_project,newer.cwd)=desktop.workspace AND (newer.created_at>owner.created_at OR (newer.created_at=owner.created_at AND newer.id>owner.id))))", [session])?;
+    retire_interrupted(c)
+}
+
+fn retire_interrupted(c: &rusqlite::Connection) -> rusqlite::Result<()> {
+    c.execute("UPDATE conversation_executors SET retired=1 WHERE retired=0 AND turn_id IN (SELECT id FROM conversation_turns WHERE interrupted=1)", [])?;
+    c.execute("UPDATE conversation_questions SET status='expired' WHERE status='pending' AND turn_id IN (SELECT id FROM conversation_turns WHERE interrupted=1)", [])?;
+    c.execute("UPDATE questions SET status='expired' WHERE status='pending' AND message_id IN (
+        SELECT m.message_id FROM conversation_legacy_messages m JOIN conversation_turns t ON t.id=m.turn_id WHERE t.interrupted=1)", [])?;
+    Ok(())
+}
+
 impl Db {
-    pub fn interrupt_desktop_turn(&self, session: &str) -> anyhow::Result<()> {
+    pub fn interrupt_claimed_turns(&self) -> anyhow::Result<usize> {
+        self.reconcile_workspace(None)
+    }
+
+    pub fn reconcile_workspace(&self, workspace: Option<&str>) -> anyhow::Result<usize> {
         self.with(|c| {
-            c.execute("UPDATE conversation_turns SET interrupted=1, acknowledged=1 WHERE conversation_id=?1 AND status='running'", [format!("desktop:{session}")])?;
-            c.execute("UPDATE conversation_turns SET interrupted=1, acknowledged=1 WHERE status='running' AND id IN (SELECT turn_id FROM conversation_executors WHERE session_id=?1 AND retired=0)", [session])?;
-            c.execute("UPDATE conversation_turns SET interrupted=1, acknowledged=1 WHERE status='running' AND conversation_id IN (SELECT terminal.id FROM conversations terminal JOIN conversations desktop ON desktop.workspace=terminal.workspace AND desktop.kind='desktop' JOIN sessions owner ON owner.id=desktop.session_id WHERE terminal.kind='terminal' AND desktop.session_id=?1 AND NOT EXISTS(SELECT 1 FROM sessions newer WHERE newer.role='coordinator' AND newer.status!='ended' AND COALESCE(newer.sandbox_project,newer.cwd)=desktop.workspace AND (newer.created_at>owner.created_at OR (newer.created_at=owner.created_at AND newer.id>owner.id))))", [session])?;
-            Ok(())
+            let tx = c.unchecked_transaction()?;
+            let interrupted = tx.execute(
+                "UPDATE conversation_turns SET interrupted=1, acknowledged=1 WHERE status='running' AND interrupted=0
+                 AND conversation_id IN (SELECT id FROM conversations WHERE ?1 IS NULL OR workspace=?1)",
+                [workspace],
+            )?;
+            retire_interrupted(&tx)?;
+            tx.commit()?;
+            Ok(interrupted)
         })
+    }
+
+    pub fn disconnect_exited_coordinator(&self, session: &jgt_core::Session) -> anyhow::Result<bool> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let changed = tx.execute(
+                "UPDATE sessions SET status='disconnected',ended_reason='process exited',updated_at=?4,last_seen_at=?4
+                 WHERE id=?1 AND pid IS ?2 AND pid_start IS ?3 AND status IN ('active','idle','listening')",
+                params![session.id,session.pid,session.pid_start,now_ms()],
+            )?;
+            if changed == 1 {
+                interrupt_coordinator(&tx, &session.id)?;
+            }
+            tx.commit()?;
+            Ok(changed == 1)
+        })
+    }
+
+    #[cfg(test)]
+    pub fn interrupt_desktop_turn(&self, session: &str) -> anyhow::Result<()> {
+        self.with(|c| interrupt_coordinator(c, session))
+    }
+
+    pub fn set_turn_memory(&self, id: &str, turn: i64, owner: &str, thread: Option<&str>) -> anyhow::Result<bool> {
+        self.with(|c| Ok(c.execute(
+            "UPDATE conversations SET harness_thread=?4 WHERE id=?1 AND EXISTS (
+                SELECT 1 FROM conversation_turns WHERE id=?2 AND conversation_id=?1
+                    AND claim_owner=?3 AND status='running' AND interrupted=0)",
+            params![id,turn,owner,thread],
+        )? == 1))
     }
 
     pub fn set_conversation_memory(&self, id: &str, thread: Option<&str>) -> anyhow::Result<()> {
@@ -504,7 +595,7 @@ impl Db {
     }
     pub fn complete_desktop_turns(&self, session: &str) -> anyhow::Result<()> {
         self.with(|c| {
-            c.execute("UPDATE conversation_turns SET status='completed' WHERE conversation_id=?1 AND status='running' AND interrupted=0", [format!("desktop:{session}")])?;
+            c.execute("UPDATE conversation_turns SET status='completed' WHERE conversation_id=?1 AND status='running' AND interrupted=0 AND claim_owner IS NULL", [format!("desktop:{session}")])?;
             Ok(())
         })
     }
@@ -683,13 +774,14 @@ mod tests {
         let session = db.session("s").unwrap().unwrap();
         let terminal = db.open_conversation("/workspace", "s", "terminal").unwrap();
         let turn = db.terminal_send(&terminal.id, "s", "hello").unwrap();
-        let parent = jgt_core::sandbox_token::Launch { id: "parent".into(), project: "/workspace".into(), role: Some("coordinator".into()), parent: None, external_id: Some("s".into()), resume: true, host: true, harness: Some(jgt_core::Harness::ClaudeCode), executor_parent: None };
+        let parent = jgt_core::sandbox_token::Launch { id: "parent".into(), project: "/workspace".into(), role: Some("coordinator".into()), parent: None, external_id: Some("s".into()), resume: true, host: true, harness: Some(jgt_core::Harness::ClaudeCode), executor_parent: None, supervisor: true };
         let mut child = parent.clone();
         child.id = "executor".into();
         child.executor_parent = Some(parent.id.clone());
-        db.with(|c| { c.execute("INSERT INTO sandbox_launches(id,external_id,session_id) VALUES ('parent','s','s')", [])?; Ok(()) }).unwrap();
+        child.supervisor = false;
+        db.with(|c| { c.execute("INSERT INTO sandbox_launches(id,external_id,session_id,supervisor) VALUES ('parent','s','s',1)", [])?; Ok(()) }).unwrap();
         assert!(db.board(|b| b.reserve_conversation_executor(&child, &parent, &session, &terminal.id, turn.id)).is_err());
-        assert!(db.claim_turn(&terminal.id, turn.id).unwrap());
+        assert!(db.claim_workspace_turn(&terminal.id, turn.id, Some(&parent.id)).unwrap());
         let mut foreign = child.clone();
         foreign.project = "/other".into();
         assert!(db.board(|b| b.reserve_conversation_executor(&foreign, &parent, &session, &terminal.id, turn.id)).is_err());
@@ -751,22 +843,6 @@ mod tests {
     }
 
     #[test]
-    fn native_and_terminal_turns_do_not_run_together() {
-        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
-        create_session(&db, "s");
-        db.open_conversation("/workspace", "s", "desktop").unwrap();
-        let terminal = db.open_conversation("/workspace", "s", "terminal").unwrap();
-        let turn = db.terminal_send(&terminal.id, "s", "first").unwrap();
-        assert!(!db.begin_native_coordinator_turn("s").unwrap());
-        assert!(db.claim_turn(&terminal.id, turn.id).unwrap());
-        assert!(!db.begin_native_coordinator_turn("s").unwrap());
-        assert!(db.terminal_reply(&terminal.id, turn.id, "s", "done").unwrap());
-        assert!(db.begin_native_coordinator_turn("s").unwrap());
-        let next = db.terminal_send(&terminal.id, "s", "next").unwrap();
-        assert!(!db.claim_turn(&terminal.id, next.id).unwrap());
-    }
-
-    #[test]
     fn next_workspace_turn_returns_oldest_eligible_input() {
         let db = Db::open(std::path::Path::new(":memory:")).unwrap();
         create_session(&db, "s");
@@ -810,12 +886,61 @@ mod tests {
         assert!(db.claim_turn(&terminal.id, first.id).unwrap());
         db.interrupt_desktop_turn("s").unwrap();
         assert_eq!(db.conversation_turn(&terminal.id, first.id).unwrap().unwrap().status, "interrupted");
-        assert!(!db.claim_turn(&terminal.id, second.id).unwrap());
+        assert!(db.claim_turn(&terminal.id, second.id).unwrap());
         assert!(!db.claim_turn(&terminal.id, first.id).unwrap());
     }
 
     #[test]
-    fn interrupted_terminal_turn_remains_blocked_after_restart() {
+    fn startup_interrupts_claimed_turn_without_replaying_or_losing_queue() {
+        let dir = std::env::temp_dir().join(format!("jgt-reconcile-{}", ulid::Ulid::generate()));
+        let path = dir.join("hub.db");
+        let db = Db::open(&path).unwrap();
+        create_session(&db, "s");
+        let terminal = db.open_conversation("/workspace", "s", "terminal").unwrap();
+        let first = db.terminal_send(&terminal.id, "s", "first").unwrap();
+        let second = db.terminal_send(&terminal.id, "s", "second").unwrap();
+        assert!(db.claim_turn(&terminal.id, first.id).unwrap());
+        drop(db);
+
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.interrupt_claimed_turns().unwrap(), 1);
+        assert_eq!(db.interrupt_claimed_turns().unwrap(), 0);
+        assert_eq!(db.conversation_turn(&terminal.id, first.id).unwrap().unwrap().status, "interrupted");
+        assert_eq!(db.conversation_turn(&terminal.id, second.id).unwrap().unwrap().status, "queued");
+        assert!(!db.claim_turn(&terminal.id, first.id).unwrap());
+        assert!(!db.terminal_reply(&terminal.id, first.id, "s", "late").unwrap());
+        assert!(db.claim_turn(&terminal.id, second.id).unwrap());
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn startup_interrupts_desktop_claim_and_keeps_terminal_input() {
+        let dir = std::env::temp_dir().join(format!("jgt-desktop-reconcile-{}", ulid::Ulid::generate()));
+        let path = dir.join("hub.db");
+        let db = Db::open(&path).unwrap();
+        create_session(&db, "s");
+        let desktop = db.open_conversation("/workspace", "s", "desktop").unwrap();
+        let terminal = db.open_conversation("/workspace", "s", "terminal").unwrap();
+        let message = db.insert_message("s", jgt_core::Direction::ToAgent, MessageKind::Text, "desktop", &serde_json::Value::Null, jgt_core::Delivery::Queued).unwrap();
+        let first = db.turn_for_legacy_message(&desktop.id, message.id).unwrap().unwrap();
+        let second = db.terminal_send(&terminal.id, "s", "terminal").unwrap();
+        assert!(db.claim_turn(&desktop.id, first.id).unwrap());
+        drop(db);
+
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.interrupt_claimed_turns().unwrap(), 1);
+        assert_eq!(db.conversation_turn(&desktop.id, first.id).unwrap().unwrap().status, "interrupted");
+        assert_eq!(db.conversation_turn(&terminal.id, second.id).unwrap().unwrap().status, "queued");
+        assert!(db.desktop_input(&desktop.id, first.id).unwrap().is_none());
+        assert!(!db.desktop_reply(&desktop.id, first.id, "s", "late").unwrap());
+        assert!(db.claim_turn(&terminal.id, second.id).unwrap());
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_terminal_turn_rejects_late_output_after_restart() {
         let dir = std::env::temp_dir().join(format!("jgt-terminal-interrupted-{}", ulid::Ulid::generate()));
         let path = dir.join("hub.db");
         let db = Db::open(&path).unwrap();
@@ -832,16 +957,14 @@ mod tests {
         let req = QuestionRequest { kind: MessageKind::Question, prompt: "late".into(), options: vec![], meta: serde_json::Value::Null, timeout_secs: Some(60) };
         assert!(db.terminal_question(&terminal.id, first.id, "s", &req, 60).unwrap().is_none());
         assert!(!db.claim_turn(&terminal.id, first.id).unwrap());
-        assert!(!db.claim_turn(&terminal.id, second.id).unwrap());
-        assert!(!db.terminal_reply(&terminal.id, first.id, "s", "late").unwrap());
-        assert!(db.fail_conversation_turn(&terminal.id, first.id).unwrap());
         assert!(db.claim_turn(&terminal.id, second.id).unwrap());
+        assert!(!db.terminal_reply(&terminal.id, first.id, "s", "late").unwrap());
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn interrupted_desktop_turn_is_not_redelivered_and_blocks_later_turns() {
+    fn interrupted_desktop_turn_is_not_redelivered_and_keeps_later_input() {
         let dir = std::env::temp_dir().join(format!("jgt-interrupted-{}", ulid::Ulid::generate()));
         let path = dir.join("hub.db");
         let db = Db::open(&path).unwrap();
@@ -856,8 +979,6 @@ mod tests {
         let db = Db::open(&path).unwrap();
         assert_eq!(db.conversation_turn(&desktop.id, turn.id).unwrap().unwrap().status, "interrupted");
         assert!(db.take_desktop_unacked("s", true).unwrap().is_empty());
-        assert!(db.take_queued("s").unwrap().is_empty());
-        assert!(db.fail_conversation_turn(&desktop.id, turn.id).unwrap());
         assert_eq!(db.take_queued("s").unwrap()[0].id, next.id);
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();

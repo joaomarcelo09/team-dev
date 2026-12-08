@@ -28,6 +28,24 @@ fn check(hub: &SharedHub, slow: bool) -> Result<(), crate::state::HubError> {
             hub.mark_disconnected(&session, "process exited")?;
         }
     }
+    for session in hub.db.sessions(false)? {
+        if !session.is_coordinator() || !session.status.accepts_messages()
+            || !matches!(session.harness, Harness::ClaudeCode | Harness::Codex)
+        {
+            continue;
+        }
+        let Some(workspace) = session.cwd.as_deref() else { continue };
+        if !hub.db.current_coordinator(workspace)?.is_some_and(|owner| owner.id == session.id)
+            || hub.db.next_workspace_turn(workspace)?.is_none()
+        {
+            continue;
+        }
+        let supervised = hub.db.board::<_, rusqlite::Error>(|board| board.supervised(&session.id))?;
+        if !supervised && matches!(session.status, SessionStatus::Idle | SessionStatus::Listening) {
+            hub.mark_disconnected(&session, "handed off to workspace scheduler")?;
+        }
+        wake(hub.session(&session.id)?);
+    }
     if slow {
         for session in hub.db.sessions_with_status(SessionStatus::Disconnected)? {
             let gone = session.harness == Harness::ClaudeCode

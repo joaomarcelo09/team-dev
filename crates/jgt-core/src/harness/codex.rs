@@ -150,6 +150,10 @@ fn toml_strings<S: AsRef<str>>(values: &[S]) -> String {
 /// The `-c` overrides that attach our MCP server, told the session's id. `JGT_HARNESS` makes it
 /// resolve the session by that id: the `codex` process above it is not the one the hub knows.
 fn mcp_overrides(exe: &Path, session_id: &str) -> Vec<String> {
+    mcp_overrides_with_env(exe, session_id, MCP_FORWARDED_ENV)
+}
+
+fn mcp_overrides_with_env(exe: &Path, session_id: &str, forwarded: &[&str]) -> Vec<String> {
     let key = format!("mcp_servers.{PLUGIN_NAME}");
     let exe = exe.to_string_lossy();
     vec![
@@ -164,7 +168,7 @@ fn mcp_overrides(exe: &Path, session_id: &str) -> Vec<String> {
             toml_string(Harness::Codex.as_str())
         ),
         "-c".into(),
-        format!("{key}.env_vars={}", toml_strings(MCP_FORWARDED_ENV)),
+        format!("{key}.env_vars={}", toml_strings(forwarded)),
     ]
 }
 
@@ -219,6 +223,27 @@ pub fn coordinator_turn_args(
     thread: Option<&str>,
     prompt: &str,
 ) -> Vec<String> {
+    coordinator_turn_args_for(exe, settings, session_id, thread, prompt, false)
+}
+
+pub fn coordinator_executor_turn_args(
+    exe: &Path,
+    settings: &crate::config::SessionSettings,
+    session_id: &str,
+    thread: Option<&str>,
+    prompt: &str,
+) -> Vec<String> {
+    coordinator_turn_args_for(exe, settings, session_id, thread, prompt, true)
+}
+
+fn coordinator_turn_args_for(
+    exe: &Path,
+    settings: &crate::config::SessionSettings,
+    session_id: &str,
+    thread: Option<&str>,
+    prompt: &str,
+    executor: bool,
+) -> Vec<String> {
     let mut args: Vec<String> = vec!["exec".into()];
     if thread.is_some() {
         args.push("resume".into());
@@ -234,7 +259,19 @@ pub fn coordinator_turn_args(
     } else {
         args.extend(["-c".into(), format!("sandbox_mode={}", toml_string("danger-full-access"))]);
     }
-    args.extend(mcp_overrides(exe, session_id));
+    if executor {
+        let forwarded: Vec<_> = MCP_FORWARDED_ENV.iter().copied().filter(|name| ![
+            crate::sandbox_token::ENV,
+            crate::sandbox_token::HOST_ENV,
+        ].contains(name)).chain([
+            "JGT_EXECUTOR_SESSION",
+            "JGT_EXECUTOR_CONVERSATION",
+            "JGT_EXECUTOR_TURN",
+        ]).collect();
+        args.extend(mcp_overrides_with_env(exe, session_id, &forwarded));
+    } else {
+        args.extend(mcp_overrides(exe, session_id));
+    }
     args.push("--".into());
     if let Some(thread) = thread {
         args.push(thread.to_string());
@@ -633,6 +670,21 @@ mod tests {
         let bypass = coordinator_turn_args(exe, &settings, "ext-1", None, "x");
         assert!(bypass.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
         assert!(!bypass.iter().any(|a| a.starts_with("sandbox_mode")));
+    }
+
+    #[test]
+    fn executor_mcp_configuration_does_not_forward_parent_credentials() {
+        let settings = Config::default().team.for_skill(crate::model::COORDINATOR, Path::new("/nonexistent"));
+        let args = coordinator_executor_turn_args(Path::new("/bin/jg-team-dev"), &settings, "ext-1", Some("thread"), "prompt");
+        let forwarded = args.iter().find(|arg| arg.contains(".env_vars=")).unwrap();
+        assert!(forwarded.contains(crate::sandbox_token::EXECUTOR_ENV));
+        assert!(!forwarded.contains(crate::sandbox_token::ENV));
+        assert!(!forwarded.contains(crate::sandbox_token::HOST_ENV));
+        assert!(forwarded.contains(crate::sandbox_token::MOUNT_ENV));
+        assert_eq!(&args[args.len() - 3..], ["--", "thread", "prompt"]);
+        assert_eq!(&args[..2], ["exec", "resume"]);
+        let desktop = coordinator_executor_turn_args(Path::new("/bin/jg-team-dev"), &settings, "ext-1", Some("desktop"), "hi");
+        assert_eq!(&desktop[desktop.len() - 3..], ["--", "desktop", "hi"]);
     }
 
     #[test]

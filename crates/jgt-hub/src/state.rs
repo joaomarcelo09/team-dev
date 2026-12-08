@@ -33,6 +33,14 @@ pub struct Presence {
     pub session_id: Option<String>,
 }
 
+struct TerminalAttachment {
+    start: i64,
+    session: String,
+    conversation: String,
+    workspace: String,
+    mode: Option<jgt_core::config::TeamType>,
+}
+
 pub struct Hub {
     pub db: Db,
     pub config: RwLock<Config>,
@@ -54,6 +62,7 @@ pub struct Hub {
     pub ui_clients: AtomicUsize,
     /// Sessions being restarted from the app, and when that started.
     reconnecting: Mutex<HashMap<String, Instant>>,
+    terminal_attachments: Mutex<HashMap<i64, TerminalAttachment>>,
     /// Queue reminder loop guard: last reminded queue key-set and when it was sent per session.
     queue_reminders: Mutex<HashMap<String, (String, Instant)>>,
     /// Stalled card ping guard: (task_id:updated_at) -> last ping timestamp (ms).
@@ -337,6 +346,7 @@ impl Hub {
             presence: Mutex::new(Presence::default()),
             ui_clients: AtomicUsize::new(0),
             reconnecting: Mutex::new(HashMap::new()),
+            terminal_attachments: Mutex::new(HashMap::new()),
             queue_reminders: Mutex::new(HashMap::new()),
             stalled_reminders: Mutex::new(HashMap::new()),
             unacked: Mutex::new(HashMap::new()),
@@ -446,6 +456,33 @@ impl Hub {
         self.emit(Event::Message {
             message: message.clone(),
         });
+    }
+
+    pub(crate) fn attach_terminal(
+        &self,
+        pid: i64,
+        session: String,
+        conversation: &Conversation,
+        mode: Option<jgt_core::config::TeamType>,
+    ) -> HubResult<()> {
+        let start = procs::start_time(pid)
+            .ok_or_else(|| HubError::Forbidden("terminal operator process is unavailable".into()))?;
+        let mut attachments = self.terminal_attachments.lock().unwrap_or_else(|error| error.into_inner());
+        attachments.retain(|&pid, grant| procs::is_alive(pid, Some(grant.start)));
+        attachments.insert(pid, TerminalAttachment {
+            start, session, conversation: conversation.id.clone(), workspace: conversation.workspace.clone(), mode,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn has_terminal_attachment(&self, pid: i64, session: &str, conversation: &str) -> bool {
+        let attachments = self.terminal_attachments.lock().unwrap_or_else(|error| error.into_inner());
+        attachments.get(&pid).is_some_and(|grant| {
+            grant.session == session && grant.conversation == conversation
+                && procs::is_alive(pid, Some(grant.start))
+                && jgt_core::registry::registered_team_type(self.data_dir(), Path::new(&grant.workspace))
+                    .is_ok_and(|mode| mode == grant.mode)
+        })
     }
 
     pub(crate) fn emit_turn(&self, conversation: &jgt_core::api::Conversation, turn: &jgt_core::api::ConversationTurn) {
@@ -696,6 +733,9 @@ impl Hub {
         if session.status == SessionStatus::Ended {
             return Err(HubError::Gone("session has ended".into()));
         }
+        if session.ended_reason.as_deref() == Some("handed off to workspace scheduler") {
+            return Err(HubError::Conflict("workspace is reconnecting through the host scheduler".into()));
+        }
         if !session.status.is_connected() {
             self.system_event(id, "Reconnected");
         }
@@ -755,7 +795,9 @@ impl Hub {
             return Ok(());
         }
         if session.is_coordinator() && reason == "process exited" {
-            self.db.interrupt_desktop_turn(&session.id)?;
+            if !self.db.disconnect_exited_coordinator(session)? {
+                return Ok(());
+            }
             let id = format!("desktop:{}", session.id);
             if let Some(conversation) = self.db.conversation(&id)? {
                 for turn in self.db.conversation_turns(&id)? {
@@ -771,9 +813,9 @@ impl Hub {
                     }
                 }
             }
+        } else {
+            self.db.set_status(&session.id, SessionStatus::Disconnected, Some(reason))?;
         }
-        self.db
-            .set_status(&session.id, SessionStatus::Disconnected, Some(reason))?;
         for q in self.db.expire_questions(Some(&session.id))? {
             self.emit_question(&q);
         }
@@ -988,7 +1030,7 @@ impl Hub {
 
     fn take_with_ack(&self, id: &str, unacked_delivery: bool) -> HubResult<Vec<Message>> {
         let session = self.session(id)?;
-        if session.status == SessionStatus::Ended {
+        if (session.is_coordinator() && !session.status.is_connected()) || session.status == SessionStatus::Ended {
             return Ok(vec![]);
         }
         let unacked = self
@@ -1362,8 +1404,10 @@ impl Hub {
     /// A reset asked from inside a team sandbox: the origin token decides the project (never the
     /// reported `cwd`), and the summary must be inside that project.
     pub fn reset_plan(&self, id: &str, req: &ResetRequest) -> HubResult<ResetPlan> {
-        let project = jgt_core::sandbox_token::project(&self.data_dir, &req.token)
+        let launch = jgt_core::sandbox_token::launch(&self.data_dir, &req.token)
+            .filter(|launch| !launch.host || launch.executor_parent.is_some())
             .ok_or_else(|| HubError::Forbidden("invalid sandbox token".into()))?;
+        let project = launch.project;
         let project = project.canonicalize().map_err(|_| {
             HubError::BadRequest("the project of this sandbox no longer exists".into())
         })?;
@@ -1376,7 +1420,8 @@ impl Hub {
         if !old.is_coordinator() {
             return Err(HubError::Forbidden("only a Coordinator can reset".into()));
         }
-        if old.sandbox_project.as_deref().map(Path::new) != Some(project.as_path()) {
+        let origin = old.sandbox_project.as_deref().or_else(|| launch.host.then_some(old.cwd.as_deref()).flatten());
+        if origin.map(Path::new) != Some(project.as_path()) {
             return Err(HubError::Forbidden(
                 "the sandbox token does not belong to this session".into(),
             ));
@@ -1385,7 +1430,7 @@ impl Hub {
         let config = self.config();
         let files = jgt_core::team::files_dir_in(&self.data_dir);
         let note = jgt_core::launch::handover_note(summary.as_deref());
-        let plan = jgt_core::launch::start_coordinator_plan(&project, &files, &config, Some(&note), true)
+        let plan = jgt_core::launch::start_coordinator_plan(&project, &files, &config, Some(&note), !launch.host)
             .map_err(|e| HubError::Internal(anyhow::anyhow!(e)))?;
         Ok(ResetPlan { old, project, plan })
     }
@@ -1399,7 +1444,11 @@ impl Hub {
         let data_dir = self.data_dir.clone();
         let exe = cli_exe()?;
         let project_for_spawn = project.clone();
+        let tagged = old.sandbox_project.is_some();
         tokio::task::spawn_blocking(move || {
+            if !tagged {
+                return jgt_core::launch::spawn_in_team(&plan, &config, &project_for_spawn);
+            }
             jgt_core::launch::spawn_in_team_tagged_from(
                 &plan,
                 &config,
@@ -1493,7 +1542,7 @@ impl Hub {
         } else {
             let launch = jgt_core::sandbox_token::launch(&self.data_dir, &req.token)
                 .ok_or_else(|| HubError::Forbidden("invalid launch".into()))?;
-            if !launch.host || req.skill != "reviewer" {
+            if !launch.host || (req.skill != "reviewer" && launch.executor_parent.is_none()) {
                 return Err(HubError::Forbidden(
                     "host launch requires its Coordinator".into(),
                 ));
@@ -1703,10 +1752,12 @@ impl Hub {
             .flatten();
         let grant_file = jgt_core::sandbox_token::file(&self.data_dir, &token);
         let prior_launch = match self.db.board(|b| {
-            if !b
-                .launch_session(&coordinator.id)?
-                .is_some_and(|s| s.id == req.parent && s.status.is_connected())
-            {
+            let owner = match &coordinator.executor_parent {
+                Some(parent) if b.conversation_executor(&coordinator.id)?.is_some_and(|(_, _, id)| id == req.parent) => parent,
+                Some(_) => return Err(HubError::Forbidden("executor turn is no longer active".into())),
+                None => &coordinator.id,
+            };
+            if !b.launch_session(owner)?.is_some_and(|s| s.id == req.parent && s.status.is_connected()) {
                 return Err(HubError::Forbidden(
                     "Coordinator launch is no longer active".into(),
                 ));
@@ -1792,6 +1843,13 @@ impl Hub {
             self.db
                 .patch_session(id, None, false, None, Some(true), None, None, None)?;
         }
+        {
+            let mut pending = self.reconnecting.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.contains_key(id) {
+                return Err(HubError::Conflict("the session is already reconnecting".into()));
+            }
+            pending.insert(id.to_string(), Instant::now());
+        }
         let queued = self.db.queued(id)?.len();
         let prompt = (queued > 0).then(|| {
             format!(
@@ -1800,10 +1858,6 @@ impl Hub {
                 if queued == 1 { "" } else { "s" }
             )
         });
-        self.reconnecting
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.to_string(), Instant::now());
         let what = match req.mode {
             jgt_core::ReconnectMode::Background => "in the background",
             jgt_core::ReconnectMode::Terminal => "in a terminal",
