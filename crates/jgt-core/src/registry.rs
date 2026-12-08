@@ -252,12 +252,14 @@ pub fn register_terminal_workspace(data_dir: &Path, folder: &Path) -> io::Result
     if let Some((owner, team_type)) = owner_for_path(&teams, &folder) {
         return Ok((owner.clone(), team_type));
     }
+    let (independent_project, independent_type) = unregistered_project(&folder, &crate::config::project_type);
     let existing = folder.ancestors().find(|path| path.join(".team").is_dir());
-    let project = existing.unwrap_or(&folder).to_path_buf();
-    let team_type = if existing.is_some() {
-        crate::config::project_type(&project)
+    let (project, team_type) = if independent_type == TeamType::Independent {
+        (independent_project, independent_type)
+    } else if let Some(project) = existing {
+        (project.to_path_buf(), crate::config::project_type(project))
     } else {
-        TeamType::Independent
+        (folder, TeamType::Independent)
     };
     if let Some((owner, team_type)) = owner_for_path(&teams, &project) {
         return Ok((owner.clone(), team_type));
@@ -574,6 +576,31 @@ mod tests {
             TeamType::Default
         );
         (parent, nested, unrelated)
+    }
+
+    #[test]
+    fn terminal_registration_adopts_unregistered_independent_ancestor() {
+        let temp = TempDir::new();
+        let (parent, nested, _) = nested_registration_fixtures(&temp, TeamType::Independent);
+        let data = temp.0.join("data");
+        let child = nested.join("src");
+        fs::create_dir_all(&child).unwrap();
+        let alias = temp.0.join("alias");
+        std::os::unix::fs::symlink(&child, &alias).unwrap();
+        for path in [&alias, &child, &nested, &parent] {
+            assert_eq!(register_terminal_workspace(&data, path).unwrap(), (parent.canonicalize().unwrap(), TeamType::Independent));
+        }
+        assert_eq!(team_type(&data, &nested).unwrap(), None);
+    }
+
+    #[test]
+    fn terminal_registration_preserves_registered_owner_and_closest_default() {
+        let temp = TempDir::new();
+        let (parent, nested, _) = nested_registration_fixtures(&temp, TeamType::Default);
+        let data = temp.0.join("data");
+        assert_eq!(register_terminal_workspace(&data, &nested).unwrap(), (nested.canonicalize().unwrap(), TeamType::Default));
+        write_project_type(&parent, TeamType::Independent);
+        assert_eq!(register_terminal_workspace(&data, &nested).unwrap(), (nested.canonicalize().unwrap(), TeamType::Default));
     }
 
     fn assert_nested_launch_is_independent(

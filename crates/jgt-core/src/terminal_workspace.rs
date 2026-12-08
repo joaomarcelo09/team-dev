@@ -90,6 +90,62 @@ mod tests {
         assert!(workspace.check_policy().unwrap_err().contains("changed"));
     }
 
+    #[test]
+    fn authorizes_default_coordinator_by_workspace_owner() {
+        let temp = TempDir::new();
+        let root = temp.0.join("project");
+        let nested = root.join("src/nested");
+        let worktree = root.join(".team/worktrees/jgt-1/src");
+        let other = temp.0.join("other");
+        let data = temp.0.join("data");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&worktree).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let alias = temp.0.join("alias");
+        symlink(&nested, &alias).unwrap();
+        let workspace = TerminalWorkspace::resolve(&data, &root, true).unwrap();
+        let mut session: Session = serde_json::from_value(serde_json::json!({
+            "id": "1", "harness": "claude-code", "external_id": "ext1",
+            "status": "disconnected", "role": COORDINATOR,
+            "listen": false, "mirror": false, "archived": false, "awaiting_reply": false,
+            "created_at": 0, "updated_at": 0, "last_seen_at": 0
+        })).unwrap();
+        for path in [&root, &nested, &worktree, &alias] {
+            session.cwd = Some(path.to_string_lossy().into_owned());
+            assert!(workspace.authorize_session(&session).is_ok());
+        }
+        for path in [&other, &root.join("missing")] {
+            session.cwd = Some(path.to_string_lossy().into_owned());
+            assert!(workspace.authorize_session(&session).is_err());
+        }
+        session.cwd = None;
+        assert!(workspace.authorize_session(&session).is_err());
+        session.cwd = Some(nested.to_string_lossy().into_owned());
+        crate::registry::set_team_type(&data, &nested, TeamType::Default).unwrap();
+        assert!(workspace.authorize_session(&session).is_err());
+        session.sandbox_project = Some(root.to_string_lossy().into_owned());
+        assert!(workspace.authorize_session(&session).is_ok());
+        session.sandbox_project = Some(other.to_string_lossy().into_owned());
+        assert!(workspace.authorize_session(&session).is_err());
+    }
+
+    #[test]
+    fn independent_coordinator_requires_sandbox_origin() {
+        let temp = TempDir::new();
+        let root = temp.0.join("project");
+        fs::create_dir_all(&root).unwrap();
+        let workspace = TerminalWorkspace::resolve(&temp.0.join("data"), &root, false).unwrap();
+        let mut session: Session = serde_json::from_value(serde_json::json!({
+            "id": "1", "harness": "claude-code", "external_id": "ext1",
+            "status": "disconnected", "role": COORDINATOR, "cwd": root,
+            "listen": false, "mirror": false, "archived": false, "awaiting_reply": false,
+            "created_at": 0, "updated_at": 0, "last_seen_at": 0
+        })).unwrap();
+        assert!(workspace.authorize_session(&session).is_err());
+        session.sandbox_project = Some(root.canonicalize().unwrap().to_string_lossy().into_owned());
+        assert!(workspace.authorize_session(&session).is_ok());
+    }
+
     #[tokio::test]
     async fn preflight_reports_a_missing_hub() {
         let temp = TempDir::new();
@@ -138,8 +194,13 @@ impl TerminalWorkspace {
             }
         } else if self.team_type == TeamType::Independent {
             return Err("the Coordinator has no authorized sandbox origin; restart it in the Independent workspace".into());
-        } else if session.cwd.as_deref().and_then(|cwd| Path::new(crate::team::project_folder(cwd)).canonicalize().ok()).as_deref() != Some(self.project.as_path()) {
-            return Err("the Coordinator belongs to another workspace".into());
+        } else {
+            let project = session.cwd.as_deref()
+                .and_then(|cwd| Path::new(cwd).canonicalize().ok())
+                .and_then(|cwd| crate::registry::project_root(&self.data_dir, &cwd).ok());
+            if project.as_deref() != Some(self.project.as_path()) {
+                return Err("the Coordinator belongs to another workspace".into());
+            }
         }
         Ok(())
     }
