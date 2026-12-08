@@ -134,6 +134,33 @@ BEGIN
 END;
 "#;
 
+pub(super) const INITIAL_TURN_ASSOCIATIONS: &str = r#"
+UPDATE conversation_legacy_messages SET turn_id=(
+    SELECT initial.id FROM conversation_turns initial JOIN messages first ON first.id=initial.legacy_message_id
+    JOIN messages agent ON agent.id=conversation_legacy_messages.message_id
+    WHERE initial.conversation_id='desktop:' || agent.session_id AND first.direction='from_agent'
+      AND first.id=(SELECT MIN(id) FROM messages WHERE session_id=agent.session_id)
+)
+WHERE EXISTS (
+    SELECT 1 FROM messages agent
+    JOIN conversation_turns mapped ON mapped.id=conversation_legacy_messages.turn_id
+    JOIN messages input ON input.id=mapped.legacy_message_id
+    JOIN conversation_turns initial ON initial.conversation_id=mapped.conversation_id
+    JOIN messages first ON first.id=initial.legacy_message_id
+    WHERE agent.id=conversation_legacy_messages.message_id AND input.direction='to_agent'
+      AND input.delivery IN ('queued','undeliverable') AND first.direction='from_agent'
+      AND first.id=(SELECT MIN(id) FROM messages WHERE session_id=agent.session_id)
+      AND NOT EXISTS (SELECT 1 FROM messages delivered WHERE delivered.session_id=agent.session_id
+          AND delivered.direction='to_agent' AND delivered.id<agent.id
+          AND delivered.delivery NOT IN ('queued','undeliverable')
+          AND COALESCE(delivered.delivered_at,delivered.created_at)<=agent.created_at)
+);
+UPDATE conversation_turns SET status='running' WHERE status='completed'
+    AND id IN (SELECT x.turn_id FROM conversation_legacy_messages x JOIN questions q ON q.message_id=x.message_id
+        JOIN messages first ON first.id=conversation_turns.legacy_message_id
+        WHERE q.status='pending' AND first.direction='from_agent');
+"#;
+
 fn conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
     Ok(Conversation { id: row.get(0)?, workspace: row.get(1)?, kind: row.get(2)?, session_id: row.get(3)?, created_at: row.get(4)?, harness_thread: row.get(5)? })
 }
@@ -427,6 +454,47 @@ mod tests {
         assert_eq!(history[1].message.question.as_ref().unwrap().id, "q");
         assert_eq!(db.conversation_turns(&desktop.id).unwrap()[0].status, "queued");
         assert_eq!(db.queued("s").unwrap().len(), 1);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn migration_restores_initial_agent_turn_with_queued_input() {
+        let dir = std::env::temp_dir().join(format!("jgt-initial-turn-migration-{}", ulid::Ulid::generate()));
+        let path = dir.join("hub.db");
+        drop(Db::open(&path).unwrap());
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TRIGGER desktop_conversation_role; DROP TRIGGER desktop_conversation_message; DROP TRIGGER desktop_conversation_delivery; DROP TRIGGER desktop_conversation_reply;
+            DROP TABLE conversation_questions; DROP TABLE conversation_messages; DROP TABLE conversation_legacy_messages; DROP TABLE conversation_turns; DROP TABLE conversations;
+            INSERT INTO sessions (id,harness,external_id,cwd,status,role,created_at,updated_at,last_seen_at) VALUES ('s','claude-code','s','/workspace','active','coordinator',1,1,1);
+            INSERT INTO messages (id,session_id,direction,kind,body,delivery,created_at) VALUES (1,'s','from_agent','text','starting','delivered',2);
+            INSERT INTO messages (id,session_id,direction,kind,body,delivery,created_at) VALUES (2,'s','to_agent','text','queued','queued',3);
+            INSERT INTO messages (id,session_id,direction,kind,body,delivery,created_at) VALUES (3,'s','from_agent','permission','approve','delivered',4);
+            INSERT INTO questions (id,session_id,message_id,kind,prompt,options,status,created_at) VALUES ('q','s',3,'permission','approve','[]','pending',4);
+            PRAGMA user_version=25;").unwrap();
+        drop(conn);
+        for version in [25, 27] {
+            if version == 27 {
+                let conn = Connection::open(&path).unwrap();
+                conn.execute_batch("UPDATE conversation_legacy_messages SET turn_id=(SELECT id FROM conversation_turns WHERE legacy_message_id=2) WHERE message_id=3;
+                    UPDATE conversation_turns SET status='completed' WHERE legacy_message_id=1;
+                    PRAGMA user_version=27;").unwrap();
+            }
+            let db = Db::open(&path).unwrap();
+            let desktop = db.open_conversation("/workspace", "s", "desktop").unwrap();
+            let initial = db.turn_for_legacy_message(&desktop.id, 1).unwrap().unwrap();
+            let queued = db.turn_for_legacy_message(&desktop.id, 2).unwrap().unwrap();
+            assert_eq!(initial.status, "running");
+            assert_eq!(queued.status, "queued");
+            let history = db.desktop_messages("s", &desktop.id, None, 100).unwrap();
+            assert_eq!(history.iter().find(|m| m.message.id == 3).unwrap().turn_id, Some(initial.id));
+            assert!(!db.desktop_answer(&desktop.id, queued.id, "q", "yes").unwrap());
+            assert!(!db.claim_turn(&desktop.id, queued.id).unwrap());
+        }
+        let db = Db::open(&path).unwrap();
+        let desktop = db.open_conversation("/workspace", "s", "desktop").unwrap();
+        let initial = db.turn_for_legacy_message(&desktop.id, 1).unwrap().unwrap();
+        assert!(db.desktop_answer(&desktop.id, initial.id, "q", "yes").unwrap());
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
