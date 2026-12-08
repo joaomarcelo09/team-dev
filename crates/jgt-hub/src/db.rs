@@ -13,7 +13,7 @@ use jgt_core::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{path::Path, sync::Mutex};
 
-pub(crate) const SCHEMA_VERSION: i64 = 28;
+pub(crate) const SCHEMA_VERSION: i64 = 29;
 
 const PIPELINE_ROUNDS_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS task_pipeline_rounds (
@@ -278,6 +278,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (26, conversations::SCHEMA),
     (27, conversations::LEGACY_ASSOCIATIONS),
     (28, conversations::INITIAL_TURN_ASSOCIATIONS),
+    (29, conversations::ACTIVE_INITIAL_TURNS),
 ];
 
 /// Columns selected for a `Session`, including the computed counters.

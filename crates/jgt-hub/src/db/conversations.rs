@@ -161,6 +161,22 @@ UPDATE conversation_turns SET status='running' WHERE status='completed'
         WHERE q.status='pending' AND first.direction='from_agent');
 "#;
 
+pub(super) const ACTIVE_INITIAL_TURNS: &str = r#"
+UPDATE conversation_turns SET status='running' WHERE status='completed'
+    AND id IN (SELECT initial.id FROM conversation_turns initial
+        JOIN conversations c ON c.id=initial.conversation_id
+        JOIN sessions s ON s.id=c.session_id
+        JOIN messages first ON first.id=initial.legacy_message_id
+        WHERE s.status='active' AND first.direction='from_agent'
+          AND first.id=(SELECT MIN(id) FROM messages WHERE session_id=s.id)
+          AND NOT EXISTS (SELECT 1 FROM messages input WHERE input.session_id=s.id
+              AND input.direction='to_agent' AND input.delivery NOT IN ('queued','undeliverable'))
+          AND NOT EXISTS (SELECT 1 FROM conversation_legacy_messages x JOIN messages reply ON reply.id=x.message_id
+              WHERE x.turn_id=initial.id AND reply.direction='from_agent' AND reply.kind='reply')
+          AND NOT EXISTS (SELECT 1 FROM conversation_turns other
+              WHERE other.conversation_id=initial.conversation_id AND other.status='running'));
+"#;
+
 fn conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
     Ok(Conversation { id: row.get(0)?, workspace: row.get(1)?, kind: row.get(2)?, session_id: row.get(3)?, created_at: row.get(4)?, harness_thread: row.get(5)? })
 }
@@ -497,6 +513,58 @@ mod tests {
         assert!(db.desktop_answer(&desktop.id, initial.id, "q", "yes").unwrap());
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn migration_restores_unfinished_initial_turn_without_question() {
+        for version in [25, 28] {
+            let dir = std::env::temp_dir().join(format!("jgt-unfinished-initial-turn-{}", ulid::Ulid::generate()));
+            let path = dir.join("hub.db");
+            drop(Db::open(&path).unwrap());
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("DROP TRIGGER desktop_conversation_role; DROP TRIGGER desktop_conversation_message; DROP TRIGGER desktop_conversation_delivery; DROP TRIGGER desktop_conversation_reply;
+                DROP TABLE conversation_questions; DROP TABLE conversation_messages; DROP TABLE conversation_legacy_messages; DROP TABLE conversation_turns; DROP TABLE conversations;
+                INSERT INTO sessions (id,harness,external_id,cwd,status,role,created_at,updated_at,last_seen_at) VALUES
+                    ('active','claude-code','active','/active','active','coordinator',1,1,1),
+                    ('complete','claude-code','complete','/complete','active','coordinator',1,1,1),
+                    ('delivered','claude-code','delivered','/delivered','active','coordinator',1,1,1),
+                    ('ended','claude-code','ended','/ended','ended','coordinator',1,1,1);
+                INSERT INTO messages (id,session_id,direction,kind,body,delivery,created_at) VALUES
+                    (1,'active','from_agent','text','starting','delivered',2),
+                    (2,'active','to_agent','text','queued','queued',3),
+                    (3,'active','from_agent','text','working','delivered',4),
+                    (4,'complete','from_agent','reply','done','delivered',2),
+                    (5,'complete','to_agent','text','queued','queued',3),
+                    (6,'delivered','from_agent','text','starting','delivered',2),
+                    (7,'delivered','to_agent','text','delivered','delivered',3),
+                    (8,'ended','from_agent','text','starting','delivered',2);
+                PRAGMA user_version=25;").unwrap();
+            drop(conn);
+            if version == 28 {
+                drop(Db::open(&path).unwrap());
+                let conn = Connection::open(&path).unwrap();
+                conn.execute_batch("UPDATE conversation_turns SET status='completed' WHERE legacy_message_id=1; PRAGMA user_version=28;").unwrap();
+            }
+            let db = Db::open(&path).unwrap();
+            let desktop = db.open_conversation("/active", "active", "desktop").unwrap();
+            let initial = db.turn_for_legacy_message(&desktop.id, 1).unwrap().unwrap();
+            let queued = db.turn_for_legacy_message(&desktop.id, 2).unwrap().unwrap();
+            assert_eq!(initial.status, "running");
+            assert_eq!(queued.status, "queued");
+            let history = db.desktop_messages("active", &desktop.id, None, 100).unwrap();
+            assert_eq!(history.iter().find(|m| m.message.id == 3).unwrap().turn_id, Some(initial.id));
+            assert!(!db.claim_turn(&desktop.id, queued.id).unwrap());
+            for (session, message) in [("complete", 4), ("delivered", 6), ("ended", 8)] {
+                let id = format!("desktop:{session}");
+                assert_eq!(db.turn_for_legacy_message(&id, message).unwrap().unwrap().status, "completed");
+            }
+            let reply = db.insert_message("active", jgt_core::Direction::FromAgent, MessageKind::Reply, "done", &serde_json::Value::Null, jgt_core::Delivery::Delivered).unwrap();
+            let history = db.desktop_messages("active", &desktop.id, None, 100).unwrap();
+            assert_eq!(history.iter().find(|m| m.message.id == reply.id).unwrap().turn_id, Some(initial.id));
+            assert!(db.claim_turn(&desktop.id, queued.id).unwrap());
+            drop(db);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
