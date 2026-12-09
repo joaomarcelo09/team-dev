@@ -1552,6 +1552,9 @@ mod tests {
         assert_eq!(primary, copy);
         let normalized = primary.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(normalized.contains("snapshot --task JGT-n --worktree \"<worktree>\" --plan"));
+        assert!(normalized.contains("Independent Git author (JSON)"));
+        assert!(normalized.contains(r#"git -c "user.name=$git_author_name" -c "user.email=$git_author_email""#));
+        assert!(normalized.contains("merge --no-ff --no-commit --no-autostash"));
         assert!(
             normalized.contains(
                 "Use `--squash` only when the user's merge setting explicitly permits it"

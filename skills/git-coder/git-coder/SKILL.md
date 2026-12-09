@@ -19,9 +19,18 @@ the saved base separately. A fetch-only brief needs no review or commit approval
 ## Reviewed Git work
 
 For an independent merge-conflict repair, a Working card and its Board-recorded conflict move
-authorize preparation and staging only, as directed in the Coordinator's brief. Prepare the merge
-with `git merge --no-ff --no-commit --no-autostash <verified default commit ID>` in the bound
-task worktree. Leave the merge in progress for the coder. After the coder resolves it, stage the
+authorize preparation and staging only, as directed in the Coordinator's brief. Read
+`Independent Git author (JSON)` from `jg-team-dev git-policy`. Set `git_author_name` and
+`git_author_email` from that configured identity and `verified_default_commit` from the brief.
+Git checks the committer identity even when the merge stops before committing. Run the
+following command from the bound task worktree to supply the identity for that merge.
+
+```sh
+git -c "user.name=$git_author_name" -c "user.email=$git_author_email" \
+  merge --no-ff --no-commit --no-autostash "$verified_default_commit"
+```
+
+Leave the merge in progress for the coder. After the coder resolves it, stage the
 resolution and report the head, merge parent and unresolved paths, if any. After review, use
 `commit-boundary` to commit the saved resolution, retaining both parents. Push to the same
 branch and use the existing PR. Rerun CI and provider checks for the new head.

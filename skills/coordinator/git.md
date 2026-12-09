@@ -116,8 +116,10 @@ reviewed head, the exact default base, the clean task worktree, and the WIP slot
 new review cycle while preserving the prior review events and linked findings.
 
 Run `jg-team-dev snapshot --task JGT-n --begin` before modifying the task worktree. Authorize a
-Git-coder to prepare the merge on that worktree with
-`git merge --no-ff --no-commit --no-autostash <verified default commit ID>`.
+Git-coder to prepare the merge on that worktree with the verified default commit and the
+configured independent Git identity scoped to the command. Use the merge-preparation command
+in the Git-coder skill. If preparation stops before starting the merge, fix the reported cause
+and dispatch a fresh Git-coder on the same Working card and run.
 Leave the operation in progress. Brief one coder to resolve the conflicts within the approved
 scope, then have a Git-coder stage the exact resolution in the task worktree. Move to Review and
 ask the reviewer to check the resolution against both the original task head and the pinned
