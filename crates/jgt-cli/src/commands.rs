@@ -424,12 +424,16 @@ fn sandbox_marker_present(path: &Path) -> bool {
 
 /// Formats the effective git settings and explains the independent team's override.
 pub fn git_policy_text(git: &Git, team_type: TeamType) -> String {
-    let text = git.policy_text();
     match team_type {
         TeamType::Independent => {
-            format!("{text}\nAll git steps are ON because this team is independent (sandbox), whatever [git] says.")
+            let auto_merge = if git.auto_merge_pr {
+                "ON (merge the pull request once its checks pass)"
+            } else {
+                "OFF (leave the pull request open for manual merge)"
+            };
+            format!("branch pattern: {}\nauto-merge-PR: {auto_merge}\nExisting review and Git authorization gates apply before committing, pushing, or opening the pull request. Never write directly to the default branch or force-push.", git.pattern())
         }
-        TeamType::Default => text,
+        TeamType::Default => git.policy_text(),
     }
 }
 
@@ -496,19 +500,14 @@ mod tests {
     }
 
     #[test]
-    fn git_policy_text_independent_team_turns_every_step_on() {
+    fn independent_git_policy_only_displays_the_merge_switch() {
         let git = Git { branch_pattern: "feat/{key}".into(), ..Git::default() };
         let text = git_policy_text(&git.for_team(TeamType::Independent), TeamType::Independent);
         assert_eq!(
             text,
-            "auto-commit: ON (commit on the task's own branch without asking)\n\
-             branch pattern: feat/{key}\n\
-             auto-push: ON (push the task branch without asking)\n\
-             auto-open-PR: ON (open the pull request without asking)\n\
-             auto-merge-PR: ON (merge the pull request once its checks pass without asking)\n\
-             Always: reviewer approval (card past Review) before any commit, push or pull request, unless the Coordinator skipped the review for a simple task (card log says \"review skipped: <reason>\").\n\
-             Never: commit, merge or push on main; force-push.\n\
-             All git steps are ON because this team is independent (sandbox), whatever [git] says."
+            "branch pattern: feat/{key}\n\
+             auto-merge-PR: OFF (leave the pull request open for manual merge)\n\
+             Existing review and Git authorization gates apply before committing, pushing, or opening the pull request. Never write directly to the default branch or force-push."
         );
     }
 

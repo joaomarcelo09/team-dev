@@ -95,6 +95,7 @@ fn shared_routes(hub: SharedHub) -> Router {
         .route("/v1/worker-questions/{id}/answer", post(answer_worker_question))
         .route("/v1/pids/{pid}/pending", get(pending))
         .route("/v1/tasks", get(list_tasks).post(create_task))
+        .route("/v1/execution-plan", post(execution_plan))
         .route("/v1/tasks/{id}", get(get_task).patch(patch_task).delete(delete_task))
         .route("/v1/tasks/{id}/pipeline", get(task_pipeline))
         .route("/v1/tasks/{id}/move", post(move_task))
@@ -585,6 +586,15 @@ async fn create_task(
     Ok(Json(hub.create_task(&req)?))
 }
 
+async fn execution_plan(
+    State(hub): State<SharedHub>,
+    session: RequestSession,
+    Json(req): Json<ExecutionPlanRequest>,
+) -> ApiResult<ExecutionPlan> {
+    check_actor(&hub, session, &req.actor)?;
+    Ok(Json(hub.execution_plan(req)?))
+}
+
 /// `{id}` is a task id, or a key (`JGT-12`) with `?workspace=`.
 #[derive(Deserialize)]
 struct TaskQuery {
@@ -678,6 +688,7 @@ struct DeleteTaskQuery {
 
 async fn delete_task(
     State(hub): State<SharedHub>,
+    session: RequestSession,
     Path(id): Path<String>,
     Query(q): Query<DeleteTaskQuery>,
 ) -> Result<StatusCode, HubError> {
@@ -686,6 +697,7 @@ async fn delete_task(
         (Some("user"), None) => ActorRequest::User,
         _ => return Err(HubError::BadRequest("pass ?actor=user or ?session=<id>".into())),
     };
+    check_actor(&hub, session, &actor)?;
     hub.delete_task(&id, q.workspace.as_deref(), &actor)?;
     Ok(StatusCode::NO_CONTENT)
 }

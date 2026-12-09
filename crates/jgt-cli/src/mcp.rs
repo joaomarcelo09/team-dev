@@ -111,7 +111,7 @@ pub struct TextArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TaskListArgs {
-    /// Only this column: backlog, on_queue, working, testing, review, to_commit, to_push, to_open_pr, to_merge or done.
+    /// Only this column: backlog, on_queue, blocked, working, testing, review, to_commit, to_push, to_open_pr, to_merge or done.
     #[serde(default)]
     pub status: Option<String>,
     /// Include Done tasks (left out by default).
@@ -241,7 +241,7 @@ pub struct TaskUpdateArgs {
 pub struct TaskMoveArgs {
     /// The task key (JGT-12).
     pub key: String,
-    /// The column: backlog, on_queue, working, testing, review, to_commit, to_push, to_open_pr, to_merge or done.
+    /// The column: backlog, on_queue, blocked, working, testing, review, to_commit, to_push, to_open_pr, to_merge or done.
     pub to: String,
     /// Why, for the activity log. Use "review-only: <evidence or reopening reason>" for a verified task with no Git work.
     #[serde(default)]
@@ -770,7 +770,7 @@ impl JgtMcp {
 
     #[tool(
         description = "List this folder's Board in column order (Done left out unless include_done). \
-        Filter with status: backlog, on_queue, working, testing, review, to_commit, to_push, to_open_pr, to_merge or done."
+        Filter with status: backlog, on_queue, blocked, working, testing, review, to_commit, to_push, to_open_pr, to_merge or done."
     )]
     async fn task_list(
         &self,
@@ -959,9 +959,10 @@ impl JgtMcp {
     }
 
     #[tool(
-        description = "Coordinator only. Move a task to another column: backlog, on_queue, working, \
-        testing, review, to_commit, to_push, to_open_pr, to_merge or done (done from Review is routed by git policy: \
-        the card stops in the column of the first git step that is OFF). The answer lists the git steps to run now \
+        description = "Coordinator only. Move a card in the active plan: backlog, on_queue, blocked, working, \
+        testing, review, to_commit, to_push, to_open_pr, to_merge or done. Use a specific reason when moving \
+        to Blocked. The card's run closes and its WIP slot is released. Give reason 'cancel: <reason>' to \
+        cancel and return an open card to Backlog. The answer lists the authorized Git steps \
         (commit, push, open_pr, merge_pr) and the task's branch. \
         Use reason 'review-only: <summary>' to complete a clean review-only task with a full approval \
         or return an eligible review-only task to Review. The hub checks the gates. Read the refusal \
@@ -996,8 +997,8 @@ impl JgtMcp {
     }
 
     #[tool(
-        description = "Coordinator only. Create a task in Backlog: a subtask or a review \
-        follow-up (parent = its task). queue = true queues a subtask of a task the user queued."
+        description = "Coordinator only. Create an implementation card in Backlog. Use parent for a \
+        subtask or review follow-up. Activate the plan with its card keys before queueing the cards."
     )]
     async fn task_create(
         &self,
@@ -1501,12 +1502,13 @@ mod tests {
             .expect("task_move tool");
         let desc = move_tool.description.as_deref().unwrap_or("");
         assert!(
-            desc.contains("done from Review is routed by git policy"),
+            desc.contains("the active plan") && desc.contains("authorized Git steps"),
             "{desc}"
         );
         for col in [
             "backlog",
             "on_queue",
+            "blocked",
             "working",
             "testing",
             "review",
@@ -1530,6 +1532,7 @@ mod tests {
         for col in [
             "backlog",
             "on_queue",
+            "blocked",
             "working",
             "testing",
             "review",

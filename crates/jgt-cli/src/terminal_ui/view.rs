@@ -755,13 +755,9 @@ fn settings(frame: &mut Frame, area: Rect, app: &App, p: Colors) {
     let [summary, roles] =
         Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(block.inner(area));
     frame.render_widget(block, area);
-    let mode = match app.team_type {
-        TeamType::Default => "Default",
-        TeamType::Independent => "Independent",
-    };
     frame.render_widget(
         Paragraph::new(vec![
-            Line::from(vec![p.muted(" Team mode  "), p.label(mode, p.accent)]),
+            Line::from(p.muted(" Independent workspace")),
             Line::from(p.muted(format!(" WIP limit  {}", settings.wip_limit))),
         ]),
         summary,
@@ -783,7 +779,10 @@ fn settings(frame: &mut Frame, area: Rect, app: &App, p: Colors) {
                 Line::from(vec![Span::raw("   "), model, Span::raw(" · "), execution]),
             ])
         })
-    });
+    }).chain(std::iter::once(ListItem::new(Line::from(vec![
+        p.label(" Auto-merge PR  ", p.accent),
+        Span::raw(if settings.auto_merge_pr { "On" } else { "Off" }),
+    ]))));
     let mut state =
         ListState::default().with_selected((!app.sidebar_focus).then_some(settings.selected));
     frame.render_stateful_widget(
@@ -895,7 +894,7 @@ fn footer(frame: &mut Frame, area: Rect, app: &App, p: Colors) {
             }
             Page::Workers => "1–4 Tabs   [/] Worker   v Result   i Message   ? Help   q Quit",
             Page::Ide => "↑↓ Files   Enter Diff   / Search   c Coordinator   ? Help   q Quit",
-            Page::Settings => "↑↓ Select role   Enter Edit   Esc Back",
+            Page::Settings => "↑↓ Select   Enter Edit/Toggle   Esc Back",
             Page::Coordinator => {
                 "i Message   ↑↓ Select   Enter Open   y Copy   v Result   ? Help   q Quit"
             }

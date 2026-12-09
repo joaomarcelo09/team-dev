@@ -50,6 +50,7 @@ enum Action {
     RegisterPr,
     ReadBackPr,
     ContinuePipeline,
+    LeavePrOpen,
     CheckTrustedMerge,
     Done,
     DoneReportDeferredCleanup,
@@ -94,7 +95,8 @@ fn decide(observation: Observation) -> Action {
             match read_back_matches {
                 None => Action::ReadBackPr,
                 Some(false) => Action::Block,
-                Some(true) => Action::ContinuePipeline,
+                Some(true) if approved || auto_merge_pr => Action::ContinuePipeline,
+                Some(true) => Action::LeavePrOpen,
             }
         }
         Observation::Completion {
@@ -161,7 +163,7 @@ mod tests {
         assert_eq!(decide(input(true, true, true, Some(false))), Action::Block);
         assert_eq!(
             decide(input(true, true, true, Some(true))),
-            Action::ContinuePipeline
+            Action::LeavePrOpen
         );
         assert_eq!(decide(input(false, true, true, Some(true))), Action::Block);
         assert_eq!(decide(input(true, false, false, None)), Action::Block);

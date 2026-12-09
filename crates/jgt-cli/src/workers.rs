@@ -305,6 +305,7 @@ pub async fn start(args: WorkerArgs) -> Result<()> {
             WORKER_SKILLS.join(", ")
         );
     }
+    anyhow::ensure!(args.skill != "coder" || args.task_id.is_some(), "coder requires --task-id <JGT-key>");
     let planning = args.skill == team::SPEC_BUILDER;
     if planning {
         anyhow::ensure!(args.task_id.is_none() && args.cwd.is_none() && args.worktree.is_none() && !args.main_worktree,
@@ -376,6 +377,10 @@ async fn prepare_worker_start(
         ),
         None => None,
     };
+    if args.skill == "coder" {
+        anyhow::ensure!(task.as_ref().is_some_and(|task| task.status == jgt_core::TaskStatus::Working),
+            "move the coder's Board card to Working first");
+    }
     if let Some(task) = &task {
         anyhow::ensure!(task.blocked_by.is_empty(), "{} is blocked by {}", task.key, task.blocked_by.join(", "));
         anyhow::ensure!(!task.dependency_paused, "{} must reacquire a WIP slot before continuing", task.key);
@@ -503,15 +508,26 @@ async fn prepare_worker_start(
     {
         Some(id) => {
             let run = runs::open(&project, id)?;
-            if run.finished {
+            if !run.finished {
+                run
+            } else if args.run.is_none() && args.resume.is_none() && let Some(task) = &task {
+                runs::create_for_task(&project, task, &parent.id)?
+            } else {
                 bail!(
                     "run {} is finished; open a new one with `jg-team-dev run start`",
                     run.id
                 );
             }
-            run
         }
-        None if planning => runs::create_planning(&project, &args.task, brief, &parent.id)?,
+        None if planning => {
+            if let Some(open) = runs::list(&project).into_iter().find(|run|
+                run.planning && !run.finished && run.coordinator.as_deref() == Some(parent.id.as_str()))
+            {
+                bail!("finish the current planning run {} or resume its Spec-builder with --run {}", open.id, open.id);
+            }
+            runs::create_planning(&project, &args.task, brief, &parent.id)?
+        }
+        None if let Some(task) = &task => runs::create_for_task(&project, task, &parent.id)?,
         None => match runs::current(&project, &parent.id) {
             Some(run) => run,
             None => runs::create(
@@ -523,6 +539,19 @@ async fn prepare_worker_start(
         },
     };
     anyhow::ensure!(run.planning == planning, "planning and execution use separate runs");
+    if planning {
+        anyhow::ensure!(run.workers.is_empty() || args.resume.is_some(),
+            "resume this planning run's Spec-builder instead of starting another");
+    }
+    if let Some(task) = &task
+        && task.run_id.as_deref() != Some(run.id.as_str())
+        && (task.run_id.is_none() || args.run.is_none())
+    {
+        let mut req = PatchTaskRequest::new(ActorRequest::Session { session: parent.id.clone() });
+        req.run_id = Some(run.id.clone());
+        client.patch::<_, Task>(&task_path(parent, &task.id, "")?, &req).await
+            .with_context(|| format!("linking run to {}", task.key))?;
+    }
     if planning {
         anyhow::ensure!(run.coordinator.as_deref() == Some(parent.id.as_str()),
             "use a planning run owned by this Coordinator");
@@ -1170,6 +1199,9 @@ fn start_worker(config: &Config, args: &WorkerRunArgs, title: &str, report_token
         args.model.as_deref(),
         args.effort.as_deref(),
     )?;
+    if args.skill == team::SPEC_BUILDER {
+        anyhow::ensure!(settings.harness == Harness::Codex, "the Spec-builder needs Codex to resume its planning conversation");
+    }
     let adapter = harness::adapter(settings.harness).context("no adapter for this harness")?;
     let files = prepare_worker_files(settings.harness)?;
     let program = adapter.find(config).map_err(anyhow::Error::msg)?;
@@ -1401,16 +1433,7 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
             .ok(),
     };
     let planning = args.skill == team::SPEC_BUILDER;
-    let context_limit = if planning && settings.harness == Harness::Codex {
-        let tokens = outcome.tokens_in.and_then(|n| u64::try_from(n).ok());
-        crate::auto_reset::over_limit(tokens, settings.reset_window)
-    } else {
-        None
-    };
     let mut notes = notes;
-    if let Some(tokens) = context_limit {
-        notes.insert(0, format!("Spec-builder reached its context limit ({tokens} input tokens). Use its full result as a handoff and start a fresh spec-builder in the same planning run."));
-    }
     if worker.is_some() && team::supports_worker_resume(&args.skill) && settings.harness == Harness::Codex
         && let Some(thread) = outcome.conversation.as_deref().or(args.resume_thread.as_deref())
         && (planning || args.task_id.is_some())
@@ -1425,7 +1448,7 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
                 None => args.cwd.canonicalize()?,
             };
             let resumable = match args.skill.as_str() {
-                team::SPEC_BUILDER => context_limit.is_none(),
+                team::SPEC_BUILDER => true,
                 "coder" => !coder_completed(&result, forced_project().is_some() || sandbox::is_independent(&args.cwd)),
                 _ => final_json(&result).and_then(|v| v["status"].as_str().map(str::to_owned)).as_deref() != Some("completed"),
             };
@@ -1554,6 +1577,18 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
         .await
         {
             eprintln!("jg-team-dev: logging the worker's finish on {task}: {e:#}");
+        }
+        if args.skill == "git-coder" && ok && limit.is_none() && result_file.is_some()
+            && let Some(result) = final_json(&result)
+            && result["status"] == "completed" && result["awaitingManualMerge"] == true
+            && let Some(pr) = result["pullRequest"].as_str()
+        {
+            let host = HubClient::new(client.socket().to_path_buf());
+            match runs::finish_manual_merge_handoff(&host, files, &args.run_dir, task, pr).await {
+                Ok(true) => notes.push("Run closed after opening the PR for manual merge.".into()),
+                Ok(false) => {}
+                Err(error) => eprintln!("jg-team-dev: could not close the manual-merge run: {error:#}"),
+            }
         }
     }
     let cost = cost.map(|c| format!(", ${c:.2}")).unwrap_or_default();

@@ -276,14 +276,12 @@ fn local_policy_still_uses_config_and_registered_team_type() {
     registry::set_team_type(&fixture.data, &fixture.project, TeamType::Independent).unwrap();
     let independent = text(&fixture.command().output().unwrap());
     assert!(independent.contains("branch pattern: fake-home/{key}"));
-    for step in ["auto-commit", "auto-push", "auto-open-PR", "auto-merge-PR"] {
-        assert!(
-            independent.contains(&format!("{step}: ON")),
-            "{independent}"
-        );
+    assert!(independent.contains("auto-merge-PR: ON"));
+    for step in ["auto-commit", "auto-push", "auto-open-PR"] {
+        assert!(!independent.contains(step), "{independent}");
     }
-    assert!(independent.contains("All git steps are ON because this team is independent"));
-    assert_safety_text(&independent);
+    assert!(independent.contains("Existing review and Git authorization gates apply"));
+    assert!(independent.contains("Never write directly to the default branch or force-push"));
 }
 
 #[test]
@@ -495,10 +493,10 @@ fn real_sandbox_requires_authentication_and_uses_the_scoped_hub() {
         .unwrap();
     let output_text = text(&output);
     assert!(output_text.contains("branch pattern: trusted/{key}"));
-    assert!(output_text.contains("All git steps are ON because this team is independent"));
+    assert!(output_text.contains("auto-merge-PR:"));
     assert!(!output_text.contains("forged/{key}"));
     assert!(!output_text.contains(TOKEN));
-    assert_safety_text(&output_text);
+    assert!(output_text.contains("Never write directly to the default branch or force-push"));
     let requests = hub.join().unwrap();
     assert_eq!(requests.len(), 1);
     assert!(requests[0].contains(&format!("x-jgt-sandbox-token: {TOKEN}\r\n")));

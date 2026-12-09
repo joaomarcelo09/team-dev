@@ -142,6 +142,11 @@ fn open_conversation(hub: &SharedHub, id: &str, req: OpenRequest) -> Result<(Con
     let requested = jgt_core::registry::project_root(hub.data_dir(), &requested).map_err(|_| denied())?;
     if requested != FilePath::new(&owner) { return Err(denied()); }
     let mode = jgt_core::registry::registered_team_type(hub.data_dir(), &requested).map_err(|_| denied())?;
+    if req.kind == "terminal" && mode != Some(TeamType::Independent)
+        && jgt_core::registry::independent_only(hub.data_dir()).map_err(|_| denied())?
+    {
+        return Err(HubError::Forbidden("terminal chat requires an Independent workspace".into()));
+    }
     if req.kind == "terminal" && !req.allow_unsandboxed && mode != Some(TeamType::Independent) {
         return Err(HubError::Forbidden("pass --allow-unsandboxed to attach to a Default team".into()));
     }
@@ -325,6 +330,7 @@ async fn read(State(hub): State<SharedHub>, Path((session,id,turn)): Path<(Strin
 
 async fn question(State(hub): State<SharedHub>, Path((session,id,turn)): Path<(String,String,i64)>, Json(req): Json<QuestionRequest>) -> ApiResult<Question> {
     let conversation = scoped_turn(&hub, &session, &id, turn)?;
+    hub.require_planning_for_question(&hub.session(&session)?)?;
     if !matches!(req.kind, MessageKind::Question | MessageKind::Permission) || req.prompt.trim().is_empty() { return Err(HubError::BadRequest("a question or permission prompt is required".into())); }
     let config = hub.config();
     let timeout = req.timeout_secs.unwrap_or(if req.kind == MessageKind::Permission { config.timeouts.permission_secs } else { config.timeouts.question_secs });

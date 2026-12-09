@@ -199,6 +199,15 @@ async fn exercise(cli: &Path, harness: &str) {
     let _processes = Processes { terminal, hub: hub.clone(), data: data.clone() };
     let mut output = String::new();
     until(|| { drain(&mut master, &mut output); output.contains("NORMAL") }).await;
+    master.write_all(b"s").unwrap();
+    until(|| { drain(&mut master, &mut output); output.contains("Auto-merge PR") }).await;
+    master.write_all(&vec![b'j'; jgt_core::config::roles().count()]).unwrap();
+    master.write_all(b"\r").unwrap();
+    let settings = data.join("config.toml");
+    until(|| Config::try_load_from(&settings).unwrap().git.auto_merge_pr && hub.config().git.auto_merge_pr).await;
+    master.write_all(b" ").unwrap();
+    until(|| !Config::try_load_from(&settings).unwrap().git.auto_merge_pr && !hub.config().git.auto_merge_pr).await;
+    master.write_all(b"c").unwrap();
     let session = hub.db.sessions(false).unwrap().into_iter().find(|s| s.is_coordinator()).unwrap();
     let desktop_id = format!("desktop:{}", session.id);
     let terminal_conversation = hub.db.open_conversation(project.to_str().unwrap(), &session.id, "terminal").unwrap();

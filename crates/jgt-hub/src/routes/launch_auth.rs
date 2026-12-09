@@ -324,6 +324,8 @@ fn executor_request_allowed(method: &str, path: &str, session: &str, conversatio
         ("POST", ["", "v1", "sessions", id, "conversations", conv, "turns", requested, "ack" | "questions" | "workers"]) => *id == session && *conv == conversation && requested.parse::<i64>() == Ok(turn),
         ("GET", ["", "v1", "sessions", id, "conversations", conv, "turns", requested, "questions", _]) => *id == session && *conv == conversation && requested.parse::<i64>() == Ok(turn),
         ("GET" | "POST" | "PATCH", ["", "v1", "tasks", ..]) => true,
+        ("DELETE", ["", "v1", "tasks", _]) => true,
+        ("POST", ["", "v1", "execution-plan"]) => true,
         ("POST", ["", "v1", "workers", "start"]) => true,
         ("POST", ["", "v1", "worker-questions", _, "answer"]) => true,
         _ => false,

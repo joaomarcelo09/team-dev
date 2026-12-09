@@ -322,11 +322,8 @@ pub struct App {
     /// Chat text size in pixels.
     pub text_size: u16,
     pub popups: bool,
-    pub auto_commit: bool,
     /// Branch name pattern for a task's first commit; empty = `jgt/<key>`.
     pub branch_pattern: String,
-    pub auto_push: bool,
-    pub auto_open_pr: bool,
     pub auto_merge_pr: bool,
     pub show_settings: bool,
     /// Problems in the `[team]` config (unknown harness or effort, …), shown as a banner in Settings.
@@ -353,8 +350,6 @@ pub struct App {
     pub agents_locked: Option<TeamAgents>,
     /// Folder typed in the "New team" form, while it is open.
     pub new_team: Option<String>,
-    /// Team type selected in the "New team" form.
-    pub new_team_type: TeamType,
     pub starting_team: bool,
     /// The tasks of each Board opened so far, by workspace.
     pub boards: HashMap<String, crate::board::Board>,
@@ -399,14 +394,6 @@ pub enum Step {
     Reset,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GitSwitch {
-    Commit,
-    Push,
-    OpenPr,
-    MergePr,
-}
-
 #[derive(Debug, Clone)]
 pub enum Msg {
     Feed(Feed),
@@ -431,12 +418,11 @@ pub enum Msg {
     Reconnected(Result<String, String>),
     NewTeamOpen,
     NewTeamInput(String),
-    NewTeamType(TeamType),
     NewTeamBrowse,
     NewTeamPicked(Option<String>),
     NewTeamStart,
     NewTeamCancel,
-    TeamStarted { folder: String, team_type: Option<TeamType>, result: Result<String, String> },
+    TeamStarted(Result<String, String>),
     ToggleWorkers,
     /// Collapses or expands the left side bar (Ctrl+B).
     ToggleLeftBar,
@@ -502,9 +488,8 @@ pub enum Msg {
     SetTheme(ThemePref),
     SetStyle(ThemeStyle),
     ToggleSettings,
-    SetTeamType(TeamType),
     TogglePopups,
-    ToggleGit(GitSwitch),
+    ToggleAutoMerge,
     GitBranchPattern(String),
     // used by M5
     #[allow(dead_code)]
@@ -628,10 +613,7 @@ impl App {
             zoom: clamp_zoom(desktop.zoom),
             text_size,
             popups: config.notifications.enabled,
-            auto_commit: config.git.auto_commit,
             branch_pattern: config.git.branch_pattern.clone(),
-            auto_push: config.git.auto_push,
-            auto_open_pr: config.git.auto_open_pr,
             auto_merge_pr: config.git.auto_merge_pr,
             show_settings: false,
             config_warnings: config.team.warnings(None),
@@ -641,7 +623,6 @@ impl App {
             model_efforts: HashMap::new(),
             agents_locked: None,
             new_team: None,
-            new_team_type: TeamType::Default,
             starting_team: false,
             boards: HashMap::new(),
             open_task: None,
@@ -785,14 +766,6 @@ impl App {
             .as_deref()
             .map(|workspace| Config::load().team.team_type(Path::new(workspace)))
             .unwrap_or_default();
-    }
-
-    fn expand_team_folder(folder: &str) -> String {
-        let folder = folder.trim();
-        match folder.strip_prefix('~') {
-            Some(rest) => format!("{}{rest}", jgt_core::paths::home_dir().display()),
-            None => folder.to_string(),
-        }
     }
 
     fn presence(&self) -> Task<Msg> {
@@ -1358,15 +1331,10 @@ impl App {
             Msg::NewTeamOpen => {
                 let home = jgt_core::paths::home_dir().display().to_string();
                 self.new_team = Some(format!("{home}/"));
-                self.new_team_type = TeamType::Default;
                 Task::none()
             }
             Msg::NewTeamInput(folder) => {
                 self.new_team = Some(folder);
-                Task::none()
-            }
-            Msg::NewTeamType(team_type) => {
-                self.new_team_type = team_type;
                 Task::none()
             }
             Msg::NewTeamBrowse => {
@@ -1401,42 +1369,17 @@ impl App {
             Msg::NewTeamStart => {
                 let Some(folder) = self.new_team.clone().filter(|f| !f.trim().is_empty()) else { return Task::none() };
                 self.starting_team = true;
-                let folder_for_message = Self::expand_team_folder(&folder);
-                let team_type = self.new_team_type;
-                Task::perform(hub::start_team(folder), move |result| Msg::TeamStarted {
-                    folder: folder_for_message,
-                    team_type: Some(team_type),
-                    result,
-                })
+                Task::perform(hub::start_team(folder), Msg::TeamStarted)
             }
-            Msg::TeamStarted { folder, team_type, result } => {
+            Msg::TeamStarted(result) => {
                 self.starting_team = false;
                 match result {
                     Ok(line) => {
                         self.new_team = None;
                         self.offer_team = None;
-                        let saved_type = team_type.map(|team_type| {
-                            Config::default()
-                                .team
-                                .set_team_type(Path::new(&folder), team_type)
-                                .map(|()| team_type)
-                        });
-                        match saved_type {
-                            Some(Ok(team_type)) => {
-                                if self.workspace.as_deref().map(jgt_core::team::project_folder)
-                                    == Some(jgt_core::team::project_folder(&folder))
-                                {
-                                    self.team_type = team_type;
-                                }
-                                self.toast(line, false);
-                            }
-                            Some(Err(error)) => {
-                                self.toast(format!("Team started, but its type could not be saved: {error}"), true);
-                            }
-                            None => self.toast(line, false),
-                        }
+                        self.toast(line, false);
                     }
-                    Err(e) => self.toast(format!("Could not start the team: {e}"), true),
+                    Err(error) => self.toast(format!("Could not start the team: {error}"), true),
                 }
                 Task::none()
             }
@@ -1593,11 +1536,7 @@ impl App {
             }
             Msg::StartTeamFor(folder) => {
                 self.starting_team = true;
-                Task::perform(hub::start_team(folder.clone()), move |result| Msg::TeamStarted {
-                    folder,
-                    team_type: None,
-                    result,
-                })
+                Task::perform(hub::start_team(folder), Msg::TeamStarted)
             }
             Msg::DismissTeamOffer => {
                 self.offer_team = None;
@@ -1899,10 +1838,7 @@ impl App {
                         .map(|workspace| config.team.team_type(Path::new(workspace)))
                         .unwrap_or_default();
                     self.popups = config.notifications.enabled;
-                    self.auto_commit = config.git.auto_commit;
                     self.branch_pattern = config.git.branch_pattern.clone();
-                    self.auto_push = config.git.auto_push;
-                    self.auto_open_pr = config.git.auto_open_pr;
                     self.auto_merge_pr = config.git.auto_merge_pr;
                     self.config_warnings = config.team.warnings(None);
                     self.agents_locked = agents_locked_for(self);
@@ -1991,36 +1927,8 @@ impl App {
                 let _ = config.save();
                 Task::perform(hub::reload_config(), Msg::Done)
             }
-            Msg::SetTeamType(team_type) => {
-                let Some(workspace) = self.workspace.as_deref() else {
-                    return Task::none();
-                };
-                if team_type == TeamType::Independent
-                    && self.team_type != TeamType::Independent
-                    && let Err(error) = jgt_core::sandbox::check()
-                {
-                    self.toast(
-                        format!("Could not switch to independent mode: {error}"),
-                        true,
-                    );
-                    return Task::none();
-                }
-                match Config::default().team.set_team_type(Path::new(workspace), team_type) {
-                    Ok(()) => {
-                        self.team_type = team_type;
-                        self.toast(format!("Team type set to {}", team_type.as_str()), false);
-                    }
-                    Err(error) => self.toast(format!("Could not save team type: {error}"), true),
-                }
-                Task::none()
-            }
-            Msg::ToggleGit(switch) => {
-                match switch {
-                    GitSwitch::Commit => self.auto_commit = !self.auto_commit,
-                    GitSwitch::Push => self.auto_push = !self.auto_push,
-                    GitSwitch::OpenPr => self.auto_open_pr = !self.auto_open_pr,
-                    GitSwitch::MergePr => self.auto_merge_pr = !self.auto_merge_pr,
-                }
+            Msg::ToggleAutoMerge => {
+                self.auto_merge_pr = !self.auto_merge_pr;
                 self.save_git()
             }
             Msg::GitBranchPattern(pattern) => {
@@ -2513,11 +2421,9 @@ impl App {
     /// The `[git]` settings as the Settings screen shows them.
     fn git_settings(&self) -> Git {
         Git {
-            auto_commit: self.auto_commit,
             branch_pattern: self.branch_pattern.trim().to_string(),
-            auto_push: self.auto_push,
-            auto_open_pr: self.auto_open_pr,
             auto_merge_pr: self.auto_merge_pr,
+            ..Git::default()
         }
     }
 
@@ -2777,59 +2683,6 @@ mod tests {
         assert!(config.git.branch_pattern.is_empty());
         assert!(config.notifications.enabled);
         assert_eq!(config.team.wip_limit, 1);
-    }
-
-    #[test]
-    fn team_type_setting_updates_an_existing_project() {
-        let _guard = CONFIG_LOCK.lock().unwrap();
-        let folder = std::env::temp_dir().join(format!("jgt-desktop-team-type-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(&folder).unwrap();
-        // Keep the team registry out of the user's real data directory.
-        let data_dir = folder.join("data");
-        let previous = std::env::var_os("JGT_DATA_DIR");
-        unsafe {
-            std::env::set_var("JGT_DATA_DIR", &data_dir);
-        }
-        let (mut app, _) = App::new(None);
-        app.workspace = Some(folder.to_string_lossy().into_owned());
-
-        let sandbox_available = jgt_core::sandbox::check().is_ok();
-        let _ = app.update(Msg::SetTeamType(TeamType::Independent));
-        if sandbox_available {
-            assert_eq!(app.team_type, TeamType::Independent);
-            assert_eq!(
-                Config::default().team.team_type(&folder),
-                TeamType::Independent
-            );
-        } else {
-            assert_eq!(app.team_type, TeamType::Default);
-            assert_eq!(Config::default().team.team_type(&folder), TeamType::Default);
-            assert!(app.toast.as_ref().is_some_and(|toast| toast.error));
-        }
-
-        let _ = app.update(Msg::SetTeamType(TeamType::Default));
-        assert_eq!(app.team_type, TeamType::Default);
-        assert_eq!(Config::default().team.team_type(&folder), TeamType::Default);
-
-        let _ = app.update(Msg::NewTeamOpen);
-        assert_eq!(app.new_team_type, TeamType::Default);
-        let folder_text = folder.to_string_lossy().into_owned();
-        let _ = app.update(Msg::NewTeamInput(folder_text.clone()));
-        let _ = app.update(Msg::NewTeamType(TeamType::Independent));
-        assert_eq!(app.new_team_type, TeamType::Independent);
-        let _ = app.update(Msg::TeamStarted {
-            folder: folder_text.clone(),
-            team_type: Some(TeamType::Independent),
-            result: Ok("started".into()),
-        });
-        assert_eq!(app.team_type, TeamType::Independent);
-        assert_eq!(Config::default().team.team_type(Path::new(&folder_text)), TeamType::Independent);
-        match previous {
-            Some(value) => unsafe { std::env::set_var("JGT_DATA_DIR", value) },
-            None => unsafe { std::env::remove_var("JGT_DATA_DIR") },
-        }
-        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

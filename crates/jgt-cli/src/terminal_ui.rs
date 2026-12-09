@@ -265,6 +265,7 @@ struct WorkspaceSettings {
     agents: TeamAgents,
     selected: usize,
     wip_limit: u8,
+    auto_merge_pr: bool,
 }
 
 enum Update {
@@ -403,7 +404,8 @@ impl App {
             self.select_worker(0);
         }
         if page == Page::Settings {
-            let team = Config::load().team;
+            let config = Config::load();
+            let team = config.team;
             match team.try_team_type(&self.workspace) {
                 Ok(mode) => self.team_type = mode,
                 Err(error) => {
@@ -414,6 +416,7 @@ impl App {
                 agents: crate::agents::load_for_workspace(&self.workspace),
                 selected: 0,
                 wip_limit: team.wip_limit(&self.workspace),
+                auto_merge_pr: config.git.auto_merge_pr,
             });
         }
     }
@@ -961,6 +964,11 @@ impl App {
                 }
             }
             _ if self.sidebar_focus => self.sidebar_key(key.code),
+            _ if self.page == Page::Settings && matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))
+                && self.settings.as_ref().is_some_and(|settings| settings.selected == config::roles().count()) =>
+            {
+                self.toggle_auto_merge(client, updates);
+            }
             _ => self.page_key(key.code, updates),
         }
         true
@@ -1158,7 +1166,7 @@ impl App {
                     settings.selected = settings
                         .selected
                         .saturating_add_signed(delta)
-                        .min(config::roles().count() - 1);
+                        .min(config::roles().count());
                     if key == KeyCode::Enter
                         && let Some(role) = config::roles().nth(settings.selected)
                         && let Some(agent) = settings.agents.roles.get(role)
@@ -1168,6 +1176,27 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    fn toggle_auto_merge(&mut self, client: &HubClient, updates: &mpsc::UnboundedSender<Update>) {
+        let Some(settings) = &mut self.settings else { return; };
+        let enabled = !settings.auto_merge_pr;
+        let result = Config::try_load_from(&jgt_core::paths::config_path()).and_then(|mut config| {
+            config.git.auto_merge_pr = enabled;
+            config.save()
+        });
+        match result {
+            Ok(()) => {
+                settings.auto_merge_pr = enabled;
+                let (client, updates) = (client.clone(), updates.clone());
+                tokio::spawn(async move {
+                    if let Err(error) = client.post::<_, Config>("/v1/config/reload", &()).await {
+                        let _ = updates.send(Update::Notice(format!("Saved Auto-merge PR. Hub reload failed: {error}")));
+                    }
+                });
+            }
+            Err(error) => self.notice = Some(format!("Could not save Auto-merge PR: {error}")),
         }
     }
 
@@ -1490,6 +1519,7 @@ mod tests {
             agents: agents.clone(),
             selected: 0,
             wip_limit: 1,
+            auto_merge_pr: false,
         });
         let client = HubClient::new("/unused".into());
         let (commands, _) = mpsc::unbounded_channel();
@@ -1741,10 +1771,12 @@ mod tests {
                 agents: TeamAgents::resolve(&Config::default().team, &app.workspace),
                 selected: 1,
                 wip_limit: 2,
+                auto_merge_pr: true,
             });
             let settings = render(&mut terminal, &mut app);
             assert!(settings.contains("WORKSPACE SETTINGS"));
             assert!(settings.contains("Independent"));
+            assert!(settings.contains("Auto-merge PR"));
             assert!(settings.contains("WIP limit  2"));
             assert!(settings.contains("spec-builder"));
         }

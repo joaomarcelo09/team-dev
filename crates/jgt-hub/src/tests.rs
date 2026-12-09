@@ -92,6 +92,48 @@ fn register_is_idempotent_and_keeps_the_same_chat() {
     assert_eq!(hub.db.sessions(true).unwrap().len(), 2);
 }
 
+#[test]
+fn independent_upgrade_preserves_cards_and_releases_retired_workers() {
+    use crate::db::NewTask;
+    use jgt_core::{Actor, TaskEventKind, TaskPriority, TaskStatus};
+    use serde_json::json;
+
+    let hub = hub();
+    let worker = register(&hub, Harness::ClaudeCode, "legacy-worker", None);
+    hub.db.set_role(&worker.id, "git-coder").unwrap();
+    let (testing, pushing, merging) = hub.db.board::<_, rusqlite::Error>(|b| {
+        let task = |title, status| b.insert_task(&NewTask {
+            workspace: "/tmp/project", title, description: "", priority: TaskPriority::Normal,
+            status, parent_id: None,
+        });
+        let testing = task("Verify", TaskStatus::Testing)?;
+        let mut pushing = task("Ship", TaskStatus::ToPush)?;
+        pushing.run_id = Some("recorded-run".into());
+        pushing.worktree = Some("existing-worktree".into());
+        b.save(&pushing)?;
+        b.insert_event(&pushing.id, TaskEventKind::WorkerStarted, &Actor::Hub, "Launched Git-coder",
+            &json!({"worker": worker.external_id, "skill": "git-coder"}))?;
+        let merging = task("Already waiting for merge", TaskStatus::ToMerge)?;
+        Ok((testing, pushing, merging))
+    }).unwrap();
+
+    for _ in 0..2 {
+        hub.db.migrate_independent_workflow().unwrap();
+    }
+
+    assert_eq!(hub.session(&worker.id).unwrap().status, SessionStatus::Ended);
+    assert_eq!(hub.task(&testing.id, None).unwrap().status, TaskStatus::Working);
+    assert_eq!(hub.task(&merging.id, None).unwrap().status, TaskStatus::ToMerge);
+    let migrated = hub.task(&pushing.id, None).unwrap();
+    assert_eq!(migrated.status, TaskStatus::Review);
+    assert_eq!(migrated.run_id, pushing.run_id);
+    assert_eq!(migrated.worktree, pushing.worktree);
+    assert_eq!(migrated.current_worker, None);
+    let events = hub.db.board::<_, rusqlite::Error>(|b| b.events(&pushing.id)).unwrap();
+    assert_eq!(events.iter().filter(|event| event.kind == TaskEventKind::WorkerFinished).count(), 1);
+    assert_eq!(events.iter().filter(|event| event.kind == TaskEventKind::Moved).count(), 1);
+}
+
 fn token_test_hub(name: &str) -> (SharedHub, std::path::PathBuf) {
     token_test_hub_with_cli(name, None)
 }
@@ -411,7 +453,7 @@ async fn the_sandbox_git_policy_is_authorized_scoped_and_live() {
     assert!(independent_policy.git.auto_commit);
     assert!(independent_policy.git.auto_push);
     assert!(independent_policy.git.auto_open_pr);
-    assert!(independent_policy.git.auto_merge_pr);
+    assert!(!independent_policy.git.auto_merge_pr);
 
     let default = HubClient::new(sandbox_socket.clone()).with_token(Some(default_token));
     let default_policy = default
@@ -496,7 +538,8 @@ async fn sandbox_git_policy_rejects_bad_registry_without_migrating_or_rewriting_
     let before = std::fs::read(&registry).unwrap();
     let policy = client.get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy").await.unwrap();
     assert_eq!(policy.team_type, TeamType::Independent);
-    assert!(policy.git.auto_commit && policy.git.auto_push && policy.git.auto_open_pr && policy.git.auto_merge_pr);
+    assert!(policy.git.auto_commit && policy.git.auto_push && policy.git.auto_open_pr);
+    assert!(!policy.git.auto_merge_pr);
     assert_eq!(std::fs::read(&registry).unwrap(), before);
 
     for invalid in ["[teams\n", "[other]\nvalue = 1\n", "[teams]\n'/other' = 'unknown'\n"] {
@@ -2716,6 +2759,75 @@ mod board {
 
     fn team() -> Team {
         team_in(WS)
+    }
+
+    #[test]
+    fn execution_plan_controls_its_cards_and_releases_blocked_runs() {
+        let folder = temp_project("execution-plan");
+        let t = team_in(folder.to_str().unwrap());
+        let feature = t.create(t.coordinator(), "Feature", None).unwrap();
+        let fix = t.create(t.coordinator(), "Unrelated fix", None).unwrap();
+        let follow_on = t.create(t.coordinator(), "Use the feature", None).unwrap();
+        let outsider = t.create(ActorRequest::User, "Unplanned work", None).unwrap();
+        let delete_me = t.create(t.coordinator(), "Abandoned approach", None).unwrap();
+        jgt_core::registry::enable_independent_only(t.hub.data_dir()).unwrap();
+
+        let new_run = |id: &str, events: &str| {
+            let dir = folder.join(".team/runs").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("events.jsonl"), events).unwrap();
+            dir
+        };
+        let planning = new_run("feature-stack", "{\"event\":\"run_started\",\"planning\":true}\n");
+        let plan = |action| t.hub.execution_plan(ExecutionPlanRequest {
+            actor: t.coordinator(), workspace: t.ws.clone(), action,
+        });
+        let activate = ExecutionPlanAction::Activate {
+            run: "feature-stack".into(),
+            tasks: [&feature, &fix, &follow_on, &delete_me].into_iter().map(|t| t.key.clone()).collect(),
+        };
+        assert!(plan(activate.clone()).is_err());
+        std::fs::write(planning.join("events.jsonl"),
+            "{\"event\":\"run_started\",\"planning\":true}\n{\"event\":\"run_finished\"}\n").unwrap();
+        assert_eq!(plan(activate).unwrap().tasks.len(), 4);
+        assert!(t.hub.require_planning_for_question(&t.coord).is_err());
+        forbidden(t.mv(&outsider, OnQueue));
+        forbidden(t.hub.delete_task(&outsider.id, None, &t.coordinator()));
+        t.hub.delete_task(&delete_me.id, None, &t.coordinator()).unwrap();
+
+        let mut details = PatchTaskRequest::new(t.coordinator());
+        details.title = Some("Updated feature title".into());
+        assert_eq!(t.hub.patch_task(&feature.id, None, &details).unwrap().title, "Updated feature title");
+        details.title = None;
+        details.depends_on = Some(vec![feature.key.clone()]);
+        t.hub.patch_task(&follow_on.id, None, &details).unwrap();
+        for task in [&feature, &fix, &follow_on] {
+            t.mv(task, OnQueue).unwrap();
+        }
+        t.mv(&feature, Working).unwrap();
+        let run = new_run("feature-run", "{\"event\":\"run_started\"}\n");
+        let mut link = PatchTaskRequest::new(t.coordinator());
+        link.run_id = Some("feature-run".into());
+        t.hub.patch_task(&feature.id, None, &link).unwrap();
+        assert!(t.hub.patch_task(&fix.id, None, &link).is_err());
+        assert!(t.mv(&fix, Working).is_err(), "Working still occupies the WIP slot");
+        assert!(t.mv(&feature, Blocked).is_err(), "a blocker needs its reason");
+        t.mv_with_reason(&feature, Blocked, "Build dependency unavailable").unwrap();
+        assert!(std::fs::read_to_string(run.join("final-report.md")).unwrap().contains("Build dependency unavailable"));
+        assert!(std::fs::read_to_string(run.join("events.jsonl")).unwrap().contains("run_finished"));
+        assert!(t.mv(&feature, Done).is_err(), "the blocked card still needs its review and Git gates");
+        assert!(t.mv(&follow_on, Working).is_err(), "a real prerequisite still needs to merge");
+        t.mv(&fix, Working).unwrap();
+        assert_eq!(t.get(&fix).depends_on, Vec::<String>::new());
+        assert!(t.mv_with_reason(&feature, Working, "Dependency restored").is_err(), "resume needs a WIP slot");
+        t.mv_with_reason(&fix, Backlog, "cancel: superseded").unwrap();
+
+        let finish = ExecutionPlanAction::Finish { run: "feature-stack".into(), summary: "Recorded blockers and cancellation.".into() };
+        assert!(plan(finish.clone()).unwrap().summary.is_some());
+        assert!(plan(finish).unwrap().summary.is_some(), "finishing can be retried");
+        assert!(t.hub.require_planning_for_question(&t.coord).is_ok());
+        assert_eq!(t.get(&outsider).status, Backlog);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     /// A team whose workspace is `ws`.
@@ -8605,7 +8717,8 @@ mod board {
         std::fs::write(&settings, "[git]\nauto_commit = false\nauto_push = false\nauto_open_pr = false\nauto_merge_pr = false\nbranch_pattern = 'independent/{key}'\n").unwrap();
         let policy = client.get::<SandboxGitPolicyResponse>("/v1/sandbox/git-policy").await.unwrap();
         assert_eq!(policy.team_type, TeamType::Independent);
-        assert!(policy.git.auto_commit && policy.git.auto_push && policy.git.auto_open_pr && policy.git.auto_merge_pr);
+        assert!(policy.git.auto_commit && policy.git.auto_push && policy.git.auto_open_pr);
+        assert!(!policy.git.auto_merge_pr);
         let task = t.working("independent policy");
         let reviewed = t.pass(&task, ReviewDecision::Approved, vec![]);
         let finished = t.mv_full(&reviewed, Done).unwrap();

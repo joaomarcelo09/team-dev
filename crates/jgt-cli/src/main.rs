@@ -36,7 +36,7 @@ enum Command {
     #[command(about = "Open the workspace terminal interface")]
     Chat {
         folder: Option<std::path::PathBuf>,
-        #[arg(long)] allow_unsandboxed: bool,
+        #[arg(long, hide = true)] allow_unsandboxed: bool,
         /// Override the desktop color style for this invocation.
         #[arg(long, value_enum)] theme: Option<terminal_ui::ThemeName>,
     },
