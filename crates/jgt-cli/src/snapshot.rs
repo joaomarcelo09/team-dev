@@ -216,6 +216,32 @@ pub(crate) fn begin_round(dir: &Path, key: &str, source_round: i64) -> Result<i6
     begin_round_locked(dir, key, source_round)
 }
 
+pub(crate) fn reopen_blocked_round(dir: &Path, key: &str, source_round: i64, event_id: i64, expected_tree: &str) -> Result<i64> {
+    let _lock = crate::boundary_commit::RepoLock::take(dir)?;
+    let epoch = *epochs(dir, key)?.last().context("missing blocked commit plan")?;
+    let base = epoch_base(dir, key, epoch)?;
+    let rounds = epoch_rounds(dir, key, epoch)?;
+    let (_, round) = rounds.last_key_value().context("missing blocked commit round")?;
+    ensure!(round.source_round == source_round && head_commit(dir)? == base,
+        "blocked snapshot no longer belongs to this uncommitted round");
+    let prefix = round_prefix(key, epoch, round.number, source_round);
+    let archive = format!("{prefix}superseded/{event_id}");
+    let end = format!("{prefix}end");
+    if target(dir, &archive)?.as_deref() == Some(expected_tree) {
+        ensure!(round.end.is_none(), "the replacement snapshot has already been saved");
+        return Ok(round.number);
+    }
+    ensure!(round.end.as_deref() == Some(expected_tree) && tree(dir)? == expected_tree,
+        "blocked snapshot or worktree changed before the coder could resume");
+    let mut update = Command::new("git")
+        .arg("-C").arg(dir).args(["update-ref", "--stdin"])
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    writeln!(update.stdin.take().context("snapshot ref transaction stdin")?,
+        "verify HEAD {base}\ncreate {archive} {expected_tree}\ndelete {end} {expected_tree}")?;
+    ensure!(update.wait()?.success(), "could not reopen the blocked snapshot");
+    Ok(round.number)
+}
+
 fn begin_round_locked(dir: &Path, key: &str, source_round: i64) -> Result<i64> {
     if source_round < 1 {
         bail!("rounds start at 1");
@@ -840,19 +866,19 @@ pub async fn run(args: SnapshotArgs) -> Result<()> {
     }
     let repos = repositories(Path::new(&board.workspace), &dir)?;
     let multi = repos.len() > 1 || repos.first() != Some(&dir.canonicalize()?);
-    let merge = if let Some(task) = &task
-        && task.status == TaskStatus::Review && task.snapshot_round() == 1
-        && args.round.is_none_or(|round| round == 1)
+    let working_move = if let Some(task) = &task
+        && task.status == TaskStatus::Review
         && !args.begin && !args.diff && !args.plan && !args.verify_commits
     {
         let history: TaskEventsResponse = board.client.get(&board.path(&task.id, "/events")).await?;
         history.events.into_iter().rev().find(|event| {
             event.kind == jgt_core::TaskEventKind::Moved && event.meta["to"] == "working"
-        }).and_then(|event| {
-            Some((event.meta["head"].as_str()?.to_owned(), event.meta["merge_parent"].as_str()?.to_owned()))
         })
     } else { None };
-    if let Some((head, parent)) = &merge {
+    let merge = working_move.as_ref().and_then(|event| {
+        Some((event.meta["head"].as_str()?, event.meta["merge_parent"].as_str()?))
+    }).filter(|_| args.round.is_none_or(|round| round == 1) && task.as_ref().is_some_and(|task| task.snapshot_round() == 1));
+    if let Some((head, parent)) = merge {
         ensure!(!multi || repos.len() == 1, "merge repair needs a single repository");
         let repo = repos.first().context("missing task repository")?;
         let task_dir = task_worktree(Path::new(&board.workspace), task.as_ref(), &key);
@@ -861,6 +887,13 @@ pub async fn run(args: SnapshotArgs) -> Result<()> {
         println!("Saved {name} with merge parent {parent}.");
         return Ok(());
     }
+    let allow_empty = multi || working_move.as_ref().is_some_and(|event| {
+        event.meta["commit_blocker"].is_string()
+            && task.as_ref().is_some_and(|task| {
+                event.meta["snapshot_round"] == task.snapshot_round()
+                    && args.round.is_none_or(|round| round == task.snapshot_round())
+            })
+    });
     for repo in &repos {
         if multi {
             println!(
@@ -870,7 +903,7 @@ pub async fn run(args: SnapshotArgs) -> Result<()> {
                     .to_string_lossy()
             );
         }
-        run_repo(repo, &key, task.as_ref(), &args, multi)
+        run_repo(repo, &key, task.as_ref(), &args, allow_empty)
             .with_context(|| format!("snapshot for {}", repo.display()))?;
     }
     Ok(())
@@ -881,7 +914,7 @@ fn run_repo(
     key: &str,
     task: Option<&Task>,
     args: &SnapshotArgs,
-    multi: bool,
+    allow_empty: bool,
 ) -> Result<()> {
     if args.diff {
         let text = diff(&dir, &key, args.stat)?;
@@ -932,7 +965,7 @@ fn run_repo(
         (None, Some(t), _) => checked_round(t),
         (None, None, last) => last.map_or(1, |(n, _)| n + 1),
     };
-    let name = if multi {
+    let name = if allow_empty {
         save_round(dir, key, round, true)?
     } else {
         save(dir, key, round)?
@@ -1137,6 +1170,38 @@ mod tests {
         let tree_id = git(&dir, None, &["rev-parse", "HEAD^{tree}"]).unwrap();
         assert!(commit_diff(&dir, &tree_id, false).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn blocked_snapshot_is_replaced_within_the_same_commit_round() {
+        let dir = repo("blocked-boundary");
+        let file = dir.join("fixture");
+        std::fs::write(&file, "base").unwrap();
+        commit(&dir, "base");
+        let base = head_commit(&dir).unwrap();
+        let key = "JGT-7";
+        assert_eq!(begin_round(&dir, key, 1).unwrap(), 1);
+        std::fs::write(&file, "blocked content").unwrap();
+        let end = save(&dir, key, 1).unwrap();
+        let blocked = target(&dir, &end).unwrap().unwrap();
+        std::fs::write(&file, "unexpected edit").unwrap();
+        assert!(reopen_blocked_round(&dir, key, 1, 42, &blocked).is_err());
+        assert_eq!(target(&dir, &end).unwrap().as_deref(), Some(blocked.as_str()));
+        std::fs::write(&file, "blocked content").unwrap();
+        assert_eq!(reopen_blocked_round(&dir, key, 1, 42, &blocked).unwrap(), 1);
+        assert!(commit_plan(&dir, key).is_err());
+        std::fs::write(&file, "corrected content").unwrap();
+        assert_eq!(reopen_blocked_round(&dir, key, 1, 42, &blocked).unwrap(), 1);
+        assert_eq!(save(&dir, key, 1).unwrap(), end);
+        let plan = commit_plan(&dir, key).unwrap();
+        assert_eq!(plan.base_commit, base);
+        assert_eq!(plan.rounds.len(), 1);
+        assert_eq!(plan.rounds[0].number, 1);
+        assert_eq!(plan.rounds[0].tree, tree(&dir).unwrap());
+        let archive = format!("{}superseded/42", round_prefix(key, 1, 1, 1));
+        assert_eq!(target(&dir, &archive).unwrap().as_deref(), Some(blocked.as_str()));
+        assert!(reopen_blocked_round(&dir, key, 1, 42, &blocked).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -147,6 +147,11 @@ the hub binds the existing worktree branch before dispatch; keep that branch for
    unchanged `.team` files already tracked in the base, and blocks added or modified runtime files.
    On failure, report the error and any already completed rounds. Retry with the same subjects
    file after the blocker is resolved. Do not rename the branch, commit manually or combine rounds.
+   If the saved review boundary remains uncommitted and a task source change is required to make
+   it committable, report `status: blocked` and `commitBlocker: true`. Give the Coordinator the
+   affected path and a safe description of the source change needed. The Coordinator sends the
+   change to a coder within the same review round. Use `commitBlocker: false` for setup,
+   permissions, stale plans, published-history findings and other non-source blockers.
 2. **Push.** `git -C <worktree> push -u origin "<branch>"`: a plain push of the task branch only.
    If it is rejected, stop with `blocked` and report the output; never retry with force.
    For an independent task with a recorded matching PR, run the independent pipeline gate after the push. If no numbered PR is recorded (including a GitHub `/pull/new/` shortcut), use an authorized open-PR step to locate the matching PR or open it if it does not exist and register it on the Board before querying the pipeline. If open-PR is not authorized, report the missing link and await that step.
@@ -256,5 +261,5 @@ Report conflicts and errors instead of guessing, and say which steps did finish.
   no retelling of the work, no step-by-step history.
 
 ```json
-{ "status": "completed" | "blocked" | "failed", "summary": string, "commits": string[], "branch": string | null, "pullRequest": string | null, "worktreesRemoved": string[], "pipeline": { "status": "passed" | "no_checks" | "failed" | "pending" | "timeout" | "unavailable" | "not_run", "checks": string[], "head": string | null, "reportPath": string | null, "logExcerptPath": string | null } }
+{ "status": "completed" | "blocked" | "failed", "commitBlocker": boolean, "summary": string, "commits": string[], "branch": string | null, "pullRequest": string | null, "worktreesRemoved": string[], "pipeline": { "status": "passed" | "no_checks" | "failed" | "pending" | "timeout" | "unavailable" | "not_run", "checks": string[], "head": string | null, "reportPath": string | null, "logExcerptPath": string | null } }
 ```

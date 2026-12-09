@@ -1,10 +1,14 @@
 //! Interactive host client for the existing workspace conversation and Board.
 mod data;
+mod markdown;
 mod view;
 
-use crate::terminal_chat::{UiCommand, UiEvent, clean};
+use crate::terminal_chat::{ChatActivity, UiCommand, UiEvent, clean};
 use anyhow::{Context, Result, ensure};
-use crossterm::event::{self, Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::{
+    clipboard::CopyToClipboard,
+    event::{self, Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+};
 use futures::StreamExt;
 use jgt_core::{
     AgentSetting, Direction, HubClient, Message, Session, Task, TaskStatus, TeamAgents,
@@ -12,8 +16,9 @@ use jgt_core::{
 };
 use std::{
     collections::{HashMap, VecDeque},
-    io,
+    io::{self, Write},
     path::PathBuf,
+    process::{Command, Stdio},
     time::Duration,
 };
 use tokio::sync::mpsc;
@@ -84,6 +89,7 @@ struct Entry {
     label: String,
     body: String,
     worker: Option<String>,
+    activity: Option<ChatActivity>,
 }
 
 impl Entry {
@@ -117,6 +123,7 @@ impl Entry {
             label,
             body: message.body,
             worker,
+            activity: None,
         }
     }
 }
@@ -192,6 +199,10 @@ enum Dialog {
         key: String,
         column: usize,
     },
+    Links {
+        links: Vec<markdown::Link>,
+        selected: usize,
+    },
     Detail {
         title: String,
         text: String,
@@ -261,6 +272,37 @@ enum Update {
     Files(Vec<data::ChangedFile>),
     Diff(usize, String, String),
     Notice(String),
+    Copy(String),
+}
+
+fn copy_to_clipboard(text: &str) -> io::Result<()> {
+    let providers = [
+        ("WAYLAND_DISPLAY", "wl-copy", &["--type", "text/plain;charset=utf-8"][..]),
+        ("DISPLAY", "xclip", &["-selection", "clipboard"][..]),
+    ];
+    for (display, program, args) in providers {
+        if std::env::var_os(display).is_none() {
+            continue;
+        }
+        let Ok(mut child) = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        let written = child
+            .stdin
+            .take()
+            .is_some_and(|mut input| input.write_all(text.as_bytes()).is_ok());
+        let success = child.wait().is_ok_and(|status| status.success());
+        if written && success {
+            return Ok(());
+        }
+    }
+    crossterm::execute!(io::stdout(), CopyToClipboard::to_clipboard_from(text))
 }
 
 struct App {
@@ -274,6 +316,8 @@ struct App {
     entries: VecDeque<Entry>,
     event_index: usize,
     event_follow: bool,
+    event_scroll: usize,
+    event_overflow: usize,
     workers: Vec<Session>,
     worker_id: Option<String>,
     worker_tab: WorkerTab,
@@ -320,6 +364,8 @@ impl App {
             entries: VecDeque::new(),
             event_index: 0,
             event_follow: true,
+            event_scroll: 0,
+            event_overflow: 0,
             workers: Vec::new(),
             worker_id: None,
             worker_tab: WorkerTab::Overview,
@@ -476,20 +522,8 @@ impl App {
 
     fn event(&mut self, event: UiEvent) {
         match event {
-            UiEvent::Notice(body) => {
-                if body.starts_with("Could not send:")
-                    || body.contains("Could not wake the worker:")
-                {
-                    self.notice = Some(body.clone());
-                }
-                self.push(Entry {
-                    at: jgt_core::now_ms(),
-                    source: Source::System,
-                    label: "System".into(),
-                    body,
-                    worker: None,
-                });
-            }
+            UiEvent::Notice(body) => self.push_notice(body, None),
+            UiEvent::Activity(kind, body) => self.push_notice(body, Some(kind)),
             UiEvent::Message(message) => self.push(Entry::message(message)),
             UiEvent::Workspace {
                 coordinator,
@@ -500,8 +534,12 @@ impl App {
                     self.coordinator = coordinator;
                 }
                 self.workers = workers;
-                if tasks.is_some() {
-                    self.tasks = tasks;
+                if let Some(tasks) = tasks {
+                    let events = self.tasks.as_deref().map(|previous| task_activity(previous, &tasks));
+                    self.tasks = Some(tasks);
+                    for (kind, body) in events.into_iter().flatten() {
+                        self.push_notice(body, Some(kind));
+                    }
                 }
                 self.column = self.column.min(self.columns().len().saturating_sub(1));
                 if self.worker().is_none() && self.page == Page::Workers {
@@ -512,7 +550,24 @@ impl App {
         }
     }
 
+    fn push_notice(&mut self, body: String, activity: Option<ChatActivity>) {
+        if activity == Some(ChatActivity::Error) {
+            self.notice = Some(body.clone());
+        }
+        self.push(Entry {
+            at: jgt_core::now_ms(),
+            source: Source::System,
+            label: "System".into(),
+            body,
+            worker: None,
+            activity,
+        });
+    }
+
     fn push(&mut self, entry: Entry) {
+        if self.event_follow {
+            self.event_scroll = 0;
+        }
         if self.entries.len() >= 3000 {
             self.entries.pop_front();
             self.event_index = self.event_index.saturating_sub(1);
@@ -543,6 +598,12 @@ impl App {
             }
             Update::Diff(..) => {}
             Update::Notice(text) => self.notice = Some(text),
+            Update::Copy(text) => {
+                self.notice = Some(match copy_to_clipboard(&text) {
+                    Ok(()) => "Clipboard copy sent.".into(),
+                    Err(error) => format!("Could not copy to clipboard: {error}"),
+                });
+            }
         }
     }
 
@@ -614,14 +675,18 @@ impl App {
         });
     }
 
-    fn open_event(&mut self, full_result: bool) {
+    fn selected_event(&self) -> Option<&Entry> {
         let events = self.visible_events();
         let index = if self.event_follow {
             events.len().saturating_sub(1)
         } else {
             self.event_index
         };
-        let Some(event) = events.get(index).copied().cloned() else {
+        events.get(index).copied()
+    }
+
+    fn open_event(&mut self, full_result: bool) {
+        let Some(event) = self.selected_event().cloned() else {
             return;
         };
         if full_result
@@ -722,6 +787,7 @@ impl App {
                         self.filter = editor.value().to_lowercase();
                         self.event_follow = true;
                         self.event_index = 0;
+                        self.event_scroll = 0;
                         self.card = 0;
                         self.file = 0;
                         if self.page == Page::Workers {
@@ -807,12 +873,35 @@ impl App {
                     }
                     _ => {}
                 },
-                Dialog::Detail { scroll, .. } => match key.code {
+                Dialog::Detail { scroll, text, .. } => match key.code {
                     KeyCode::Char('q' | 'v') => return true,
+                    KeyCode::Char('y') if key.modifiers.is_empty() => {
+                        let _ = updates.send(Update::Copy(text.clone()));
+                    }
                     KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
                     KeyCode::Down | KeyCode::Char('j') => *scroll += 1,
                     KeyCode::PageUp => *scroll = scroll.saturating_sub(12),
                     KeyCode::PageDown => *scroll += 12,
+                    _ => {}
+                },
+                Dialog::Links { links, selected } => match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        *selected = (*selected + 1).min(links.len().saturating_sub(1));
+                    }
+                    KeyCode::Enter => {
+                        if let Some(link) = links.get(*selected) {
+                            let (url, updates) = (link.url.clone(), updates.clone());
+                            tokio::task::spawn_blocking(move || {
+                                let result = Command::new("xdg-open").arg(url)
+                                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+                                if !result.is_ok_and(|status| status.success()) {
+                                    let _ = updates.send(Update::Notice("Could not open the link.".into()));
+                                }
+                            });
+                        }
+                        return true;
+                    }
                     _ => {}
                 },
             }
@@ -853,6 +942,9 @@ impl App {
                 {
                     self.draft_target = target;
                     self.drafting = true;
+                    if self.page == Page::Coordinator {
+                        self.sidebar_focus = false;
+                    }
                 } else {
                     self.notice = Some("Select a worker that can receive messages.".into());
                 }
@@ -918,9 +1010,40 @@ impl App {
         };
         match self.page {
             Page::Coordinator => match key {
-                KeyCode::End | KeyCode::Char('f') => self.event_follow = true,
+                KeyCode::End | KeyCode::Char('f') => {
+                    self.event_follow = true;
+                    self.event_scroll = 0;
+                }
+                KeyCode::PageUp if self.event_scroll > 0 => {
+                    self.event_scroll = self.event_scroll.saturating_sub(10);
+                }
+                KeyCode::PageDown if self.event_scroll < self.event_overflow => {
+                    if self.event_follow {
+                        self.event_index = self.visible_events().len().saturating_sub(1);
+                        self.event_follow = false;
+                    }
+                    self.event_scroll = (self.event_scroll + 10).min(self.event_overflow);
+                }
                 KeyCode::Enter => self.open_event(false),
                 KeyCode::Char('v') => self.open_event(true),
+                KeyCode::Char('p') => {
+                    self.show("Workspace path".into(), self.workspace.to_string_lossy().into_owned());
+                }
+                KeyCode::Char('o') => {
+                    if let Some(entry) = self.selected_event() {
+                        let links = view::message_links(&entry.body);
+                        if links.is_empty() {
+                            self.notice = Some("No links in this message.".into());
+                        } else {
+                            self.dialog = Some(Dialog::Links { links, selected: 0 });
+                        }
+                    }
+                }
+                KeyCode::Char('y') => {
+                    if let Some(entry) = self.selected_event() {
+                        let _ = updates.send(Update::Copy(entry.body.clone()));
+                    }
+                }
                 _ if delta != 0 => {
                     let end = self.visible_events().len().saturating_sub(1);
                     let index = if self.event_follow {
@@ -930,6 +1053,7 @@ impl App {
                     };
                     self.event_index = index.saturating_add_signed(delta).min(end);
                     self.event_follow = self.event_index == end;
+                    self.event_scroll = 0;
                 }
                 _ => {}
             },
@@ -1066,6 +1190,30 @@ impl App {
     }
 }
 
+fn task_activity(previous: &[Task], tasks: &[Task]) -> Vec<(ChatActivity, String)> {
+    let latest = previous.iter().map(|task| task.created_at).max().unwrap_or(0);
+    let previous: HashMap<_, _> = previous.iter().map(|task| (&task.id, task)).collect();
+    let mut events = Vec::new();
+    for task in tasks {
+        let Some(old) = previous.get(&task.id) else {
+            if task.created_at >= latest {
+                events.push((ChatActivity::TaskCreated, format!("{} · {}", task.key, task.title)));
+            }
+            continue;
+        };
+        if task.status == TaskStatus::Done && old.status != TaskStatus::Done {
+            events.push((ChatActivity::TaskCompleted, format!("{} · {}", task.key, task.title)));
+        } else if let Some(waiting) = &task.waiting {
+            if old.waiting.as_ref() != Some(waiting) {
+                events.push((ChatActivity::Blocked, format!("{} · {}", task.key, waiting.reason)));
+            }
+        } else if !task.blocked_by.is_empty() && old.blocked_by != task.blocked_by {
+            events.push((ChatActivity::Blocked, format!("{} · Waiting for {}", task.key, task.blocked_by.join(", "))));
+        }
+    }
+    events
+}
+
 #[derive(Clone, Copy)]
 enum PaletteAction {
     Page(Page),
@@ -1133,7 +1281,9 @@ pub(crate) async fn run(
         workspace,
         coordinator,
         team_type,
-        theme.unwrap_or_else(|| ThemeName::configured(&style)),
+        theme.unwrap_or_else(|| {
+            if style == "jg-violet" { ThemeName::TokyoNight } else { ThemeName::configured(&style) }
+        }),
     );
     let (updates, mut received) = mpsc::unbounded_channel();
     let mut input = EventStream::new();
@@ -1199,7 +1349,6 @@ pub(crate) async fn inspect_worker(query: &str) -> Result<()> {
 }
 
 pub(crate) async fn worker_logs(query: &str, follow: bool) -> Result<()> {
-    use std::io::Write;
     let worker = crate::commands::find(query).await?;
     ensure!(worker.is_worker(), "session is not a worker");
     let mut cursor = None;
@@ -1291,6 +1440,34 @@ mod tests {
     }
 
     #[test]
+    fn copy_uses_only_the_selected_message_body() {
+        let mut app = app();
+        let body = "First line\n  indented second line\n\nLast line";
+        for (source, text) in [(Source::Coordinator, body), (Source::Worker, "Worker result")] {
+            app.push(Entry {
+                at: 0,
+                source,
+                label: "Chat sender".into(),
+                body: text.into(),
+                worker: None,
+                activity: None,
+            });
+        }
+        let client = HubClient::new("/unused".into());
+        let (commands, _) = mpsc::unbounded_channel();
+        let (updates, mut received) = mpsc::unbounded_channel();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        assert!(app.key(key(KeyCode::Up), &client, &commands, &updates));
+        assert!(app.key(key(KeyCode::Char('y')), &client, &commands, &updates));
+        assert!(matches!(received.try_recv(), Ok(Update::Copy(text)) if text == body));
+
+        assert!(app.key(key(KeyCode::Enter), &client, &commands, &updates));
+        assert!(app.key(key(KeyCode::Char('y')), &client, &commands, &updates));
+        assert!(matches!(received.try_recv(), Ok(Update::Copy(text)) if text == body));
+    }
+
+    #[test]
     fn settings_validate_and_save_only_the_edited_role_fields() {
         let mut app = app();
         let workspace =
@@ -1348,6 +1525,184 @@ mod tests {
     }
 
     #[test]
+    fn coordinator_modes_keep_the_draft_hidden_until_insert() {
+        let mut app = app();
+        let client = HubClient::new("/unused".into());
+        let (commands, mut received) = mpsc::unbounded_channel();
+        let (updates, _) = mpsc::unbounded_channel();
+        let mut terminal = Terminal::new(TestBackend::new(34, 20)).unwrap();
+        let render = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
+            terminal.draw(|frame| view::draw(frame, app)).unwrap();
+            terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect::<String>()
+        };
+        let press = |app: &mut App, code| app.key(KeyEvent::new(code, KeyModifiers::NONE), &client, &commands, &updates);
+        let normal = render(&mut terminal, &mut app);
+        assert!(normal.contains("NORMAL"));
+        assert!(normal.contains("Press [i] to write a message"));
+        assert!(!normal.contains('›'));
+
+        assert!(press(&mut app, KeyCode::Char('i')));
+        app.paste("draft in progress");
+        assert!(render(&mut terminal, &mut app).contains("INSERT"));
+        assert!(press(&mut app, KeyCode::Esc));
+        assert!(!render(&mut terminal, &mut app).contains("draft in progress"));
+        assert!(received.try_recv().is_err());
+        assert!(press(&mut app, KeyCode::Char('i')));
+        assert!(render(&mut terminal, &mut app).contains("draft in progress"));
+        assert!(press(&mut app, KeyCode::Enter));
+        assert!(matches!(received.try_recv(), Ok(UiCommand::Coordinator(text)) if text == "draft in progress"));
+    }
+
+    #[test]
+    fn coordinator_aligns_sent_messages_and_leaves_room_above_the_composer() {
+        for width in [34, 100] {
+            let mut app = app();
+            let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
+            let rows = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
+                terminal.draw(|frame| view::draw(frame, app)).unwrap();
+                terminal.backend().buffer().content.chunks(width as usize)
+                    .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                    .collect::<Vec<_>>()
+            };
+            for (source, label, body) in [
+                (Source::User, "You", "My message"),
+                (Source::Coordinator, "Coordinator", "The answer"),
+            ] {
+                app.push(Entry {
+                    at: 0, source, label: label.into(), body: body.into(), worker: None, activity: None,
+                });
+            }
+            let chat = rows(&mut terminal, &mut app);
+            let column = |text| chat.iter().find_map(|row| row.find(text).map(|offset| row[..offset].chars().count())).unwrap();
+            let frame_right = column("╮");
+            assert!(column("You") > frame_right / 2);
+            assert_eq!(column("You"), column("My message"));
+            assert_eq!(column("The answer"), 4);
+            let row = |text| chat.iter().position(|row| row.contains(text)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let user_body = &buffer[(column("My message") as u16, row("My message") as u16)];
+            let reply_body = &buffer[(column("The answer") as u16, row("The answer") as u16)];
+            assert_ne!(user_body.bg, reply_body.bg);
+            assert_eq!(buffer[(4, row("The answer") as u16 - 1)].bg, reply_body.bg);
+            let user_edge = &buffer[(frame_right as u16 - 2, row("My message") as u16)];
+            assert_eq!(user_edge.symbol(), "│");
+            assert_eq!(user_edge.fg, ratatui::style::Color::Rgb(0x7d, 0xcf, 0xff));
+            if width == 100 {
+                assert!(column("Workspace") > frame_right);
+            } else {
+                assert!(!chat.iter().any(|row| row.contains("Workers (")));
+                app.sidebar_focus = true;
+                assert!(rows(&mut terminal, &mut app).iter().any(|row| row.contains("Workers (")));
+                app.sidebar_focus = false;
+            }
+
+            app.entries.back_mut().unwrap().body = "Answer text  \n".repeat(30);
+            app.drafting = true;
+            app.paste("New draft");
+            let chat = rows(&mut terminal, &mut app);
+            let input = chat.iter().position(|row| row.contains("New draft")).unwrap();
+            let inside_frame = |row: &str| row.chars().skip(1).take(frame_right - 1).collect::<String>();
+            assert!(inside_frame(&chat[input - 1]).contains('─'));
+            assert!(inside_frame(&chat[input - 2]).trim().is_empty());
+            assert!(inside_frame(&chat[input - 3]).trim().is_empty());
+            assert!(inside_frame(&chat[input - 4]).contains("Answer text"));
+        }
+    }
+
+    #[test]
+    fn coordinator_wraps_long_replies_and_advertises_the_full_message() {
+        for width in [54, 120] {
+            let mut app = app();
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            let render = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
+                terminal.draw(|frame| view::draw(frame, app)).unwrap();
+                terminal.backend().buffer().content.iter()
+                    .map(|cell| cell.symbol()).collect::<String>()
+            };
+            app.push(Entry {
+                at: 0,
+                source: Source::User,
+                label: "You".into(),
+                body: "Earlier message\n".repeat(18),
+                worker: None,
+                activity: None,
+            });
+            app.push(Entry {
+                at: 0,
+                source: Source::Coordinator,
+                label: "Coordinator".into(),
+                body: format!("{}\n\nSecond paragraph\n\nThird paragraph\n\nFinal paragraph",
+                    "A long reply should wrap in the Coordinator pane. ".repeat(3)),
+                worker: None,
+                activity: None,
+            });
+            let screen = render(&mut terminal, &mut app);
+            assert!(screen.contains("Final paragraph"));
+            assert_eq!(screen.matches("reply").count(), 3);
+
+            let reply = app.entries.back_mut().unwrap();
+            reply.body = format!("Beginning of reply\n\n{}End of reply", "More content\n\n".repeat(30));
+            let screen = render(&mut terminal, &mut app);
+            assert!(screen.contains("Beginning of reply"));
+            assert!(screen.contains("Enter to read full message"));
+            assert!(!screen.contains("End of reply"));
+
+            let (updates, _) = mpsc::unbounded_channel();
+            app.page_key(KeyCode::PageDown, &updates);
+            assert!(app.event_scroll > 0);
+            assert!(!render(&mut terminal, &mut app).contains("Beginning of reply"));
+            app.page_key(KeyCode::PageUp, &updates);
+            assert!(render(&mut terminal, &mut app).contains("Beginning of reply"));
+
+            app.open_event(false);
+            if let Some(Dialog::Detail { scroll, .. }) = &mut app.dialog {
+                *scroll = 100;
+            }
+            assert!(render(&mut terminal, &mut app).contains("End of reply"));
+        }
+    }
+
+    #[test]
+    fn board_snapshot_emits_structured_activity_only_for_changes() {
+        let mut app = app();
+        let mut tasks = app.tasks.clone().unwrap();
+        let mut created = Task::new("/project", 155, "New task", TaskStatus::Working);
+        created.created_at = tasks[0].created_at + 1;
+        tasks[0].blocked_by = vec![created.key.clone()];
+        tasks.push(created);
+        let refresh = |tasks| UiEvent::Workspace { coordinator: None, workers: Vec::new(), tasks: Some(tasks) };
+        app.event(refresh(tasks.clone()));
+        app.event(refresh(tasks.clone()));
+        tasks[1].status = TaskStatus::Done;
+        app.event(refresh(tasks.clone()));
+        app.event(refresh(tasks));
+        assert_eq!(app.entries.len(), 3);
+        assert_eq!(app.entries[0].activity, Some(ChatActivity::Blocked));
+        assert_eq!(app.entries[1].activity, Some(ChatActivity::TaskCreated));
+        assert_eq!(app.entries[2].activity, Some(ChatActivity::TaskCompleted));
+    }
+
+    #[test]
+    fn coordinator_can_reveal_and_copy_the_full_workspace_path() {
+        let mut app = app();
+        let path = "/project/路径名字/very-long-parent-folder/current-team";
+        app.workspace = path.into();
+        let mut terminal = Terminal::new(TestBackend::new(34, 20)).unwrap();
+        terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
+        let rendered: String = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
+        assert!(rendered.contains('…'));
+        assert!(rendered.contains("current-team"));
+
+        let client = HubClient::new("/unused".into());
+        let (commands, _) = mpsc::unbounded_channel();
+        let (updates, mut received) = mpsc::unbounded_channel();
+        for code in [KeyCode::Char('p'), KeyCode::Char('y')] {
+            assert!(app.key(KeyEvent::new(code, KeyModifiers::NONE), &client, &commands, &updates));
+        }
+        assert!(matches!(received.try_recv(), Ok(Update::Copy(text)) if text == path));
+    }
+
+    #[test]
     fn terminal_views_render_board_and_worker_on_wide_and_narrow_terminals() {
         for width in [54, 120] {
             let mut app = app();
@@ -1363,8 +1718,8 @@ mod tests {
                     .collect::<String>()
             };
             let dashboard = render(&mut terminal, &mut app);
-            assert!(dashboard.contains("COORDINATOR"));
-            assert!(dashboard.contains("Message"));
+            assert!(dashboard.contains("Coordinator"));
+            assert!(dashboard.contains("Press [i] to write a message"));
             app.page(Page::Board);
             app.column = app
                 .columns()
