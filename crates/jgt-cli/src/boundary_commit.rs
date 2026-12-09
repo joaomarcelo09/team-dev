@@ -1373,6 +1373,31 @@ mod tests {
     }
 
     #[test]
+    fn commit_retry_uses_the_corrected_tree_in_the_original_round() {
+        let mut repo = Repo::new(0);
+        repo.subjects.insert(1, "fix(app): update fixture".into());
+        let key = "JGT-1";
+        crate::snapshot::begin_round(&repo.path, key, 1).unwrap();
+        fs::write(repo.path.join("file"), "reviewed change\n").unwrap();
+        let blocked_file = repo.path.join("private.key");
+        fs::write(&blocked_file, "placeholder").unwrap();
+        crate::snapshot::save(&repo.path, key, 1).unwrap();
+        let blocked_tree = tree(&repo.path).unwrap();
+        let error = repo.run(1).err().expect("sensitive path must block the commit");
+        assert!(error.to_string().contains("private.key"));
+        assert_eq!(head_commit(&repo.path).unwrap(), repo.base);
+
+        crate::snapshot::reopen_blocked_round(&repo.path, key, 1, 42, &blocked_tree).unwrap();
+        fs::remove_file(blocked_file).unwrap();
+        assert!(repo.run(1).is_err());
+        crate::snapshot::save(&repo.path, key, 1).unwrap();
+        let result = repo.run(1).unwrap();
+        assert_eq!(result.commits.len(), 1);
+        assert_eq!(git(&repo.path, &["rev-parse", "HEAD^"]).unwrap(), repo.base);
+        assert_eq!(git(&repo.path, &["ls-tree", "--name-only", "HEAD", "private.key"]).unwrap(), "");
+    }
+
+    #[test]
     fn secret_checks_reject_sensitive_files_and_literal_values() {
         assert!(!secret_line("settings.txt", "API_KEY=example-placeholder"));
         assert!(secret_line("settings.txt", "TOKEN=aaaaaaaaaaaaaaaa"));

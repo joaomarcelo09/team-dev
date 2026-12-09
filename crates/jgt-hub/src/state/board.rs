@@ -1328,6 +1328,10 @@ impl Hub {
             )));
         }
         let actor = Self::writer_actor(resolved_actor)?;
+        if let Some(worker) = req.reason.as_deref().and_then(|reason| reason.strip_prefix("commit blocker: ")) {
+            let wip_limit = config.team.wip_limit(Path::new(&task.workspace));
+            return self.reopen_blocked_commit(&task, &actor, req, worker, wip_limit);
+        }
         if let Some(evidence) = req.reason.as_deref().and_then(|reason| reason.trim().strip_prefix("review-only:")) {
             return self.move_review_only(&task, &actor, req, evidence.trim(), config.team.wip_limit(Path::new(&task.workspace)));
         }
@@ -1859,6 +1863,96 @@ impl Hub {
             git_steps,
             branch,
         })
+    }
+
+    fn reopen_blocked_commit(&self, task: &Task, actor: &Actor, req: &MoveTaskRequest, worker: &str, wip_limit: u8) -> HubResult<MoveResponse> {
+        let Actor::Coordinator { session } = actor else {
+            return Err(HubError::Forbidden("only the Coordinator can return a commit blocker to Working".into()));
+        };
+        let worker = self.session(worker)?;
+        if worker.role.as_deref() != Some("git-coder") || worker.parent_id.as_ref() != Some(session) {
+            return Err(HubError::Forbidden("commit blocker requires the task's Git-coder".into()));
+        }
+        let mut changes = Changes::default();
+        self.db.board(|b| {
+            let mut task = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
+            let blocked = || HubError::Conflict("commit blocker requires a completed review and a finished Git-coder on its uncommitted boundary".into());
+            let review = task.review_result.clone().ok_or_else(blocked)?;
+            let from = task.status;
+            if req.to != TaskStatus::Working || !(from == TaskStatus::Review || from.is_git_stage()) || task.archived
+                || task.current_worker.is_some() || task.waiting.is_some() || task.pipeline_fix_active
+                || review.round != task.round().0 || !b.current_parent(Some(session), Some(&task.workspace))?
+            {
+                return Err(blocked());
+            }
+            ensure_task_can_run(&task)?;
+            if from.is_git_stage() && b.count_in_progress(&task.workspace, &task.id)? >= i64::from(wip_limit) {
+                return Err(HubError::Conflict("free a WIP slot before correcting the commit blocker".into()));
+            }
+            let events = b.events(&task.id)?;
+            let finish = events.iter().rev().find(|event| {
+                matches!(event.kind, TaskEventKind::WorkerStarted | TaskEventKind::WorkerFinished)
+                    && event.meta["skill"] == "git-coder"
+            }).ok_or_else(blocked)?;
+            let latest_review = events.iter().rev().find(|event| event.kind == TaskEventKind::ReviewResult);
+            let start = events.iter().rev().find(|event| {
+                event.kind == TaskEventKind::WorkerStarted && event.meta["worker"] == worker.external_id
+            });
+            if finish.kind != TaskEventKind::WorkerFinished || finish.meta["worker"] != worker.external_id
+                || finish.meta["commit_blocker"] != true
+                || finish.actor != (Actor::Worker { session: worker.id.clone() })
+                || !latest_review.zip(start).is_some_and(|(event, start)| {
+                    event.id < start.id && start.id < finish.id && start.actor == *actor
+                        && event.meta["worker"] == review.worker && event.meta["round"] == review.round
+                })
+            {
+                return Err(blocked());
+            }
+            let cycle = b.review_cycle(&task.id)?;
+            if b.review_boundary(&task.id, cycle, review.round)?.is_some() {
+                return Err(blocked());
+            }
+            let mut boundaries = std::collections::BTreeMap::new();
+            let mut merge = None;
+            for (path, _) in task_worktrees(&task)? {
+                use jgt_core::commit_plan::{commit_plan, epoch_rounds};
+                let plan = commit_plan(&path, &task.key).map_err(|_| blocked())?;
+                let rounds = epoch_rounds(&path, &task.key, plan.epoch).map_err(|_| blocked())?;
+                let round = rounds.last_key_value().map(|(_, round)| round).ok_or_else(blocked)?;
+                if round.source_round != task.snapshot_round() {
+                    return Err(blocked());
+                }
+                let end = round.end.as_ref().ok_or_else(blocked)?;
+                let name = path.strip_prefix(&task.workspace).map_err(|_| blocked())?;
+                boundaries.insert(name.to_string_lossy().into_owned(), end.clone());
+                if let Some(parent) = &round.merge_parent {
+                    merge = Some((plan.base_commit, parent.clone()));
+                }
+            }
+            b.c.execute("DELETE FROM task_review_history WHERE task_id=?1 AND cycle=?2 AND round=?3", rusqlite::params![task.id, cycle, review.round])?;
+            b.c.execute("DELETE FROM task_completed_reviews WHERE task_id=?1 AND round=?2", rusqlite::params![task.id, review.round])?;
+            b.c.execute("UPDATE sandbox_launches SET retired=1 WHERE task_id=?1 AND review_round=?2", rusqlite::params![task.id, review.round])?;
+            task.review_result = None;
+            task.test_result = None;
+            b.save(&task)?;
+            b.place(&task.id, &task.workspace, TaskStatus::Working, req.position)?;
+            if from == TaskStatus::ToMerge {
+                b.clear_task_merge_binding(&task.id)?;
+            }
+            let mut meta = json!({
+                "from": from, "to": TaskStatus::Working, "commit_blocker": worker.id,
+                "review_cycle": cycle, "snapshot_round": task.snapshot_round(), "boundaries": boundaries,
+                "superseded_review": review,
+            });
+            if let Some((head, parent)) = merge {
+                meta["head"] = json!(head);
+                meta["merge_parent"] = json!(parent);
+            }
+            changes.log(b, &task.id, TaskEventKind::Moved, actor, "commit blocker: continue the same review round", meta)?;
+            Ok::<_, HubError>(())
+        })?;
+        self.publish(changes);
+        Ok(MoveResponse { task: self.task(&task.id, None)?, coordinator: None, queued: false, git_steps: Vec::new(), branch: None })
     }
 
     fn start_merge_conflict_repair(&self, task: &Task, actor: &Actor, req: &MoveTaskRequest, base: &str, wip_limit: u8) -> HubResult<MoveResponse> {
@@ -2418,6 +2512,14 @@ impl Hub {
                         )));
                     }
                     let round = task.review_rounds + 1;
+                    let cycle = b.review_cycle(&task.id)?;
+                    if b.events(&task.id)?.iter().rev().any(|event| {
+                        event.kind == TaskEventKind::Moved && event.meta["commit_blocker"].is_string()
+                            && event.meta["review_cycle"] == cycle && event.meta["superseded_review"]["round"] == round
+                            && event.meta["superseded_review"]["worker"] == worker.id
+                    }) {
+                        return Err(HubError::Conflict("the blocked snapshot needs a fresh reviewer".into()));
+                    }
                     if independent {
                         if !matches!(&actor, Actor::Coordinator { session } if Some(session) == worker.parent_id.as_ref()) {
                             return Err(HubError::Forbidden("only its Coordinator can report the review".into()));

@@ -7433,6 +7433,67 @@ mod board {
         let _ = std::fs::remove_dir_all(folder);
     }
 
+    #[test]
+    fn commit_blocker_reopens_the_same_review_round() {
+        assert_same_round_after_commit_blocker("commit-blocker-review", TeamType::Default);
+        assert_same_round_after_commit_blocker("commit-blocker-to-merge", TeamType::Independent);
+    }
+
+    fn assert_same_round_after_commit_blocker(name: &str, mode: TeamType) {
+        let folder = temp_project(name);
+        let t = team_in(folder.to_str().unwrap());
+        set_team_type(&t, mode);
+        let task = t.working("commit blocker");
+        boundary_fixture(&task, 1);
+        let reviewed = t.pass(&task, ReviewDecision::Approved, vec![]);
+        if mode == TeamType::Independent {
+            assert_eq!(t.mv(&task, Done).unwrap().status, ToMerge);
+        }
+        let git_worker = session(&t.hub, "commit-blocker-git", "git-coder", &t.ws, Some(&t.coord.id));
+        let reason = format!("commit blocker: {}", git_worker.id);
+        let log = |kind, actor, blocker| t.hub.add_task_event(&task.id, None, &TaskEventRequest {
+            actor, kind, body: String::new(),
+            meta: serde_json::json!({ "worker": git_worker.external_id, "skill": "git-coder", "commit_blocker": blocker }),
+        }).unwrap();
+        log(TaskEventKind::WorkerStarted, t.coordinator(), false);
+        assert!(t.mv_with_reason(&task, Working, &reason).is_err());
+        log(TaskEventKind::WorkerFinished, as_session(&git_worker), false);
+        assert!(t.mv_with_reason(&task, Working, &reason).is_err());
+        log(TaskEventKind::WorkerStarted, t.coordinator(), false);
+        log(TaskEventKind::WorkerFinished, as_session(&git_worker), true);
+
+        let moved = t.mv_with_reason(&task, Working, &reason).unwrap();
+        assert_eq!(moved.task.status, Working);
+        assert_eq!(moved.task.round(), reviewed.round());
+        assert_eq!(moved.task.snapshot_round(), reviewed.snapshot_round());
+        assert!(moved.task.review_result.is_none());
+        assert!(moved.task.test_result.is_none());
+        assert!(moved.git_steps.is_empty());
+        assert!(t.mv_with_reason(&task, Working, &reason).is_err());
+        assert!(t.events(&task).iter().any(|event| event.meta["superseded_review"]["round"] == 1));
+
+        if mode == TeamType::Default {
+            t.mv(&task, Testing).unwrap();
+            t.test(&task, TestStatus::Pass).unwrap();
+        }
+        t.mv(&task, Review).unwrap();
+        let record = |worker| t.hub.record_results(&task.id, None, &ResultRequest {
+            actor: t.coordinator(), test: None, review: Some(ReviewResultInput {
+                decision: ReviewDecision::Approved, worker, findings: vec![], scope: None,
+            }),
+        });
+        assert!(record(reviewed.review_result.as_ref().unwrap().worker.clone()).is_err());
+        let corrected = if mode == TeamType::Independent {
+            t.review(&task, ReviewDecision::Approved, vec![]).unwrap()
+        } else {
+            let reviewer = session(&t.hub, "replacement-reviewer", "reviewer", &t.ws, Some(&t.coord.id));
+            record(reviewer.id).unwrap()
+        };
+        assert_eq!(corrected.completed_review_rounds, reviewed.completed_review_rounds);
+        assert_eq!(corrected.review_result.unwrap().round, 1);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
     #[tokio::test]
     async fn independent_ci_fixes_preserve_review_and_use_distinct_snapshots() {
         use jgt_core::pipeline::{CheckState, PipelineOutcome};

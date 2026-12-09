@@ -173,6 +173,9 @@ round. Use exactly one coder for the full initial implementation round and one c
 review-fix round. The reviewer brief lists the coder result and every affected worktree. Every
 implementation round requires a reviewer, in both modes.
 
+For a Git-coder's source blocker on an uncommitted boundary, follow the same-round handoff in
+`git.md`. Send a coder to correct it and reverify the corrected tree within the current round.
+
 Start one with Bash (if `jg-team-dev` is not on PATH, use the full path from your session's
 start note); the command returns at once:
 

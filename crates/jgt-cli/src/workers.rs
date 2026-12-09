@@ -460,8 +460,22 @@ async fn prepare_worker_start(
     {
         let repos = snapshot::repositories(&workspace, &cwd)?;
         let multi = repos.len() > 1 || repos.first() != Some(&cwd);
+        let recovery = if t.status == jgt_core::TaskStatus::Working {
+            let history: TaskEventsResponse = client.get(&task_path(parent, &t.id, "/events")?).await?;
+            history.events.into_iter().rev().find(|event| event.kind == TaskEventKind::Moved)
+                .filter(|event| event.meta["commit_blocker"].is_string() && event.meta["snapshot_round"] == t.snapshot_round())
+        } else {
+            None
+        };
         for repo in repos {
-            let number = snapshot::begin_round(&repo, &t.key, t.snapshot_round()).with_context(|| {
+            let number = if let Some(event) = &recovery {
+                let name = repo.strip_prefix(&workspace)?.to_string_lossy();
+                let tree = event.meta["boundaries"].get(name.as_ref()).and_then(Value::as_str)
+                    .context("missing blocked snapshot for this task repository")?;
+                snapshot::reopen_blocked_round(&repo, &t.key, t.snapshot_round(), event.id, tree)
+            } else {
+                snapshot::begin_round(&repo, &t.key, t.snapshot_round())
+            }.with_context(|| {
                 format!(
                     "starting the commit boundary for {} in {}",
                     t.key,
@@ -781,7 +795,12 @@ fn digest(head: &str, result: &str, notes: &[String], file: Option<&Path>) -> St
                 .collect::<Vec<_>>()
                 .join(" · ");
             if !state.is_empty() {
-                lines.push(format!("Status: {state}"));
+                let blocker = if state == "blocked" && v["commitBlocker"] == true {
+                    " · source changes required before commit"
+                } else {
+                    ""
+                };
+                lines.push(format!("Status: {state}{blocker}"));
             }
             let summary = field("summary").or_else(|| {
                 v.get("notes")
@@ -1506,6 +1525,11 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
             "worker": args.session_id, "skill": args.skill, "ok": ok, "secs": elapsed, "cost_usd": cost,
             "harness": settings.harness, "model": settings.model,
         });
+        if args.skill == "git-coder" && ok && worker.is_some()
+            && final_json(&result).is_some_and(|value| value["status"] == "blocked" && value["commitBlocker"] == true)
+        {
+            meta["commit_blocker"] = Value::Bool(true);
+        }
         if let Some(l) = &limit {
             // The hub sets *Waiting: usage limit* on the task and wakes the Coordinator at `until`.
             meta["usage_limit"] =

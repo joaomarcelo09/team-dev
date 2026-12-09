@@ -92,9 +92,10 @@ other Claude/model/tool attribution.
 
 Never commit, merge or push on the default branch, never force-push (`--force`,
 `--force-with-lease`, `+refspec`), never rewrite published history or delete branches the team did
-not create. Treat `PR_LINK_REQUIRED` and bounded waiting as handoffs. For an independent PR with
-a verified merge conflict, follow the repair procedure below. Report other Git failures with the
-completed steps and actionable blocker. Default-team approval requirements remain unchanged.
+not create. Treat `PR_LINK_REQUIRED` and bounded waiting as handoffs. Use the repair procedure
+for a verified independent PR merge conflict and the same-round handoff for a source issue on
+an uncommitted boundary. Report other Git failures with the completed steps and actionable
+blocker. Default-team approval requirements remain unchanged.
 
 If a coder stops because its base lacks merged prerequisites, fetch the
 trusted origin default branch using a fetch-only Git-coder on that task. Read the
@@ -228,6 +229,27 @@ integration limitation; do not bypass a gate or silently combine rounds. Do not 
 JGT-121 or JGT-122 automation, CI retry support, GitHub CLI access or credentials are available;
 check the actual live policy and tools.
 
+## Source changes required before a boundary can be committed
+
+If the Git-coder reports `status: blocked` with `commitBlocker: true`, use the result file for
+the safe diagnosis. An example is a secret check that refuses a literal in the saved tree.
+After the Git-coder finishes, move the card from Review or its Git column to Working with
+`reason="commit blocker: <Git-coder hub session ID>"`. The hub verifies that the reviewed
+boundary is still uncommitted. This move keeps the same review round, invalidates the review
+and test result for the blocked tree, and authorizes no Git steps.
+
+Dispatch one coder for the same task and worktree. Brief only the source remediation and give
+the path of the safe blocker report. Starting the coder preserves the blocked snapshot for
+audit and reopens its boundary. Apply the normal test policy and obtain a fresh review of the
+corrected round against its original starting point. Save the corrected snapshot and ask the
+Git-coder to retry with the same commit subject. When the refreshed review requests changes,
+follow the normal review-fix flow.
+
+If an actual secret may have been exposed, report the affected path and involve the user for
+revocation or rotation. Findings in published PR history go through CI or incident triage.
+Use the usual retry or escalation for Git setup, authorization, hooks requiring configuration,
+and other blockers that a source edit cannot resolve.
+
 ## Git routing and completion
 
   7. **Git routing and completion.** For default teams, calling `task_move done` routes the card to
@@ -324,7 +346,7 @@ check the actual live policy and tools.
      - When the user drags the card forward along the line, the hub tells you which steps were
        approved; run them with the `git-coder`.
      - When moving a card out of a git column whose switch is OFF yourself: with the user's OK, call `task_move done reason="<quote>"`; run the returned git_steps (they include the step just OK'd).
-     - **When a step fails** outside the independent handoff, merge repair and deferred cleanup
+     - **When a step fails** outside the independent handoff, commit-blocker, merge repair and deferred cleanup
        procedures (for example, a rejected push, missing provider login or branch name collision), the card may sit
        further along than the repository. You cannot move it back: tell the user with `chat_ask`
        what failed, where the card is and what is still not done. For independent teams report the blocker without a routine approval question. Never retry with force.
@@ -332,8 +354,9 @@ check the actual live policy and tools.
        `jgt/<key>` branch no longer exists was already merged into the local default branch. The team does not push
        that branch: start no git-coder, and ask the user with `chat_ask` to push it themselves
        and move the card to Done.
-     - A verified independent CI failure or merge conflict can route a card from To merge back
-       to Working; all other backward Git-stage moves retain their existing gates.
+     - A verified independent CI failure, merge conflict, or source blocker on an uncommitted
+       boundary can route a card back to Working. The commit-blocker handoff also applies in
+       Default teams.
      - Git columns do not count toward the WIP limit (the work is finished; only git steps await OK).
      - On reaching Done: `jg-team-dev run finish`, then tell the user the task is finished (and
        mention the follow-up task, if any).
