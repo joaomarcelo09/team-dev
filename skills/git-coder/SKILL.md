@@ -184,10 +184,12 @@ the hub binds the existing worktree branch before dispatch; keep that branch for
      merge method can preserve the rounds and squash is not explicitly allowed, stop and report the
      limitation. Confirm that the matching task PR is merged before cleanup; report the PR URL,
      task branch, reviewed head and provider's merged PR head as evidence to the Coordinator.
-     Stop if the identities or heads differ or the provider evidence is unavailable. Then run
+     Stop if the identities or heads differ or the provider evidence is unavailable. Before cleanup,
+     run `jg-team-dev snapshot --task JGT-n --fetch-base` to make the new origin default available
+     to subsequent task worktrees. Pass `--worktree "<repository worktree>"` for each merged
+     repository in a multi-repository task. Report a fetch failure separately from the confirmed
+     merge. Then run
      `git push origin --delete "<branch>"` (ignore if origin reports already deleted). In an independent team, if deletion is refused after confirming the merge, report the remaining remote branch as deferred cleanup; never force it.
-   - `git fetch origin` if needed to observe the merged PR. Do not merge, commit, push or otherwise
-     update the default branch locally; leave it unchanged.
    - After confirming the matching PR merged, remove the clean task worktree (`git worktree remove .team/worktrees/<key>`), then delete its local task branch with `git branch -d "<branch>"`. In an independent team, if a clean worktree still holds the matching reviewed head and safe deletion is refused, leave the worktree or branch in place. Return `completed` for the verified merge and report cleanup as safely deferred, including the exact path, branch, head and reason. A checked-out branch is a reason to defer deletion. Never force deletion. If your tools cannot verify the current state, report what was verified and what remains unknown so the Coordinator can use other verified evidence. Dirty, ambiguous or non-task worktrees and branches are unsafe cleanup blockers. While the card waits for merge, the worktree stays.
 
 ## Independent pipeline gate
