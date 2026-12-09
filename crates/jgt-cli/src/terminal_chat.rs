@@ -92,6 +92,7 @@ pub(crate) fn clean(text: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChatActivity {
     TaskCreated,
+    TaskCompleted,
     Blocked,
     Approval,
     Question,

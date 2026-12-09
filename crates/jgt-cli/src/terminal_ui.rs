@@ -1026,6 +1026,9 @@ impl App {
                 }
                 KeyCode::Enter => self.open_event(false),
                 KeyCode::Char('v') => self.open_event(true),
+                KeyCode::Char('p') => {
+                    self.show("Workspace path".into(), self.workspace.to_string_lossy().into_owned());
+                }
                 KeyCode::Char('o') => {
                     if let Some(entry) = self.selected_event() {
                         let links = view::message_links(&entry.body);
@@ -1198,7 +1201,9 @@ fn task_activity(previous: &[Task], tasks: &[Task]) -> Vec<(ChatActivity, String
             }
             continue;
         };
-        if let Some(waiting) = &task.waiting {
+        if task.status == TaskStatus::Done && old.status != TaskStatus::Done {
+            events.push((ChatActivity::TaskCompleted, format!("{} · {}", task.key, task.title)));
+        } else if let Some(waiting) = &task.waiting {
             if old.waiting.as_ref() != Some(waiting) {
                 events.push((ChatActivity::Blocked, format!("{} · {}", task.key, waiting.reason)));
             }
@@ -1533,7 +1538,7 @@ mod tests {
         let press = |app: &mut App, code| app.key(KeyEvent::new(code, KeyModifiers::NONE), &client, &commands, &updates);
         let normal = render(&mut terminal, &mut app);
         assert!(normal.contains("NORMAL"));
-        assert!(normal.contains("Press i to write a message"));
+        assert!(normal.contains("Press [i] to write a message"));
         assert!(!normal.contains('›'));
 
         assert!(press(&mut app, KeyCode::Char('i')));
@@ -1568,18 +1573,39 @@ mod tests {
                 });
             }
             let chat = rows(&mut terminal, &mut app);
-            let column = |text| chat.iter().find_map(|row| row.find(text)).unwrap();
-            assert!(column("You") > (width / 2) as usize);
+            let column = |text| chat.iter().find_map(|row| row.find(text).map(|offset| row[..offset].chars().count())).unwrap();
+            let frame_right = column("╮");
+            assert!(column("You") > frame_right / 2);
             assert_eq!(column("You"), column("My message"));
-            assert_eq!(column("The answer"), 1);
+            assert_eq!(column("The answer"), 4);
+            let row = |text| chat.iter().position(|row| row.contains(text)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let user_body = &buffer[(column("My message") as u16, row("My message") as u16)];
+            let reply_body = &buffer[(column("The answer") as u16, row("The answer") as u16)];
+            assert_ne!(user_body.bg, reply_body.bg);
+            assert_eq!(buffer[(4, row("The answer") as u16 - 1)].bg, reply_body.bg);
+            let user_edge = &buffer[(frame_right as u16 - 2, row("My message") as u16)];
+            assert_eq!(user_edge.symbol(), "│");
+            assert_eq!(user_edge.fg, ratatui::style::Color::Rgb(0x7d, 0xcf, 0xff));
+            if width == 100 {
+                assert!(column("Workspace") > frame_right);
+            } else {
+                assert!(!chat.iter().any(|row| row.contains("Workers (")));
+                app.sidebar_focus = true;
+                assert!(rows(&mut terminal, &mut app).iter().any(|row| row.contains("Workers (")));
+                app.sidebar_focus = false;
+            }
 
             app.entries.back_mut().unwrap().body = "Answer text  \n".repeat(30);
             app.drafting = true;
             app.paste("New draft");
             let chat = rows(&mut terminal, &mut app);
             let input = chat.iter().position(|row| row.contains("New draft")).unwrap();
-            assert!(chat[input - 1].trim().is_empty());
-            assert!(chat[input - 2].contains("Answer text"));
+            let inside_frame = |row: &str| row.chars().skip(1).take(frame_right - 1).collect::<String>();
+            assert!(inside_frame(&chat[input - 1]).contains('─'));
+            assert!(inside_frame(&chat[input - 2]).trim().is_empty());
+            assert!(inside_frame(&chat[input - 3]).trim().is_empty());
+            assert!(inside_frame(&chat[input - 4]).contains("Answer text"));
         }
     }
 
@@ -1605,7 +1631,7 @@ mod tests {
                 at: 0,
                 source: Source::Coordinator,
                 label: "Coordinator".into(),
-                body: format!("{}\n\nSecond paragraph\nThird paragraph\nFinal paragraph",
+                body: format!("{}\n\nSecond paragraph\n\nThird paragraph\n\nFinal paragraph",
                     "A long reply should wrap in the Coordinator pane. ".repeat(3)),
                 worker: None,
                 activity: None,
@@ -1646,10 +1672,34 @@ mod tests {
         tasks.push(created);
         let refresh = |tasks| UiEvent::Workspace { coordinator: None, workers: Vec::new(), tasks: Some(tasks) };
         app.event(refresh(tasks.clone()));
+        app.event(refresh(tasks.clone()));
+        tasks[1].status = TaskStatus::Done;
+        app.event(refresh(tasks.clone()));
         app.event(refresh(tasks));
-        assert_eq!(app.entries.len(), 2);
+        assert_eq!(app.entries.len(), 3);
         assert_eq!(app.entries[0].activity, Some(ChatActivity::Blocked));
         assert_eq!(app.entries[1].activity, Some(ChatActivity::TaskCreated));
+        assert_eq!(app.entries[2].activity, Some(ChatActivity::TaskCompleted));
+    }
+
+    #[test]
+    fn coordinator_can_reveal_and_copy_the_full_workspace_path() {
+        let mut app = app();
+        let path = "/project/路径名字/very-long-parent-folder/current-team";
+        app.workspace = path.into();
+        let mut terminal = Terminal::new(TestBackend::new(34, 20)).unwrap();
+        terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
+        let rendered: String = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
+        assert!(rendered.contains('…'));
+        assert!(rendered.contains("current-team"));
+
+        let client = HubClient::new("/unused".into());
+        let (commands, _) = mpsc::unbounded_channel();
+        let (updates, mut received) = mpsc::unbounded_channel();
+        for code in [KeyCode::Char('p'), KeyCode::Char('y')] {
+            assert!(app.key(KeyEvent::new(code, KeyModifiers::NONE), &client, &commands, &updates));
+        }
+        assert!(matches!(received.try_recv(), Ok(Update::Copy(text)) if text == path));
     }
 
     #[test]
@@ -1669,7 +1719,7 @@ mod tests {
             };
             let dashboard = render(&mut terminal, &mut app);
             assert!(dashboard.contains("Coordinator"));
-            assert!(dashboard.contains("Press i to write a message"));
+            assert!(dashboard.contains("Press [i] to write a message"));
             app.page(Page::Board);
             app.column = app
                 .columns()
