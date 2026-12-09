@@ -1205,6 +1205,52 @@ mod tests {
     }
 
     #[test]
+    fn queued_conversations_survive_database_reopen_in_acceptance_order() {
+        let dir = std::env::temp_dir().join(format!("jgt-queue-reopen-{}", ulid::Ulid::generate()));
+        let path = dir.join("hub.db");
+        let db = Db::open(&path).unwrap();
+        create_session(&db, "s");
+        let desktop = db.open_conversation("/workspace", "s", "desktop").unwrap();
+        let terminal = db.open_conversation("/workspace", "s", "terminal").unwrap();
+        let active = db.terminal_send(&terminal.id, "s", "active").unwrap();
+        assert!(db.claim_turn(&terminal.id, active.id).unwrap());
+        let message = db.insert_message("s", jgt_core::Direction::ToAgent, MessageKind::Text, "desktop", &serde_json::Value::Null, jgt_core::Delivery::Queued).unwrap();
+        let desktop_turn = db.turn_for_legacy_message(&desktop.id, message.id).unwrap().unwrap();
+        let later = db.terminal_send(&terminal.id, "s", "terminal").unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        db.reconcile_workspace(Some("/workspace")).unwrap();
+        assert_eq!(db.conversation_turn(&terminal.id, active.id).unwrap().unwrap().status, "interrupted");
+        assert_eq!(db.next_workspace_turn("/workspace").unwrap().unwrap().id, desktop_turn.id);
+        assert!(db.claim_turn(&desktop.id, desktop_turn.id).unwrap());
+        assert!(db.next_workspace_turn("/workspace").unwrap().is_none());
+        assert!(db.desktop_reply(&desktop.id, desktop_turn.id, "s", "done").unwrap());
+        assert_eq!(db.next_workspace_turn("/workspace").unwrap().unwrap().id, later.id);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn answering_terminal_approval_releases_desktop_after_reply() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        create_session(&db, "s");
+        let desktop = db.open_conversation("/workspace", "s", "desktop").unwrap();
+        let terminal = db.open_conversation("/workspace", "s", "terminal").unwrap();
+        let active = db.terminal_send(&terminal.id, "s", "first").unwrap();
+        assert!(db.claim_turn(&terminal.id, active.id).unwrap());
+        let request = QuestionRequest { kind: MessageKind::Permission, prompt: "allow?".into(), options: vec![], meta: serde_json::Value::Null, timeout_secs: Some(60) };
+        let question = db.terminal_question(&terminal.id, active.id, "s", &request, 60).unwrap().unwrap();
+        let message = db.insert_message("s", jgt_core::Direction::ToAgent, MessageKind::Text, "next", &serde_json::Value::Null, jgt_core::Delivery::Queued).unwrap();
+        let queued = db.turn_for_legacy_message(&desktop.id, message.id).unwrap().unwrap();
+        assert!(!db.terminal_reply(&terminal.id, active.id, "s", "too soon").unwrap());
+        assert!(!db.claim_turn(&desktop.id, queued.id).unwrap());
+        assert!(db.terminal_answer(&terminal.id, active.id, &question.id, "allow").unwrap());
+        assert!(!db.claim_turn(&desktop.id, queued.id).unwrap());
+        assert!(db.terminal_reply(&terminal.id, active.id, "s", "done").unwrap());
+        assert!(db.claim_turn(&desktop.id, queued.id).unwrap());
+    }
+
+    #[test]
     fn terminal_failure_is_scoped_and_unblocks_the_workspace() {
         let db = Db::open(std::path::Path::new(":memory:")).unwrap();
         create_session(&db, "s");
@@ -1405,9 +1451,9 @@ mod tests {
         let db = Db::open(&path).unwrap();
         let (_, origin, relay) = db.board::<_, rusqlite::Error>(|b| super::insert_worker_conversation_message(b.c, "w", "s", "delayed", &serde_json::json!({"relay_from":"w"}))).unwrap().unwrap();
         assert_eq!(origin.id, terminal.id);
-        assert!(db.terminal_messages(&terminal.id, None, 100).unwrap().iter().any(|m| m.message.body == "worker result" && m.message.meta.get("relay_from").is_some()));
+        assert!(db.terminal_messages(&terminal.id, None, 100).unwrap().iter().any(|m| m.message.body == "delayed" && m.message.meta.get("relay_from").is_some()));
         let other = db.open_conversation("/other", "s", "terminal").unwrap();
-        assert!(!db.terminal_messages(&other.id, None, 100).unwrap().iter().any(|m| m.message.body == "worker result"));
+        assert!(!db.terminal_messages(&other.id, None, 100).unwrap().iter().any(|m| m.message.body == "delayed"));
         assert_eq!(relay.status, "queued");
         assert_eq!(db.terminal_messages(&terminal.id, None, 100).unwrap().last().unwrap().message.body, "delayed");
         drop(db);

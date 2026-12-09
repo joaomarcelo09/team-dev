@@ -13,6 +13,7 @@ use std::time::Duration;
 
 mod reviewer_launch;
 mod conversations;
+mod two_client_e2e;
 
 /// The hub tests' registry folder: a per-process temp dir, emptied once per run, so tests never
 /// touch the user's data directory.
