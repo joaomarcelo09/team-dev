@@ -308,7 +308,7 @@ pub(crate) fn create_for_task(project: &Path, task: &Task, coordinator: &str) ->
 
 fn create_run(project: &Path, title: &str, request: &str, coordinator: &str, planning: bool) -> Result<Run> {
     if let Some(root) = worktree::repo_root(project) {
-        worktree::exclude_team_dir(&root)?;
+        worktree::exclude_team_files(&root)?;
     }
     let base = format!("{}-{}", chrono::Local::now().format("%Y%m%d-%H%M"), slug(title));
     let root = runs_root(project);

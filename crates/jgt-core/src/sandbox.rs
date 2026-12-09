@@ -725,16 +725,25 @@ fn sandbox_env(program: &Path, exe: &Path, data_dir: &Path) -> Result<Vec<(OsStr
 }
 
 fn sandbox_path(program: &Path, exe: &Path) -> Result<OsString, String> {
-    let mut dirs = vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")];
-    for path in [program, exe] {
-        if let Some(dir) = path.parent() {
-            let dir = dir.to_path_buf();
-            if !dirs.contains(&dir) {
-                dirs.push(dir);
-            }
+    let mut dirs = Vec::new();
+    // Keep the CLI paired with the hub that launched this sandbox, including package previews.
+    for dir in exe.parent().into_iter().chain([Path::new("/usr/bin"), Path::new("/bin")]).chain(program.parent()) {
+        if !dirs.iter().any(|existing| existing == dir) {
+            dirs.push(dir.to_path_buf());
         }
     }
     std::env::join_paths(dirs).map_err(|error| format!("building the sandbox PATH: {error}"))
+}
+
+#[cfg(test)]
+#[test]
+fn preview_cli_precedes_system_install_in_sandbox_path() {
+    let preview = Path::new("/preview/usr/bin/jg-team-dev");
+    let path = sandbox_path(Path::new("/harness/bin/codex"), preview).unwrap();
+    assert_eq!(std::env::split_paths(&path).collect::<Vec<_>>(), [
+        PathBuf::from("/preview/usr/bin"), PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"), PathBuf::from("/harness/bin"),
+    ]);
 }
 
 /// Adds `dir` and, when it is a symlink, its target unless already covered by the sandbox.

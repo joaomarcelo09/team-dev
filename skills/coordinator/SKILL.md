@@ -288,6 +288,10 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
      commit boundary before announcing or routing its outcome, following the commit-only procedure
      in `git.md`. Use this procedure for each reviewed round.
      - **Clean** (no finding): `task_move done` (the hub routes it; see step 7).
+     - **Approved scope still needs implementation**: preserve the earlier approval and record
+       its verified commit boundary. Move the card from Review to Working with
+       `reason="implementation correction: <remaining behavior within the approved plan>"`.
+       The next round needs its own coder, snapshot and review before any PR routing.
      - **Changes requested before round three**: for independent teams, record and verify the
        commit boundary, move to Working, then dispatch one coder for all findings using the approved
        criteria and defaults.

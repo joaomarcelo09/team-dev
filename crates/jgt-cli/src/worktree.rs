@@ -23,17 +23,26 @@ pub fn repo_root(dir: &Path) -> Option<PathBuf> {
     git(dir, &["rev-parse", "--show-toplevel"]).ok().map(PathBuf::from)
 }
 
-/// Keeps `.team/` out of `git status` with the repository's local exclude file (never committed).
-pub fn exclude_team_dir(root: &Path) -> Result<()> {
+/// Protects runtime files and local credentials through the repository's untracked exclude file.
+pub fn exclude_team_files(root: &Path) -> Result<()> {
     let common = PathBuf::from(git(root, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?);
     let file = common.join("info").join("exclude");
     let current = std::fs::read_to_string(&file).unwrap_or_default();
-    if current.lines().any(|l| l.trim() == ".team/") {
+    let team_ignored = current.lines().any(|line| line.trim() == ".team/");
+    let env_ignored = git(root, &["check-ignore", "-q", "--no-index", "--", ".env"]).is_ok();
+    if team_ignored && env_ignored {
         return Ok(());
     }
     std::fs::create_dir_all(file.parent().unwrap_or(&common))?;
     let sep = if current.is_empty() || current.ends_with('\n') { "" } else { "\n" };
-    std::fs::write(&file, format!("{current}{sep}# jg-team-dev: briefs, task summaries, worktrees\n.team/\n"))?;
+    let mut updated = format!("{current}{sep}# jg-team-dev: runtime files and local credentials\n");
+    if !team_ignored {
+        updated.push_str(".team/\n");
+    }
+    if !env_ignored {
+        updated.push_str("/.env\n");
+    }
+    std::fs::write(&file, updated)?;
     Ok(())
 }
 
@@ -99,6 +108,8 @@ pub fn ensure_task(dir: &Path, name: &str, task: &jgt_core::Task, configured: &s
                 bail!("task branch already exists without a trusted identity");
             }
             ensure_at_branch(&repo, &path, branch)?;
+        } else {
+            exclude_team_files(&repo)?;
         }
         if existed && stored.is_none() && task.worktree.is_none() && name != task.key.to_lowercase() {
             bail!("cannot adopt an unbound worktree for this task");
@@ -117,7 +128,7 @@ fn ensure_at(root: &Path, name: &str, path: &Path) -> Result<PathBuf> {
 }
 
 fn ensure_at_branch(root: &Path, path: &Path, branch: &str) -> Result<PathBuf> {
-    exclude_team_dir(root)?;
+    exclude_team_files(root)?;
     let path = path.to_path_buf();
     if path.join(".git").exists() {
         return Ok(path);
@@ -215,9 +226,11 @@ mod tests {
         assert_eq!(git(&dir, &["status", "--porcelain"]).unwrap(), "");
         let exclude = std::fs::read_to_string(dir.join(".git/info/exclude")).unwrap();
         assert_eq!(exclude.matches(".team/").count(), 1);
-        exclude_team_dir(&dir).unwrap();
+        assert!(git(&wt, &["check-ignore", "-q", "--", ".env"]).is_ok());
+        exclude_team_files(&dir).unwrap();
         let exclude = std::fs::read_to_string(dir.join(".git/info/exclude")).unwrap();
         assert_eq!(exclude.matches("\n.team/").count(), 1, "added only once");
+        assert_eq!(exclude.matches("\n/.env\n").count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
