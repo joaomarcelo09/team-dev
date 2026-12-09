@@ -1925,8 +1925,10 @@ impl Hub {
             };
             self.notify_task(&task, "warning", &title, &body)?;
         }
-        // Queueing a task is the request (K4): the Coordinator hears of it, and the caller wakes it.
-        let coordinator = if queued {
+        // An active plan's Coordinator already knows which cards it queued. A user move
+        // still delivers a queue request so the Coordinator can wake and pick it up.
+        let notify_queue = queued && (actor == Actor::User || !self.plans_required()?);
+        let coordinator = if notify_queue {
             let priority = match task.priority {
                 TaskPriority::Normal => String::new(),
                 p => format!(" (priority {p})"),
