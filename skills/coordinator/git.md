@@ -59,12 +59,15 @@ for a verified independent PR merge conflict and the same-round handoff for a so
 an uncommitted boundary. Report other Git failures with the completed steps and actionable
 blocker.
 
-If a coder stops because its base lacks merged prerequisites, fetch the
+Fresh Board task worktrees on the checked-out default branch use the fetched origin default when
+it can fast-forward that local branch. The Git-coder refreshes the remote-tracking ref after a
+verified PR merge. When a task needs a newer merged prerequisite, fetch the
 trusted origin default branch using a fetch-only Git-coder on that task. Read the
 prerequisite-integration action in the Git-coder skill. Dispatch it with
 `jg-team-dev worker git-coder --task-id JGT-n --task "Fetch merged prerequisites" --brief-file <brief>`
-while the task remains in its first Working cycle and its coder is stopped. In the brief list the
-affected worktrees and instruct the Git-coder to run `jg-team-dev snapshot --task JGT-n --fetch-base`.
+while the task remains in its first Working cycle and no coder is active on that card. The
+Git-coder can bind the worktree before a coder runs. In the brief list the affected worktrees
+and instruct the Git-coder to run `jg-team-dev snapshot --task JGT-n --fetch-base`.
 Use one `--worktree "<repository worktree>"` per affected repository for a multi-repository task.
 This uses the Git-coder's trusted repository access even when SSH fails in the Coordinator or
 coder sandbox. Wait for the fetch result and verify the prerequisite merge commits are ancestors
@@ -72,7 +75,8 @@ of the returned full base commit ID in each repository. If a prerequisite has no
 follow the Board prerequisite flow. Report access failures from the Git-coder if the scoped fetch
 also fails.
 
-With the task still in its first Working cycle and no active worker, run
+If the worktree has no snapshot yet, run `jg-team-dev snapshot --task JGT-n --begin`. With the
+task still in its first Working cycle and no active worker, run
 `jg-team-dev snapshot --task JGT-n --refresh-base <full-commit-id>`. For a multi-repository
 task, select each affected repository with `--worktree "<repository worktree>"`. The branch must
 be eligible for a fast-forward, with a clean index and no saved end snapshot. If there is unfinished

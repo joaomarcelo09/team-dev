@@ -23,6 +23,28 @@ pub fn repo_root(dir: &Path) -> Option<PathBuf> {
     git(dir, &["rev-parse", "--show-toplevel"]).ok().map(PathBuf::from)
 }
 
+pub(crate) fn origin_default_branch(dir: &Path) -> Result<String> {
+    let upstream = git(dir, &["symbolic-ref", "refs/remotes/origin/HEAD"])?;
+    upstream.strip_prefix("refs/remotes/origin/")
+        .filter(|branch| !branch.is_empty())
+        .map(str::to_owned)
+        .context("origin HEAD does not point to an origin branch")
+}
+
+/// Start a fresh task on the fetched default commit if it can fast-forward the local default.
+fn fetched_task_base(root: &Path) -> Option<String> {
+    let default = origin_default_branch(root).ok()?;
+    let checkout = git(root, &["symbolic-ref", "--quiet", "HEAD"]).ok()?;
+    if checkout != format!("refs/heads/{default}") {
+        return None;
+    }
+    let upstream = git(root, &[
+        "rev-parse", "--verify", &format!("refs/remotes/origin/{default}^{{commit}}"),
+    ]).ok()?;
+    git(root, &["merge-base", "--is-ancestor", &checkout, &upstream]).ok()?;
+    Some(upstream)
+}
+
 /// Protects runtime files and local credentials through the repository's untracked exclude file.
 pub fn exclude_team_files(root: &Path) -> Result<()> {
     let common = PathBuf::from(git(root, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?);
@@ -107,7 +129,8 @@ pub fn ensure_task(dir: &Path, name: &str, task: &jgt_core::Task, configured: &s
             if stored.is_none() && git(&repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok() {
                 bail!("task branch already exists without a trusted identity");
             }
-            ensure_at_branch(&repo, &path, branch)?;
+            let base_commit = fetched_task_base(&repo);
+            ensure_at_branch(&repo, &path, branch, base_commit.as_deref().unwrap_or("HEAD"))?;
         } else {
             exclude_team_files(&repo)?;
         }
@@ -124,10 +147,10 @@ pub fn ensure_task(dir: &Path, name: &str, task: &jgt_core::Task, configured: &s
 /// The worktree of the repository `root` at `path`, on branch `jgt/<name>`.
 fn ensure_at(root: &Path, name: &str, path: &Path) -> Result<PathBuf> {
     let branch = format!("{BRANCH_PREFIX}{name}");
-    ensure_at_branch(root, path, &branch)
+    ensure_at_branch(root, path, &branch, "HEAD")
 }
 
-fn ensure_at_branch(root: &Path, path: &Path, branch: &str) -> Result<PathBuf> {
+fn ensure_at_branch(root: &Path, path: &Path, branch: &str, start: &str) -> Result<PathBuf> {
     exclude_team_files(root)?;
     let path = path.to_path_buf();
     if path.join(".git").exists() {
@@ -138,7 +161,7 @@ fn ensure_at_branch(root: &Path, path: &Path, branch: &str) -> Result<PathBuf> {
     if branch_exists {
         git(root, &["worktree", "add", &path_str, branch])?;
     } else {
-        git(root, &["worktree", "add", "-b", branch, &path_str, "HEAD"])?;
+        git(root, &["worktree", "add", "-b", branch, &path_str, start])?;
     }
     Ok(path)
 }
@@ -178,6 +201,40 @@ mod tests {
         assert!(ensure_task(&dir, "jgt-7", &other, "changed/jgt-7").is_err());
         git(&wt, &["checkout", "-qb", "wrong"]).unwrap();
         assert!(ensure_task(&dir, "jgt-7", &task, "changed/jgt-7").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn new_default_branch_tasks_use_the_fetched_base_without_updating_local_branches() {
+        let dir = repo("fetched-task-base");
+        let local = git(&dir, &["rev-parse", "HEAD"]).unwrap();
+        let task = |number| jgt_core::Task::new(dir.to_str().unwrap(), number, "title", jgt_core::TaskStatus::Working);
+        let existing_task = task(7);
+        let existing = ensure_task(&dir, "jgt-7", &existing_task, "jgt/jgt-7").unwrap();
+
+        git(&dir, &["checkout", "--detach", &local]).unwrap();
+        git(&dir, &["commit", "--allow-empty", "-qm", "merged upstream"]).unwrap();
+        let fetched = git(&dir, &["rev-parse", "HEAD"]).unwrap();
+        git(&dir, &["update-ref", "refs/remotes/origin/main", &fetched]).unwrap();
+        git(&dir, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]).unwrap();
+        git(&dir, &["checkout", "main"]).unwrap();
+
+        let fresh = ensure_task(&dir, "jgt-8", &task(8), "jgt/jgt-8").unwrap();
+        assert_eq!(git(&fresh, &["rev-parse", "HEAD"]).unwrap(), fetched);
+        assert_eq!(git(&dir, &["rev-parse", "HEAD"]).unwrap(), local);
+        assert_eq!(ensure_task(&dir, "jgt-7", &existing_task, "jgt/jgt-7").unwrap(), existing);
+        assert_eq!(git(&existing, &["rev-parse", "HEAD"]).unwrap(), local);
+        assert_eq!(git(&ensure(&dir, "manual").unwrap(), &["rev-parse", "HEAD"]).unwrap(), local);
+
+        git(&dir, &["checkout", "-qb", "feature"]).unwrap();
+        let feature = ensure_task(&dir, "jgt-9", &task(9), "jgt/jgt-9").unwrap();
+        assert_eq!(git(&feature, &["rev-parse", "HEAD"]).unwrap(), local);
+
+        git(&dir, &["checkout", "main"]).unwrap();
+        git(&dir, &["commit", "--allow-empty", "-qm", "local divergent work"]).unwrap();
+        let divergent = git(&dir, &["rev-parse", "HEAD"]).unwrap();
+        let task = ensure_task(&dir, "jgt-10", &task(10), "jgt/jgt-10").unwrap();
+        assert_eq!(git(&task, &["rev-parse", "HEAD"]).unwrap(), divergent);
         let _ = std::fs::remove_dir_all(dir);
     }
 

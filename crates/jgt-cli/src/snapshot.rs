@@ -5,6 +5,7 @@
 //! branch, real index and worktree untouched. Only the git-coder later commits the plan.
 
 use crate::tasks::Board;
+use crate::worktree::origin_default_branch;
 use anyhow::{Context, Result, bail, ensure};
 use jgt_core::{Session, Task, TaskStatus};
 use jgt_core::api::{ActorRequest, ReviewBoundaryResponse, SessionsResponse, TaskEventsResponse};
@@ -615,14 +616,6 @@ fn draft_paths_overlap(left: &str, right: &str) -> bool {
     left == right
         || left.strip_prefix(right).is_some_and(|suffix| suffix.starts_with('/'))
         || right.strip_prefix(left).is_some_and(|suffix| suffix.starts_with('/'))
-}
-
-fn origin_default_branch(dir: &Path) -> Result<String> {
-    let upstream = git(dir, None, &["symbolic-ref", "refs/remotes/origin/HEAD"])?;
-    upstream.strip_prefix("refs/remotes/origin/")
-        .filter(|branch| !branch.is_empty())
-        .map(str::to_owned)
-        .context("origin HEAD does not point to an origin branch")
 }
 
 fn fetch_base(dir: &Path) -> Result<String> {
