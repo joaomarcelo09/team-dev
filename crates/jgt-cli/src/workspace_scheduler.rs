@@ -939,6 +939,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn harness_process_output_is_decoded_for_each_conversation() {
+        for harness in [Harness::ClaudeCode, Harness::Codex] {
+            for (thread, expected) in [("desktop-thread", "desktop reply"), ("terminal-thread", "terminal reply")] {
+                let output = match harness {
+                    Harness::ClaudeCode => serde_json::json!({"is_error": false, "result": expected}).to_string(),
+                    _ => format!("{}\n{}\n{}", serde_json::json!({"type": "thread.started", "thread_id": thread}), serde_json::json!({"type": "item.completed", "item": {"type": "agent_message", "text": expected}}), serde_json::json!({"type": "turn.completed"})),
+                };
+                let plan = LaunchPlan {
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), "printf '%s' \"$1\"".into(), "fixture".into(), output],
+                    cwd: Some("/tmp".into()),
+                    path_prepend: None,
+                    wait: true,
+                    log: None,
+                    env: vec![],
+                    env_remove: vec![],
+                };
+                let mut command = host_executor_command(&plan, "fixture", Path::new("/tmp/host.sock"), Path::new("/tmp"));
+                let mut child = executor_stdio(&mut command).spawn().unwrap();
+                child.stdin.take().unwrap().write_all(b"run\n").await.unwrap();
+                let result = child.wait_with_output().await.unwrap();
+                let adapter = jgt_core::harness::adapter(harness).unwrap();
+                let outcome = adapter.parse_result(&String::from_utf8(result.stdout).unwrap(), "", result.status.success());
+                assert!(outcome.ok);
+                assert_eq!(outcome.text, expected);
+                if harness == Harness::Codex {
+                    assert_eq!(outcome.conversation.as_deref(), Some(thread));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn default_harnesses_use_host_execution_with_only_the_turn_credential() {
         for harness in [Harness::ClaudeCode, Harness::Codex] {
             let config = Config::default();
