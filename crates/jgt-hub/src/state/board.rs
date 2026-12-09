@@ -104,6 +104,9 @@ fn ensure_prerequisites_done(task: &Task) -> HubResult<()> {
 }
 
 pub(super) fn ensure_task_can_run(task: &Task) -> HubResult<()> {
+    if task.status == TaskStatus::Blocked {
+        return Err(HubError::Conflict(format!("{} is Blocked; resolve its blocker before starting work", task.key)));
+    }
     ensure_prerequisites_done(task)?;
     if task.dependency_paused {
         return Err(HubError::Conflict(format!("{} must reacquire a WIP slot before continuing", task.key)));
@@ -679,7 +682,7 @@ impl Hub {
         }
         if matches!(actor, Actor::Coordinator { .. }) && status != TaskStatus::Backlog {
             return Err(HubError::Forbidden(
-                "the Coordinator creates tasks in Backlog only (K10); queue a subtask with a move"
+                "the Coordinator creates tasks in Backlog; queue them with a move after planning"
                     .into(),
             ));
         }
@@ -725,6 +728,7 @@ impl Hub {
     ) -> HubResult<Task> {
         let task = self.task(id, workspace)?;
         let actor = self.actor(&req.actor, &task.workspace)?;
+        let coordinator_can_edit = matches!(actor, Actor::Coordinator { .. }) && self.plans_required()?;
         let worker_pr_registration = if let Actor::Worker { session } = &actor {
             let caller = self.session(session)?;
             let parent = caller.parent_id.as_deref().ok_or_else(|| HubError::Forbidden("Git worker has no Coordinator".into()))?;
@@ -754,11 +758,14 @@ impl Hub {
             req.title.is_some() || req.description.is_some() || req.priority.is_some();
         let display_fields =
             req.pr_url.is_some() || req.pipeline_status.is_some() || req.repository_prs.is_some();
-        if user_fields && actor != Actor::User {
+        if user_fields && actor != Actor::User && !coordinator_can_edit {
             return Err(HubError::Forbidden(
                 "the title, description and priority belong to the user; write the plan in details"
                     .into(),
             ));
+        }
+        if coordinator_can_edit && matches!(req.waiting, Some(Some(_))) {
+            return Err(HubError::Conflict("move the card to Blocked instead of waiting for a decision during execution".into()));
         }
         if display_fields && !worker_pr_registration && !matches!(&actor, Actor::Coordinator { .. }) {
             return Err(HubError::Forbidden(
@@ -825,6 +832,7 @@ impl Hub {
             let expected_worker = task.current_worker.as_deref();
             let previous_pr_url = task.pr_url.as_deref();
             let mut task = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
+            self.require_plan_task(b, &task, &actor)?;
             if worker_pr_registration {
                 let conflict = || HubError::Conflict("task PR registration changed; ask the Coordinator to review it".into());
                 if task.archived || task.current_worker.as_deref() != expected_worker
@@ -914,6 +922,9 @@ impl Hub {
                 });
             }
             if let Some(run_id) = &req.run_id {
+                if self.plans_required()? && task.run_id.as_ref() != Some(run_id) {
+                    super::plans::link_task_run(b, &task, run_id)?;
+                }
                 task.run_id = Some(run_id.clone()).filter(|r| !r.trim().is_empty());
             }
             if let Some(worktree) = &req.worktree {
@@ -1022,11 +1033,17 @@ impl Hub {
         actor: &ActorRequest,
     ) -> HubResult<()> {
         let task = self.task(id, workspace)?;
-        if self.writer(actor, &task.workspace)? != Actor::User {
+        let actor = self.writer(actor, &task.workspace)?;
+        if actor != Actor::User && !self.plans_required()? {
             return Err(HubError::Forbidden("only the user deletes tasks".into()));
         }
         let mut changes = Changes::default();
         self.db.board(|b| {
+            let task = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
+            self.require_plan_task(b, &task, &actor)?;
+            if task.current_worker.is_some() {
+                return Err(HubError::Conflict("stop or wait for the card's worker before deleting it".into()));
+            }
             if !b.dependent_ids(&task.id)?.is_empty() {
                 return Err(HubError::Conflict("remove this prerequisite from its dependent tasks before deleting it".into()));
             }
@@ -1035,6 +1052,9 @@ impl Hub {
                 if t.parent_id.as_deref() == Some(task.id.as_str()) {
                     changes.task(&t.id);
                 }
+            }
+            if self.plans_required()? {
+                super::plans::close_task_run(&task, "Deleted", "The card was removed from the Board.")?;
             }
             b.delete_task(&task.id)?;
             Ok::<_, HubError>(())
@@ -1150,6 +1170,7 @@ impl Hub {
         let from = task.status;
         let refused = |why: String| Ok(Err(why));
         match (from, to) {
+            (Backlog, OnQueue) if self.plans_required()? => {}
             (Backlog, OnQueue) => {
                 if b.taken_from_team(&task.id)? {
                     return refused(format!("the user took {} away from the team", task.key));
@@ -1307,6 +1328,79 @@ impl Hub {
         Ok(Ok(()))
     }
 
+    fn move_blocked_or_cancelled(
+        &self, task: &Task, actor: &Actor, req: &MoveTaskRequest, cancel: bool,
+    ) -> HubResult<MoveResponse> {
+        let default_reason = (actor == &Actor::User && !cancel).then_some(match req.to {
+            TaskStatus::Blocked => "Paused by user",
+            _ => "Resumed by user",
+        });
+        let reason = req.reason.as_deref().map(str::trim).filter(|reason| !reason.is_empty() && *reason != "cancel:").or(default_reason)
+            .ok_or_else(|| HubError::BadRequest("give the reason for blocking, resuming or cancelling the card".into()))?;
+        let wip_limit = self.config().team.wip_limit(Path::new(&task.workspace));
+        let mut changes = Changes::default();
+        self.db.board(|b| {
+            let mut task = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
+            self.require_plan_task(b, &task, actor)?;
+            let from = task.status;
+            if task.archived || task.current_worker.is_some() || from == TaskStatus::Done {
+                return Err(HubError::Conflict("only an open card without a running worker can be blocked, resumed or cancelled".into()));
+            }
+            let to = req.to;
+            if !cancel && from != TaskStatus::Blocked && to != TaskStatus::Blocked {
+                return Err(HubError::Conflict("the card changed before the blocked move could be applied".into()));
+            }
+            if from == to && !cancel {
+                b.place(&task.id, &task.workspace, to, req.position)?;
+                changes.task(&task.id);
+                return Ok(());
+            }
+            if from == TaskStatus::Blocked && !cancel {
+                let previous = b.events(&task.id)?.into_iter().rev().find(|event|
+                    event.kind == TaskEventKind::Moved && event.meta["to"] == "blocked")
+                    .and_then(|event| event.meta["from"].as_str()?.parse::<TaskStatus>().ok());
+                if previous != Some(to) {
+                    return Err(HubError::Conflict(format!(
+                        "resume the card in its previous column ({})",
+                        previous.map_or("unknown", TaskStatus::label)
+                    )));
+                }
+                if to.in_progress() {
+                    ensure_prerequisites_done(&task)?;
+                    if b.count_in_progress(&task.workspace, &task.id)? >= i64::from(wip_limit) {
+                        return Err(HubError::Conflict("free a WIP slot before resuming this card".into()));
+                    }
+                }
+            }
+            if cancel {
+                if task.pr_url.is_some() {
+                    return Err(HubError::Conflict("record the disposition of the open PR before cancelling the card".into()));
+                }
+                self.apply_move(b, &mut task, to, actor, &mut changes)?;
+            }
+            task.waiting = None;
+            b.c.execute("DELETE FROM task_dependency_pauses WHERE task_id = ?1", [&task.id])?;
+            if cancel {
+                b.clear_task_merge_binding(&task.id)?;
+            }
+            b.save(&task)?;
+            b.place(&task.id, &task.workspace, to, req.position)?;
+            changes.log(b, &task.id, TaskEventKind::Moved, actor, reason, json!({
+                "from": from, "to": to, "cancelled": cancel
+            }))?;
+            if to == TaskStatus::Blocked || cancel {
+                let outcome = if cancel { "Cancelled" } else { "Blocked" };
+                super::plans::close_task_run(&task, outcome, reason)?;
+            }
+            Ok::<_, HubError>(())
+        })?;
+        self.publish(changes);
+        Ok(MoveResponse {
+            task: self.task(&task.id, None)?, coordinator: None, queued: false,
+            git_steps: Vec::new(), branch: None,
+        })
+    }
+
     pub fn move_task(
         &self,
         id: &str,
@@ -1328,6 +1422,11 @@ impl Hub {
             )));
         }
         let actor = Self::writer_actor(resolved_actor)?;
+        self.db.board(|b| self.require_plan_task(b, &task, &actor))?;
+        let cancel = req.to == TaskStatus::Backlog && req.reason.as_deref().is_some_and(|r| r.starts_with("cancel: "));
+        if req.to == TaskStatus::Blocked || task.status == TaskStatus::Blocked || cancel {
+            return self.move_blocked_or_cancelled(&task, &actor, req, cancel);
+        }
         if let Some(worker) = req.reason.as_deref().and_then(|reason| reason.strip_prefix("commit blocker: ")) {
             let wip_limit = config.team.wip_limit(Path::new(&task.workspace));
             return self.reopen_blocked_commit(&task, &actor, req, worker, wip_limit);
@@ -1438,6 +1537,7 @@ impl Hub {
         let board_result = self.db.board(|b| {
             // Re-read inside the transaction, so the gates see what is committed now.
             let mut task = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
+            self.require_plan_task(b, &task, &actor)?;
             let from = task.status;
             from_status = from;
             if req.to != from && !matches!(req.to, TaskStatus::Backlog | TaskStatus::OnQueue) {
@@ -2144,9 +2244,11 @@ impl Hub {
             return Ok(());
         }
         let tasks = self.tasks(workspace, false)?;
+        let actor = Actor::Coordinator { session: session.id.clone() };
         let on_queue: Vec<&Task> = tasks
             .iter()
             .filter(|t| (t.status == TaskStatus::OnQueue || t.dependency_paused) && t.blocked_by.is_empty())
+            .filter(|task| self.db.board(|b| self.require_plan_task(b, task, &actor)).is_ok())
             .collect();
         if on_queue.is_empty() {
             return Ok(());
@@ -2438,6 +2540,7 @@ impl Hub {
     ) -> HubResult<Task> {
         let task = self.task(id, workspace)?;
         let actor = self.writer(&req.actor, &task.workspace)?;
+        self.db.board(|b| self.require_plan_task(b, &task, &actor))?;
         let mut changes = Changes::default();
         match (&req.test, &req.review) {
             (Some(test), None) => {
@@ -2792,6 +2895,7 @@ impl Hub {
             .flatten();
         let mut flagged = false;
         let event = self.db.board(|b| {
+            self.require_plan_task(b, &task, &actor)?;
             changes.log(
                 b,
                 &task.id,

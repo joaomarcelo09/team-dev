@@ -30,3 +30,14 @@ fn explicit_commands_are_available_without_a_tty() {
         assert!(String::from_utf8(output.stdout).unwrap().contains("Usage:"));
     }
 }
+
+#[test]
+fn a_coder_requires_a_board_card_before_contacting_the_hub() {
+    let output = Command::new(env!("CARGO_BIN_EXE_jg-team-dev"))
+        .env_clear()
+        .args(["worker", "coder", "--task", "Fix the build"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("coder requires --task-id"));
+}

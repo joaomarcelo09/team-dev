@@ -41,6 +41,8 @@ fn merge_policy_controls_the_full_handoff_and_completion() {
         (&on, TeamType::Default, false, true),
         (&off, TeamType::Default, false, false),
         (&off, TeamType::Default, true, true),
+        (&on, TeamType::Independent, false, true),
+        (&off, TeamType::Independent, true, true),
         (&off, TeamType::Independent, false, true),
     ] {
         let mut input = handoff(git, team, approved);
@@ -55,7 +57,8 @@ fn merge_policy_controls_the_full_handoff_and_completion() {
         input["read_back_matches"] = json!(false);
         assert_eq!(flow(input.clone()), "block");
         input["read_back_matches"] = json!(true);
-        assert_eq!(flow(input.clone()), "continue_pipeline");
+        let next = if approved || git.auto_merge_pr { "continue_pipeline" } else { "leave_pr_open" };
+        assert_eq!(flow(input.clone()), next);
         input["identity_matches"] = json!(false);
         assert_eq!(flow(input.clone()), "block");
         input["identity_matches"] = json!(true);
@@ -99,18 +102,17 @@ fn absent_policy_is_not_authorization() {
 }
 
 #[test]
-fn default_route_and_git_coder_reach_the_shared_decisions() {
+fn independent_route_and_git_coder_reach_the_merge_decisions() {
     let coordinator = include_str!("../../../skills/coordinator/git.md");
     let routing = coordinator.split("## Git routing and completion").nth(1).unwrap();
-    let default_route = routing.split("- For independent teams, Review routes").next().unwrap();
-    assert!(default_route.contains("PR_LINK_REQUIRED"));
-    assert!(default_route.contains("shared handoff below"));
-    let shared = routing.split("**Shared handoff and completion for both team modes.**").nth(1).unwrap()
+    assert!(routing.contains("Review routes to To merge"));
+    assert!(routing.contains("the task stays in To merge"));
+    let shared = routing.split("**PR handoff and completion.**").nth(1).unwrap()
         .split("**Independent pipeline.**").next().unwrap();
     for requirement in [
         "jg-team-dev git-flow", "stage: \"handoff\"", "stage: \"completion\"",
         "auto-merge-PR", "explicit user approval", "register_pr", "read_back_pr",
-        "request_approval", "provider evidence", "successful Done routing result",
+        "leave_pr_open", "check_trusted_merge", "close the run",
     ] {
         assert!(shared.contains(requirement), "missing {requirement}");
     }
@@ -131,7 +133,7 @@ fn default_route_and_git_coder_reach_the_shared_decisions() {
 #[test]
 fn recorded_pr_retry_reaches_completion_without_a_handoff() {
     let coordinator = include_str!("../../../skills/coordinator/git.md");
-    let shared = coordinator.split("**Shared handoff and completion for both team modes.**").nth(1).unwrap()
+    let shared = coordinator.split("**PR handoff and completion.**").nth(1).unwrap()
         .split("**Independent pipeline.**").next().unwrap();
     let completion_route = shared.split("After every confirmed merge").nth(1).unwrap();
     assert!(completion_route.contains("independently of the handoff"));

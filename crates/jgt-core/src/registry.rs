@@ -26,6 +26,42 @@ fn initialized_file(data_dir: &Path) -> PathBuf {
     data_dir.join("teams.toml.initialized")
 }
 
+fn independent_only_file(data_dir: &Path) -> PathBuf {
+    data_dir.join("teams.independent-only")
+}
+
+pub fn independent_only(data_dir: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(independent_only_file(data_dir)) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(true),
+        Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "invalid Independent-only registry marker")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Upgrade the host registry while preserving the owners of existing workspaces.
+pub fn enable_independent_only(data_dir: &Path) -> io::Result<()> {
+    let _lock = RegistryLock::acquire(data_dir)?;
+    let mut teams = load_for_update(data_dir)?;
+    if teams.values().any(|mode| *mode == TeamType::Default) {
+        let shadowed: Vec<_> = teams.iter().filter_map(|(path, mode)| {
+            (*mode == TeamType::Default
+                && owner_for_path(&teams, path).is_some_and(|(owner, _)| owner != path))
+                .then(|| path.clone())
+        }).collect();
+        for path in shadowed {
+            teams.remove(&path);
+        }
+        teams.values_mut().for_each(|mode| *mode = TeamType::Independent);
+        save(data_dir, &teams)?;
+    }
+    if !independent_only(data_dir)? {
+        fs::OpenOptions::new().write(true).create_new(true)
+            .open(independent_only_file(data_dir))?.sync_all()?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default, Deserialize, Serialize)]
 struct Registry {
     teams: BTreeMap<String, TeamType>,
@@ -210,6 +246,7 @@ pub fn registered_team_type(data_dir: &Path, path: &Path) -> io::Result<Option<T
 pub fn set_team_type(data_dir: &Path, project: &Path, team_type: TeamType) -> io::Result<()> {
     validate_project_path(project)?;
     let _lock = RegistryLock::acquire(data_dir)?;
+    require_supported_type(data_dir, team_type)?;
     let project = canonical(project);
     let mut teams = load_for_update(data_dir)?;
     pause_update_after_load();
@@ -217,11 +254,19 @@ pub fn set_team_type(data_dir: &Path, project: &Path, team_type: TeamType) -> io
     save(data_dir, &teams)
 }
 
+fn require_supported_type(data_dir: &Path, team_type: TeamType) -> io::Result<()> {
+    if team_type == TeamType::Default && independent_only(data_dir)? {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "only Independent teams are supported"));
+    }
+    Ok(())
+}
+
 /// Records a project's initial type if it has no registry entry and returns the stored type.
 /// The lock makes the missing-entry check and insertion one transaction with other updates.
 pub fn register_team_type(data_dir: &Path, project: &Path, team_type: TeamType) -> io::Result<TeamType> {
     validate_project_path(project)?;
     let _lock = RegistryLock::acquire(data_dir)?;
+    require_supported_type(data_dir, team_type)?;
     let project = canonical(project);
     let mut teams = load_for_update(data_dir)?;
     if let Some((_, existing)) = owner_for_path(&teams, &project) {
@@ -254,13 +299,16 @@ pub fn register_terminal_workspace(data_dir: &Path, folder: &Path) -> io::Result
     }
     let (independent_project, independent_type) = unregistered_project(&folder, &crate::config::project_type);
     let existing = folder.ancestors().find(|path| path.join(".team").is_dir());
-    let (project, team_type) = if independent_type == TeamType::Independent {
+    let (project, mut team_type) = if independent_type == TeamType::Independent {
         (independent_project, independent_type)
     } else if let Some(project) = existing {
         (project.to_path_buf(), crate::config::project_type(project))
     } else {
         (folder, TeamType::Independent)
     };
+    if independent_only(data_dir)? {
+        team_type = TeamType::Independent;
+    }
     if let Some((owner, team_type)) = owner_for_path(&teams, &project) {
         return Ok((owner.clone(), team_type));
     }
@@ -285,7 +333,10 @@ where
     if let Some((_, team_type)) = owner_for_path(&teams, &path) {
         return Ok(team_type);
     }
-    let (project, team_type) = unregistered_project(&path, &team_type_for_project);
+    let (project, mut team_type) = unregistered_project(&path, &team_type_for_project);
+    if independent_only(data_dir)? {
+        team_type = TeamType::Independent;
+    }
     pause_update_after_load();
     teams.insert(project, team_type);
     save(data_dir, &teams)?;
@@ -310,6 +361,10 @@ where
         return Ok(team_type);
     }
     let (project, team_type) = unregistered_project(&path, &team_type_for_project);
+    if independent_only(data_dir)? && team_type == TeamType::Default {
+        // Stay fail-closed without registering arbitrary folders just because they were queried.
+        return Ok(TeamType::Independent);
+    }
     if team_type == TeamType::Independent {
         pause_update_after_load();
         teams.insert(project, team_type);
@@ -330,6 +385,7 @@ where
 {
     validate_project_path(path)?;
     let _lock = RegistryLock::acquire(data_dir)?;
+    require_supported_type(data_dir, team_type)?;
     let path = canonical(path);
     let mut teams = load_for_update(data_dir)?;
     if let Some((owner, TeamType::Independent)) = owner_for_path(&teams, &path)
@@ -601,6 +657,32 @@ mod tests {
         assert_eq!(register_terminal_workspace(&data, &nested).unwrap(), (nested.canonicalize().unwrap(), TeamType::Default));
         write_project_type(&parent, TeamType::Independent);
         assert_eq!(register_terminal_workspace(&data, &nested).unwrap(), (nested.canonicalize().unwrap(), TeamType::Default));
+    }
+
+    #[test]
+    fn independent_only_upgrade_preserves_workspace_owners() {
+        let temp = TempDir::new();
+        let data = temp.0.join("data");
+        let independent = temp.0.join("independent");
+        let shadowed = independent.join("shadowed");
+        let legacy = temp.0.join("legacy");
+        let nested = legacy.join("nested");
+        let fresh = temp.0.join("fresh");
+        set_team_type(&data, &independent, TeamType::Independent).unwrap();
+        for path in [&shadowed, &legacy, &nested] {
+            set_team_type(&data, path, TeamType::Default).unwrap();
+        }
+        enable_independent_only(&data).unwrap();
+        enable_independent_only(&data).unwrap();
+        assert_eq!(owning_project(&data, &shadowed).unwrap(), Some(independent));
+        assert_eq!(owning_project(&data, &nested).unwrap(), Some(nested.clone()));
+        assert_eq!(team_type(&data, &legacy).unwrap(), Some(TeamType::Independent));
+        assert_eq!(registered_team_type(&data, &nested).unwrap(), Some(TeamType::Independent));
+        assert!(set_team_type(&data, &legacy, TeamType::Default).is_err());
+        assert_eq!(
+            register_team_type_for_path(&data, &fresh, |_| TeamType::Default).unwrap(),
+            TeamType::Independent,
+        );
     }
 
     fn assert_nested_launch_is_independent(

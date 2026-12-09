@@ -368,33 +368,6 @@ pub fn describe(e: &TaskEvent) -> String {
 struct Column(TaskStatus);
 
 /// The "Move to…" choices of a card in each column: every other column.
-static MOVE_TO: [[Column; 9]; 10] = [
-    others(0),
-    others(1),
-    others(2),
-    others(3),
-    others(4),
-    others(5),
-    others(6),
-    others(7),
-    others(8),
-    others(9),
-];
-
-const fn others(skip: usize) -> [Column; 9] {
-    let all = TaskStatus::ALL;
-    let mut out = [Column(TaskStatus::Backlog); 9];
-    let (mut i, mut j) = (0, 0);
-    while i < all.len() {
-        if i != skip {
-            out[j] = Column(all[i]);
-            j += 1;
-        }
-        i += 1;
-    }
-    out
-}
-
 fn is_hidden_column(team_type: TeamType, status: TaskStatus) -> bool {
     team_type == TeamType::Independent
         && matches!(
@@ -412,10 +385,11 @@ fn visible_columns(team_type: TeamType) -> Vec<TaskStatus> {
 }
 
 fn move_to_options(status: TaskStatus, team_type: TeamType) -> Vec<Column> {
-    MOVE_TO[status.index()]
+    TaskStatus::ALL
         .iter()
         .copied()
-        .filter(|column| !is_hidden_column(team_type, column.0))
+        .filter(|other| *other != status && !is_hidden_column(team_type, *other))
+        .map(Column)
         .collect()
 }
 
@@ -1581,7 +1555,7 @@ mod tests {
             task(4, TaskStatus::Backlog, 1),
         ];
         let board = Board::new(tasks);
-        assert_eq!(order(&board).len(), 10);
+        assert_eq!(order(&board).len(), TaskStatus::ALL.len());
         assert_eq!(
             keys(board.column(TaskStatus::Backlog)),
             ["JGT-3", "JGT-4", "JGT-1"]
@@ -1603,16 +1577,15 @@ mod tests {
 
     #[test]
     fn move_to_lists_the_other_columns() {
-        assert_eq!(MOVE_TO.len(), 10);
         for status in TaskStatus::ALL.iter().copied() {
-            assert_eq!(MOVE_TO[status.index()].len(), 9);
+            assert_eq!(move_to_options(status, TeamType::Default).len(), TaskStatus::ALL.len() - 1);
             let expected: Vec<Column> = TaskStatus::ALL
                 .iter()
                 .copied()
                 .filter(|s| *s != status)
                 .map(Column)
                 .collect();
-            assert_eq!(MOVE_TO[status.index()].to_vec(), expected);
+            assert_eq!(move_to_options(status, TeamType::Default), expected);
         }
     }
 
@@ -1622,7 +1595,7 @@ mod tests {
         assert_eq!(visible_columns(TeamType::Default), TaskStatus::ALL.to_vec());
         assert_eq!(
             visible_columns(TeamType::Independent),
-            [Backlog, OnQueue, Working, Review, ToMerge, Done]
+            [Backlog, OnQueue, Blocked, Working, Review, ToMerge, Done]
         );
 
         let board = Board::new(vec![
@@ -1652,10 +1625,10 @@ mod tests {
             .into_iter()
             .map(|column| column.0)
             .collect();
-        assert_eq!(choices, [Backlog, OnQueue, Working, ToMerge, Done]);
+        assert_eq!(choices, [Backlog, OnQueue, Blocked, Working, ToMerge, Done]);
         assert_eq!(
             move_to_options(Review, TeamType::Default),
-            MOVE_TO[Review.index()].to_vec()
+            TaskStatus::ALL.iter().copied().filter(|status| *status != Review).map(Column).collect::<Vec<_>>()
         );
         assert_eq!(
             adjacent_visible_status(Review, true, TeamType::Independent),
@@ -1703,7 +1676,7 @@ mod tests {
         // "Move to…" offers To open PR from every other column, and not from itself
         for status in TaskStatus::ALL.iter().copied() {
             assert_eq!(
-                MOVE_TO[status.index()].contains(&Column(ToOpenPr)),
+                move_to_options(status, TeamType::Default).contains(&Column(ToOpenPr)),
                 status != ToOpenPr
             );
         }
@@ -1742,7 +1715,7 @@ mod tests {
         );
 
         // "Move to…" pick_list choices for ToMerge include both Done and OnQueue
-        let choices = MOVE_TO[ToMerge.index()];
+        let choices = move_to_options(ToMerge, TeamType::Default);
         assert!(choices.contains(&Column(Done)));
         assert!(choices.contains(&Column(OnQueue)));
 

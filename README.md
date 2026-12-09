@@ -8,23 +8,23 @@ clean context and one skill, reports progress in its own chat box, and exits whe
 
 jg-team-dev is a desktop app for running a small team of AI coding agents on your own projects.
 You chat with a Coordinator, which breaks the work into tasks on a Kanban board.
-When you ask the Coordinator to plan a feature or create cards, the spec-builder can propose
-questions, defaults and a breakdown into small tasks. The Coordinator asks you the material
-questions and creates the cards in Backlog. You decide when to queue them. Queued work follows
-the defaults on the card. A task with unfinished prerequisites stays queued until they are Done.
-If a Working task discovers a prerequisite, the Coordinator can pause it and release its WIP slot
-while preserving its worktree and run. Unresolved decisions that block a task are recorded for
-the next planning check-in.
+Ask the Coordinator to plan one change or a stack of features and fixes. It resumes a single
+Codex Spec-builder conversation for the stack and asks material questions during planning.
+When the spec is ready, the Coordinator closes the planning run, creates separate implementation
+cards and executes the agreed stack. Ask for planning only to stop at the spec. The Spec-builder
+keeps the same conversation across the stack with no app-imposed context reset.
 
-The spec-builder defaults to Codex and can reuse its conversation in the same planning run.
-Set `[team.skills.spec-builder] reset_window` to change the handoff limit (300,000 input tokens by
-default, or 0 to disable). At the limit the Coordinator uses the saved draft to brief a fresh
-worker.
+The Coordinator owns Board updates for the active plan, including queueing, pausing, cancelling
+and deleting its cards. Each card has its own run. A genuine prerequisite waits for the required
+merge, while unrelated tasks proceed in queue order. When a blocker remains, the Coordinator
+moves that card to Blocked with a reason. The hub closes the card's run and releases its WIP
+slot. The Coordinator records standalone sandbox checks in the plan or an existing card.
 
 The Coordinator writes the brief into the task, then coder, reviewer and git-coder take each task in
-turn, each in its own chat; only the git-coder commits, pushes, opens the pull request and merges it.
-Every task gets its own branch and worktree; the coder runs the tests and the reviewer checks the full diff.
-You approve each git step (commit, push, pull request, merge) unless you switch it to automatic.
+turn, each in its own chat. Only the git-coder commits, pushes, opens the pull request and merges it.
+Every task gets its own branch and worktree. The reviewer checks the full diff against the spec.
+After review, the git-coder commits, pushes and opens the PR automatically. Enable **Auto-merge PR**
+to let the git-coder merge once the required checks pass.
 The app, its hub and its data run on your machine; the agents use Claude Code, OpenCode, Antigravity or Codex.
 
 ```
@@ -38,10 +38,9 @@ The messaging layer consists of a background hub daemon (`jg-team-dev-hub`), an 
 - **Terminal chat**: run `jg-team-dev` in a terminal to chat in the current workspace, or use
   `jg-team-dev chat [folder]` to select a folder. Both stdin and stdout must be TTYs; for scripts,
   use the explicit `jg-team-dev send` and `jg-team-dev messages` commands. Nested folders and
-  managed team worktrees resolve to their canonical owning workspace. A new standalone terminal
-  workspace uses Independent mode. An existing Default team keeps its mode and requires
-  `jg-team-dev chat [folder] --allow-unsandboxed` each time you attach; its Coordinator runs
-  without the team sandbox. Independent startup fails closed if the sandbox cannot start.
+  managed team worktrees resolve to their canonical owning workspace. All workspaces use the
+  Independent sandbox. The hub converts registered legacy workspaces when it starts.
+  Workspace startup stops if the sandbox cannot start.
 
   The terminal and desktop have separate transcripts and model memory, but share the workspace's
   Coordinator, Board and team facts. Record decisions needed by both in shared team state. Multiple
@@ -68,13 +67,14 @@ The messaging layer consists of a background hub daemon (`jg-team-dev-hub`), an 
 - **Terminal interface**: run `jg-team-dev chat [folder]` or bare `jg-team-dev` in an interactive
   terminal. The TUI uses the workspace's existing Board, workers and persistent terminal
   conversation. Press `b` for the Board, `w` for worker details, `e` for workspace diffs, or
-  `c` for the Coordinator. Press `s` to see the team mode and edit a role's model, harness,
-  or effort for the current workspace. With `i`, Enter sends and Alt+Enter inserts a line break. Use
+  `c` for the Coordinator. Press `s` for Settings. Edit a role's model, harness, or effort for the
+  current workspace, or select **Auto-merge PR** and press Enter or Space to toggle the shared
+  Git setting. With `i`, Enter sends and Alt+Enter inserts a line break. Use
   `/answer <id> <text>` for pending Coordinator questions. Press `?` for shortcuts and `q` to
   detach. The hub and active sessions continue running.
   The TUI inherits the desktop color style. Override it with `chat --theme tokyo-night` or switch
   styles in the Ctrl+P command palette. Available styles are JG Violet, Tokyo Night, Dracula and
-  Default Dark. Default teams still require `--allow-unsandboxed` for terminal attachment.
+  Default Dark.
   For scripts, use `workers list`, `workers inspect <id>`, `workers logs <id> --follow`,
   `task list`, `task show <key>`, `send <session> <message>` and `status --json` under
   `jg-team-dev`.
@@ -94,8 +94,9 @@ The messaging layer consists of a background hub daemon (`jg-team-dev-hub`), an 
   file. The git-coder commits each task on its own branch, pushes it, opens a pull request and
   merges it (using `gh pr merge <n> --merge` without `--delete-branch`, deleting the remote branch
   with `git push origin --delete`, removing the worktree, and deleting the local branch with
-  `git branch -d`), following `jg-team-dev git-policy`, each step only after a review, a test and
-  your OK (or its auto-switch). Only the git-coder runs these git commands: the Coordinator and
+  `git branch -d`), following `jg-team-dev git-policy`. Commit, push and PR creation follow the
+  task's test and review gates. Merge requires passing checks and **Auto-merge PR** or your explicit
+  approval. Only the git-coder runs these git commands. The Coordinator and
   the other workers never commit, push, open pull requests or merge, and the team never commits,
   merges or pushes directly on the default branch; after the PR merge the local default branch
   stays unchanged, and the worktree is removed once the pull request is merged.
@@ -109,10 +110,15 @@ The messaging layer consists of a background hub daemon (`jg-team-dev-hub`), an 
   Coordinator starts it with `jg-team-dev worker git-coder --task-id JGT-n` for the steps the hub
   returns. Inspect the live policy at any time with `jg-team-dev git-policy`.
 
-- **Runs**: each request with workers is a *run*. `jg-team-dev run start` writes
+- **Runs**: a planning stack starts with a planning run, then each implementation card has its
+  own run. `jg-team-dev run start --task-id JGT-n` writes
   `.team/runs/<run-id>/request.md`; workers append to `events.jsonl` and save their result in
   `worker-results/`; `jg-team-dev run finish` writes `final-report.md` and archives the run's worker
-  chats. `jg-team-dev run list` shows a project's runs.
+  chats. When **Auto-merge PR** is off, the run closes once the git-coder opens and records the
+  PR. The task remains in To merge until the hub verifies the merge. A later CI fix or authorized
+  merge can start a fresh run on the same task. `jg-team-dev run list` shows a project's runs.
+  `jg-team-dev run plan-show` lists the active plan's cards and their linked runs. Use
+  `--run <planning-run>` to read a previous plan's execution summary.
 
 - **Team panel**: a Coordinator's chat has a **Team** panel showing each worker's state, time and
   cost; click one to open its chat. Model, effort, permission mode and tools can be set per skill and
@@ -123,36 +129,24 @@ The messaging layer consists of a background hub daemon (`jg-team-dev-hub`), an 
   Coordinator takes over the folder and the old chat is archived, read-only.
 
 - **Kanban Board**: each workspace (a Coordinator's folder) has a Board of tasks in the hub
-  database, `JGT-1`, `JGT-2`, … per workspace (keys are never reused). Default teams keep ten
-  columns: Backlog, On Queue, Working, Testing, Review, To commit, To push, To open PR, To merge,
-  Done. The fixed git line represents individual steps; each step waits for the user's OK unless
-  its existing `git-policy` switch is ON, and tests and review gates still apply.
-  Independent teams show seven columns: Backlog, On Queue, Working, Testing, Review, To merge,
-  Done. To merge is the visible state for the task PR and Git work, including its latest observed
+  database, `JGT-1`, `JGT-2`, … per workspace (keys are never reused). It has seven columns:
+  Backlog, On Queue, Blocked, Working, Review, To merge, and Done. To merge holds the task PR and Git
+  work, including its latest observed
   pipeline status. Its card shows the PR URL and pipeline status (`Unknown`, `Pending`, `Passed` or
   `Failed`). The Coordinator sets `task_update` display fields with `pr_url`, `clear_pr_url=true`
   to clear the link, and `pipeline_status`; these are display metadata, not merge proof. Done is
   allowed only after a trusted check confirms that the matching task PR is merged. Missing,
-  unavailable, stale or mismatched PR information cannot authorize Done. Existing independent-team
-  cards in hidden To commit, To push or To open PR columns stay there and are ignored: do not migrate
-  or delete them, and do not dispatch Git steps for them. The shorter layout does not bypass the
-  existing test, review or Git-policy gates. For default teams, when the Coordinator moves a card
-  to `done` from Review or a git column, the hub routes it to the first later column whose
-  auto-switch is OFF, or to Done if all are ON. The hub returns the ON steps passed along the way
-  (`git_steps`: `commit`, `push`, `open_pr`, `merge_pr`) and the task's branch name (`branch`),
-  which the Coordinator hands to the git-coder. In a git repository with no remote the card stops
-  in To push, and without `gh` on PATH it stops in To open PR, whatever the switches say; the task
-  log says why. Dragging a card forward along the default-team line counts as the user's OK for
-  every step it passes, and the hub notifies the Coordinator to run them. Leaving a git column
-  whose switch is OFF requires a reason quoting the user's OK. The team can never move a card
-  backward from a git column. Git columns do not count toward the WIP limit. Every move, edit,
-  result and comment goes to the task's activity log with who made it. The hub enforces the gates:
-  workers only read the Board; agents never edit the title, description or priority; the Coordinator
-  creates tasks in Backlog and queues only subtasks of a task you queued; at most `wip_limit` tasks
+  unavailable, stale or mismatched PR information cannot authorize Done. During upgrade, open
+  cards in Testing return to Working, and cards in To commit, To push, or To open PR return to
+  Review. The hub preserves their task history and worktrees. Missing Git tooling or remote
+  access blocks the affected step. To merge does not count toward the WIP limit. Every move, edit,
+  result and comment goes to the task's activity log with who made it. The hub enforces Board scope,
+  worker task IDs and the review and Git gates. The Coordinator creates tasks in Backlog and
+  queues the cards in the active plan. At most `wip_limit` tasks
   are in progress. The flow is: Coordinator writes the brief, plan and acceptance criteria into the task Details →
   coder implements and tests (stays in Working until tests are green) → a reviewer pass checks only critical things
-  across the full diff. For default teams, a clean review routes the card through the git line. For independent
-  teams, Review routes to To merge; Done requires a trusted check that the matching PR is merged. If changes are
+  across the full diff. A clean review routes to To merge and supplies the authorized Git steps
+  plus the task branch. If changes are
   requested, the card stays in Review for the user; when the user moves it back to Working (or asks for a fix), a
   fresh coder fixes the findings, runs tests, and another full review runs. Each review-fix or supported CI-fix round
   gets a separate numbered commit from the git-coder after applicable gates pass; no CI retry automation is implied.
@@ -162,7 +156,7 @@ The messaging layer consists of a background hub daemon (`jg-team-dev-hub`), an 
   `delete`, `log`, `export`) drives it from a terminal or a session.
 
 - **Board view**: a Coordinator's chat header has two tabs, **Chat** (the default) and **Board**.
-  Default teams see ten columns; independent teams see seven. The Board shows the current team's
+  The Board shows the current team's
   columns with their counts, scrolling sideways in a narrow
   window; Done shows the 20 newest tasks, with "Show all". "+" in Backlog and On Queue adds a task
   (a title is enough). A card shows its key, title, priority, the worker on it (`↳ reviewer`),
@@ -172,7 +166,7 @@ The messaging layer consists of a background hub daemon (`jg-team-dev-hub`), an 
   log; open the run folder or a worker's chat; delete it. Changes from the team or a terminal show
   up live.
 
-- **Team on the board**: moving a task to On Queue is the request. The hub queues
+- **Team on the board**: the Coordinator moves a planned card to On Queue. The hub queues
   `[jg-team-dev] Task JGT-n "…" is on the queue` for the folder's current Coordinator, and the
   app or the CLI that moved it wakes a sleeping Coordinator (`team::wake`, shared with worker
   results; the hub never starts agents). With no Coordinator running, the task's log says so and
@@ -257,10 +251,7 @@ model = "sonnet"
 effort = "low"
 
 [git]
-auto_commit = false        # commit a reviewed task on its own branch without asking (default: false)
 branch_pattern = ""        # task branch name; {key} {slug} {title}; empty = "jgt/{key}"
-auto_push = false          # push the task branch to the remote without asking (default: false)
-auto_open_pr = false       # open a pull request for the pushed branch (default: false)
 auto_merge_pr = false      # merge the pull request once its checks pass (default: false)
 
 [independent_git_author]
@@ -274,40 +265,17 @@ email = "you@example.com"
 # claude_ds_config_dir = "~/.claude-opencode"  # CLAUDE_CONFIG_DIR of `claude-ds` workers
 ```
 
-The `[git]` section configures git autonomy: the steps the team takes on its own once the
-reviewer approved a task. They run in a fixed order, and each one that is `false` (the default)
-makes the card wait in its column for your OK:
+Set `[git].auto_merge_pr` from terminal or desktop Settings. The team keeps the configured value
+on upgrade. With the setting off, the git-coder opens the PR and closes the run for manual merge.
+With it on, the git-coder checks the reviewed head and required checks before merging.
 
-1. `auto_commit`: at the task's first commit the team creates the task's branch and commits only
-   there. `branch_pattern` names it: `{key}` is the task key in lowercase (`jgt-31`), `{slug}` a
-   slug of the title (a-z, 0-9 and `-`, at most 40 characters) and `{title}` the title with
-   spaces turned into `-`. Empty, or a pattern that ends up empty or as `main`, `master` or
-   `HEAD`, means `jgt/{key}`.
-2. `auto_push`: push that branch to the remote (a plain push).
-3. `auto_open_pr`: open a pull request for it with `gh`, against the repository's default branch.
-4. `auto_merge_pr`: merge the pull request once its checks pass (using `gh pr merge <n> --merge`
-   by default, without `--delete-branch`; use `--squash` only when the user's merge setting
-   explicitly allows it), delete the remote branch with `git push origin --delete`, remove the
-   worktree, and delete the local branch with `git branch -d`. The local default branch stays
-   unchanged.
-
-The team never writes directly to the default branch, and force-push is never allowed, under any
-setting. Opening and merging pull requests needs a git remote and the GitHub CLI (`gh`), logged
-in. Inspect the live policy at any time with `jg-team-dev git-policy`: it prints the four
-switches, the branch pattern and the "never" line. In an independent team (sandbox on) all four
-switches are ON whatever `[git]` says (the branch pattern is kept), and the Board routes its cards
-the same way. Set `[independent_git_author]` in the host config to the intended Git author name
-and email before an independent team commits. Missing or invalid values block commits with guidance.
-Each independent commit also includes the `Co-authored-by: JG Factory <jgfactory@factory.com>`
-trailer. Default teams continue to use their normal Git identity and attribution.
-
-Older configs migrate on load: `auto_merge = true` becomes `auto_open_pr = true` (which now talks
-to GitHub) unless `auto_open_pr` is already set, and the old main-branch switch is read and dropped; the
-next save writes only the new keys. On the Board, cards that were in the old To merge column (committed,
-not merged) move to To push. Cards that were already in To push had been merged into your local
-`main`: the team no longer pushes `main`, so push it yourself and move them to Done.
-This historical config migration is separate from independent-team layout: cards already in hidden
-To commit, To push or To open PR columns stay there and are ignored, not migrated.
+`branch_pattern` names the task branch. Use `{key}` for the lowercase task key, `{slug}`
+for a slug of up to 40 characters, and `{title}` for the title with spaces replaced by hyphens.
+An empty or reserved branch name falls back to `jgt/{key}`. Inspect the branch pattern and merge
+policy with `jg-team-dev git-policy`. Commit, push and PR creation follow the Board's gates.
+An authenticated GitHub CLI (`gh`) and Git remote are required for PR operations.
+Set `[independent_git_author]` to the intended Git author name and email before the team commits.
+Each commit includes the `Co-authored-by: JG Factory <jgfactory@factory.com>` trailer.
 
 An Antigravity worker cannot ask for permission: a headless `agy` run denies every tool call
 that needs it (shell commands included), and `--mode auto` is not available on every account.

@@ -395,6 +395,7 @@ string_enum! {
     TaskStatus {
         Backlog => "backlog",
         OnQueue => "on_queue",
+        Blocked => "blocked",
         Working => "working",
         Testing => "testing",
         Review => "review",
@@ -412,6 +413,7 @@ impl TaskStatus {
         match self {
             TaskStatus::Backlog => "Backlog",
             TaskStatus::OnQueue => "On Queue",
+            TaskStatus::Blocked => "Blocked",
             TaskStatus::Working => "Working",
             TaskStatus::Testing => "Testing",
             TaskStatus::Review => "Review",
@@ -666,7 +668,7 @@ pub struct Task {
     /// `JGT-<number>`.
     pub key: String,
     pub title: String,
-    /// The user's text; agents never edit it.
+    /// The requested scope. The Coordinator can refine it on cards in the active plan.
     pub description: String,
     /// Plan, files and acceptance criteria written by the Coordinator (markdown).
     #[serde(default)]
@@ -1041,7 +1043,7 @@ mod tests {
         assert!(TaskStatus::ToOpenPr.is_past_review());
         assert!(TaskStatus::Done.is_past_review());
         assert!(!TaskStatus::Review.is_past_review());
-        assert_eq!(TaskStatus::ALL.len(), 10);
+        assert_eq!(TaskStatus::ALL.len(), 11);
     }
 
     #[test]

@@ -337,8 +337,7 @@ pub struct WaitingInput {
     pub question_id: Option<String>,
 }
 
-/// Changes to a task; absent fields stay. Title, description and priority belong to the user;
-/// details, the waiting flag and the links to the Coordinator.
+/// Changes to a task; absent fields stay. The hub checks scope for Coordinator edits.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PatchTaskRequest {
     pub actor: ActorRequest,
@@ -519,6 +518,29 @@ pub struct TaskEventRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TasksResponse {
     pub tasks: Vec<Task>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutionPlanRequest {
+    pub actor: ActorRequest,
+    pub workspace: String,
+    #[serde(flatten)]
+    pub action: ExecutionPlanAction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ExecutionPlanAction {
+    Show { run: Option<String> },
+    Activate { run: String, tasks: Vec<String> },
+    Finish { run: String, summary: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutionPlan {
+    pub run: String,
+    pub tasks: Vec<Task>,
+    pub summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

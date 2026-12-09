@@ -131,8 +131,8 @@ pub struct SkillSettings {
     /// the `reset_window` reset manages its context.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compact_window: Option<u64>,
-    /// Context limit for the Claude Code Coordinator and Codex spec-builder. Defaults to 80,000
-    /// for the Coordinator and 300,000 for the spec-builder. Set 0 to disable.
+    /// Context reset threshold for the Claude Code Coordinator. Defaults to 80,000.
+    /// Set 0 to disable.
     /// Codex Coordinators use native compaction and ignore this setting.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset_window: Option<u64>,
@@ -165,7 +165,6 @@ pub const COORDINATOR_COMPACT_WINDOW: u64 = 1_000_000;
 /// It must stay below [`COORDINATOR_COMPACT_WINDOW`]: the reset comes first, at a safe point, and
 /// compaction only catches a Coordinator that keeps growing before it reaches one.
 pub const COORDINATOR_RESET_WINDOW: u64 = 80_000;
-const SPEC_BUILDER_RESET_WINDOW: u64 = 300_000;
 const _: () = assert!(COORDINATOR_RESET_WINDOW < COORDINATOR_COMPACT_WINDOW);
 
 /// The range Claude Code accepts for `autoCompactWindow`.
@@ -246,7 +245,7 @@ pub struct SessionSettings {
     pub disallowed_tools: Vec<String>,
     /// `autoCompactWindow` for the session; `None` leaves it to Claude Code.
     pub compact_window: Option<u64>,
-    /// Context limit for the Coordinator and Codex spec-builder. `None` disables the limit.
+    /// Context reset threshold for the Coordinator. `None` disables the limit.
     pub reset_window: Option<u64>,
     /// What to run on when `harness` cannot run here.
     pub fallback: Option<Fallback>,
@@ -521,11 +520,10 @@ impl Team {
             None => (skill == crate::model::COORDINATOR).then_some(COORDINATOR_COMPACT_WINDOW),
         };
         let reset_window = match merged.reset_window {
-            _ if !matches!(skill, crate::model::COORDINATOR | crate::team::SPEC_BUILDER) => None,
+            _ if skill != crate::model::COORDINATOR => None,
             _ if skill == crate::model::COORDINATOR && harness == Harness::Codex => None,
             Some(0) => None,
             Some(w) => Some(w),
-            None if skill == crate::team::SPEC_BUILDER => Some(SPEC_BUILDER_RESET_WINDOW),
             None => Some(COORDINATOR_RESET_WINDOW),
         };
         if let (Some(reset), Some(compact)) = (reset_window, compact_window)
@@ -761,19 +759,24 @@ pub struct Commands {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(from = "GitRaw")]
 pub struct Git {
-    /// Commit on the task's own branch, created at the first commit.
+    /// Legacy switch for committing on the task's own branch.
+    #[serde(skip_serializing_if = "is_false")]
     pub auto_commit: bool,
     /// The task branch's name: `{key}` (jgt-31), `{slug}` and `{title}` are replaced. Empty =
     /// `jgt/{key}` (`DEFAULT_BRANCH_PATTERN`).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub branch_pattern: String,
-    /// Push the task branch to the remote (never force).
+    /// Legacy switch for pushing the task branch.
+    #[serde(skip_serializing_if = "is_false")]
     pub auto_push: bool,
-    /// Open a pull request for the pushed branch.
+    /// Legacy switch for opening a pull request.
+    #[serde(skip_serializing_if = "is_false")]
     pub auto_open_pr: bool,
     /// Merge that pull request.
     pub auto_merge_pr: bool,
 }
+
+fn is_false(value: &bool) -> bool { !*value }
 
 /// `[git]` as it is on disk, old keys included: `auto_merge` (the local merge, until JGT-31)
 /// becomes `auto_open_pr`, `allow_main` is read and dropped.
@@ -832,7 +835,7 @@ impl Default for GitCaps {
 
 impl Git {
     /// The switches a team of `team_type` works with: an independent team (sandbox on) does every
-    /// git step on its own, whatever `[git]` says; its branch pattern is kept. A default team uses
+    /// pre-merge Git steps automatically; the branch pattern and auto-merge preference are kept. A legacy Default team uses
     /// `[git]` as it is.
     pub fn for_team(&self, team_type: TeamType) -> Git {
         match team_type {
@@ -841,7 +844,7 @@ impl Git {
                 branch_pattern: self.branch_pattern.clone(),
                 auto_push: true,
                 auto_open_pr: true,
-                auto_merge_pr: true,
+                auto_merge_pr: self.auto_merge_pr,
             },
             TeamType::Default => self.clone(),
         }
@@ -1050,10 +1053,8 @@ impl Config {
         file.read_to_string(&mut text)?;
         let value: toml::Value = toml::from_str(&text).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         let git = value.get("git").and_then(toml::Value::as_table).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "settings are missing the git policy"))?;
-        for name in ["auto_commit", "auto_push", "auto_open_pr", "auto_merge_pr"] {
-            if git.get(name).and_then(toml::Value::as_bool).is_none() {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("settings have an incomplete git policy: {name}")));
-            }
+        if git.get("auto_merge_pr").and_then(toml::Value::as_bool).is_none() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "settings have an incomplete git policy: auto_merge_pr"));
         }
         toml::from_str(&text).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
     }
@@ -1119,7 +1120,13 @@ impl Config {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let mut settings = self.clone();
+        if crate::registry::independent_only(&crate::paths::data_dir())? {
+            settings.git.auto_commit = false;
+            settings.git.auto_push = false;
+            settings.git.auto_open_pr = false;
+        }
+        let text = toml::to_string_pretty(&settings).map_err(std::io::Error::other)?;
         let temp = path.with_extension(format!("tmp-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         let result = (|| {
             let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
@@ -1218,7 +1225,7 @@ mod tests {
         assert!(coordinator.reset_window < coordinator.compact_window);
         assert!(warnings.is_empty());
         assert_eq!(team.resolve("coder", &none).0.reset_window, None);
-        assert_eq!(team.resolve(crate::team::SPEC_BUILDER, &none).0.reset_window, Some(300_000));
+        assert_eq!(team.resolve(crate::team::SPEC_BUILDER, &none).0.reset_window, None);
 
         let off: Config = toml::from_str("[team.skills.coordinator]\nreset_window = 0\n").unwrap();
         assert_eq!(off.team.resolve(COORDINATOR, &none).0.reset_window, None);
@@ -1253,7 +1260,7 @@ mod tests {
         assert_eq!(settings.harness, Harness::Codex);
         assert_eq!(settings.reset_window, None);
         assert!(warnings.iter().all(|warning| !warning.contains("reset_window")));
-        assert_eq!(user.team.resolve(crate::team::SPEC_BUILDER, &project.team).0.reset_window, Some(300_000));
+        assert_eq!(user.team.resolve(crate::team::SPEC_BUILDER, &project.team).0.reset_window, None);
     }
 
     #[test]
@@ -1848,7 +1855,7 @@ mod tests {
     }
 
     #[test]
-    fn git_for_team_turns_every_step_on_for_an_independent_team_only() {
+    fn independent_git_automates_pr_creation_and_preserves_merge_preference() {
         let user = Git { branch_pattern: "feat/{key}".into(), auto_push: true, ..Git::default() };
         assert_eq!(user.for_team(TeamType::Default), user);
         assert_eq!(
@@ -1858,9 +1865,28 @@ mod tests {
                 branch_pattern: "feat/{key}".into(),
                 auto_push: true,
                 auto_open_pr: true,
-                auto_merge_pr: true,
+                auto_merge_pr: false,
             }
         );
+        let user = Git { auto_merge_pr: true, ..user };
+        assert!(user.for_team(TeamType::Independent).auto_merge_pr);
+    }
+
+    #[test]
+    fn checked_settings_accept_a_policy_with_only_the_merge_switch() {
+        let root = TempDir::new();
+        let path = root.0.join("config.toml");
+        for enabled in [true, false] {
+            std::fs::write(&path, format!("[git]\nauto_merge_pr = {enabled}\n")).unwrap();
+            let settings = Config::try_load_from(&path).unwrap();
+            assert_eq!(settings.git.auto_merge_pr, enabled);
+            let saved = toml::to_string(&settings).unwrap();
+            for obsolete in ["auto_commit", "auto_push", "auto_open_pr"] {
+                assert!(!saved.contains(obsolete));
+            }
+        }
+        std::fs::write(&path, "[git]\nauto_commit = true\n").unwrap();
+        assert!(Config::try_load_from(&path).is_err());
     }
 
     #[test]

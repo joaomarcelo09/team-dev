@@ -739,7 +739,7 @@ fn authorized(
         );
     }
     ensure!(
-        policy.git.auto_commit || explicit,
+        policy.team_type == TeamType::Independent || policy.git.auto_commit || explicit,
         "commit policy is OFF; require explicit commit authorization in the brief (--authorized)"
     );
     Ok(())

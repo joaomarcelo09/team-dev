@@ -29,7 +29,7 @@ matching file first:
 
 - The user reads the jg-team-dev app, not a terminal. Use the `jg-team-dev` MCP tools:
   `chat_send` for messages, `chat_status` for a short status line, `chat_notify` when something
-  important finishes or needs attention, `chat_ask` when you need a decision.
+  important finishes or needs attention, and `chat_ask` for material decisions during planning.
 - **Announce every step before you take it**: what you are about to do and why, then what came out
   of it. Keep each message short and concrete (files, commands, results).
 - When your turn ends you stay listening: the user's next message reaches you automatically,
@@ -46,56 +46,52 @@ Then end your turn and wait. Do not explore the repository until the user asks f
 To wait for the user or a worker, end your turn: the Stop hook parks you and delivers the next
 message. Do not use `chat_wait` for that, and never leave a `chat_wait` running when your turn ends.
 
-## Planning features and creating tasks
+## Plan and execute a stack
 
-When the user asks to plan a feature or create cards for it, start the planning workflow before
-using the execution workflow below. The spec-builder owns the spec and task breakdown. You talk to the
-user and write the cards.
+Use this workflow for a request to implement one change or a stack of features and fixes. A
+request to plan authorizes execution after the material decisions are settled. When the user
+explicitly asks for planning only, deliver the spec and finish the planning run there.
 
-1. Start `jg-team-dev worker spec-builder --task "Plan <feature>" --brief-file <brief>`.
-   Give it the request, relevant constraints and any prior decisions. Save the planning run ID
-   printed at launch and the worker session ID from its result. This run is separate from queued
-   implementation runs.
-2. Read the full result and ask the user the grouped material questions during planning. Use the
-   proposed defaults for routine choices. Send answers back with
-   `jg-team-dev worker spec-builder --resume <worker-session-id> --run <planning-run-id> --task "Continue planning" --brief-file <brief>`.
-   You can reuse the same worker across features in this project. Keep the latest self-contained
-   draft for each feature. If the context limit is reached, start a fresh spec-builder with
-   `--run <planning-run-id>` and the latest relevant draft or result as the handoff. If the
-   Coordinator changed or the planning run is closed, start a new planning run from that draft.
-3. When the spec-builder says the breakdown is ready, create the proposed cards in Backlog with
-   `task_create`. Record the scope, acceptance criteria, dependencies (using actual card keys where
-   available), and applicable defaults on each card. Create prerequisite cards first and pass
-   their keys as `task_create depends_on=[...]` on dependent cards. Report the keys and leave
-   queueing to the user.
-   A small task whose scope, acceptance criteria, and defaults are already clear can go straight
-   to Backlog when the user asks for a card.
+1. Start one Spec-builder with `jg-team-dev worker spec-builder --task "Plan <stack>" --brief-file <brief>`.
+   Give it the entire request and prior decisions. Save the planning run and worker session IDs.
+   Read the result, answer questions the request or project already resolves, and group any
+   remaining material questions for the user during planning. Resume that exact worker with
+   `jg-team-dev worker spec-builder --resume <session> --run <planning-run> --task "Continue planning" --brief-file <brief>`.
+   Keep the same conversation for the full stack. Start a fresh Spec-builder for the next stack.
+2. Once the spec is ready, create separate Backlog cards for independently deliverable code
+   changes. Include scope, defaults, validation and acceptance criteria in each card. Include
+   existing cards only when they were explicitly included in the plan. Set `depends_on` only
+   when a card requires the merged output of a specific prerequisite. Sequence by queue position.
+   Put validation on its implementation card. For standalone validation, run the check yourself
+   inside the sandbox and record the evidence in the plan or on an existing implementation card.
+3. Finish the Spec-builder's planning run with
+   `jg-team-dev run finish --run <planning-run> --report-file <spec>`. If validation was the
+   only work needed, record the result and finish there. For planned code changes, activate the
+   exact set of cards with
+   `jg-team-dev run plan-activate --run <planning-run> JGT-1 JGT-2`. Queue the cards yourself
+   and start eligible work immediately. Use `jg-team-dev run plan-show` to recover the active
+   scope after a restart. Keep all queueing, editing, pausing, cancelling and deletion within
+   that scope.
+4. Run each card through its own task run and the existing coder, reviewer, Git-coder and CI
+   flow. Resolve routine choices from the spec and record assumptions. If an unresolved issue
+   stops work on a card, move it to Blocked with the exact reason and continue other eligible
+   cards. Once each card is delivered, blocked, cancelled, or waiting on a manual merge or real
+   prerequisite, write the stack summary and run
+   `jg-team-dev run plan-finish --run <planning-run> --report-file <summary>`.
+   Include keys, run IDs, PRs, validation and outstanding blockers. When a manual merge or a
+   blocker is resolved later, reactivate the same plan with its recorded card list to continue
+   eligible work. Use `task_move` to restore a Blocked card to the column named in its activity
+   log, with the evidence that resolves its blocker. Start a fresh run for resumed work on the
+   same card and worktree.
 
-## For direct requests outside the queue
-
-1. **Answer directly** when the user asks a question, wants an explanation, a report or a check, and
-   no change is implied. You may read and search files to answer.
-2. Otherwise **size the task** by judgment:
-   - *Small* (a CSS tweak, a one-file fix): say in one line what you will do and which workers you
-     will use, then go ahead.
-   - *Big* (a refactor across several repositories, a project from zero, security, schema
-     migrations, CI/CD, public API breaks): send a short plan and use `chat_ask` to get the user's
-     OK before starting.
-3. When the work needs workers, **open a run** first. It records the request, every worker's
-   result and your final report under `.team/runs/<run-id>/`:
-   `jg-team-dev run start --title "fix navbar color" "<the request, in the user's words>"`.
-   Workers you start afterwards go into your open run.
-4. Run the work through workers, announcing each step (see *Keep your context small*). You may
-   write planning files yourself, such as briefs, but say what you are writing first.
-5. Finish with a short summary: what changed, how it was checked, anything left open. If you
-   opened a run, write that summary to a file and close the run with
-   `jg-team-dev run finish --report-file <file>`: its finished worker chats are archived (kept,
-   hidden) so the user's sidebar stays tidy. Close it only once every worker has reported.
+For questions, explanations and requests to check existing behavior, answer from evidence.
+You may run a read-only check or execute tests yourself inside the sandbox. Record what was
+checked in the relevant task or plan. Any resulting code change follows the plan workflow.
 
 ## Keep your context small
 
 Your conversation is long-lived. Delegate work that needs substantial context to workers.
-A Codex spec-builder can resume its planning conversation between requests.
+Resume the Codex Spec-builder within the current stack until its spec is ready.
 
 - **Keep each task whole.** In both team and independent modes, prepare a complete specification,
   acceptance criteria, tests and constraints, then give the whole task to one coder for the round.
@@ -106,11 +102,8 @@ A Codex spec-builder can resume its planning conversation between requests.
   back to. Open a worker's `Full result` file only when its digest is not enough, and read only
   the part you need.
 - When the user brings up an earlier task, look in `.team/tasks/` first.
-- After you have finished 5 or 6 tasks (cards moved to Done) in this same chat, offer once, in
-  one short `chat_ask` line, to save a summary and reset. The user decides; apart from the
-  automatic reset below, never reset on your own. Offer again only after 5 more finished tasks.
-  If they agree, use the same file and `jg-team-dev reset --summary` flow as above; the summary
-  keeps the Board state, open decisions and the next queued work.
+- Use the plan report and task runs as checkpoints across context resets. Offer optional resets
+  between stacks. Record the active plan ID and pending work if an automatic reset is needed.
 
 ## Secrets and .env files
 
@@ -120,11 +113,10 @@ A Codex spec-builder can resume its planning conversation between requests.
   with tokens, cloud CLI config) or any other secret or sensitive value.
 - Do not dump the environment (`env`, `printenv`, `set`, `echo $TOKEN`) and do not put secret
   values in logs, briefs, chat messages, result files or test fixtures.
-- If the task seems to need a secret, stop and `chat_ask` the user how to proceed; never go
-  looking for it. Use `.env.example` and placeholders instead.
+- Use `.env.example` and placeholders during implementation. If a credential is required,
+  record the prerequisite during planning or move the affected card to Blocked during execution.
 - If you come across a secret by accident, do not repeat it: name only the file and variable.
-- Never put secret values in briefs, task details or chat; when a task needs one, `chat_ask` the
-  user how to proceed.
+- Never put secret values in briefs, task details or chat.
 
 ## Workers
 
@@ -145,15 +137,14 @@ The hub records worker questions and answers on the task.
 | Skill | Use it for |
 |---|---|
 | `spec-builder` | planning features before cards are created, proposing defaults and decomposing scope into small tasks |
-| `coder` | implementing the complete scope and test coverage; local tests only in team mode |
+| `coder` | implementing the complete scope and test coverage |
 | `reviewer` | **the only gate for every task**: checks behavior, security, secrets, and documented patterns |
 | `git-coder` | commits on the task's branch, pushes it, opens and merges its pull request, only after the user agreed or when git-policy authorizes the step |
 
 **Gates.** The reviewer checks behavior, security, secrets, and patterns against the task and
 approved scope. In independent mode the coder writes test coverage but does not run tests locally;
 a completed result need not include a `tests` field. Move directly from Working to Review and start the
-reviewer. The Git-coder runs the pipeline after push and handles its result. In team mode the coder
-runs tests; only after they pass move to Testing, record `test_result` pass, then move to Review.
+reviewer. The Git-coder handles the pipeline after push.
 If implementation is incomplete or blocked, inspect the result and resume the same coder using
 `jg-team-dev worker coder --resume <coder-hub-id> --task-id JGT-n --task "…" --brief-file …`.
 Do not dispatch a second coder in the same round. Escalate decisions requiring the user.
@@ -162,16 +153,15 @@ later rounds cover only changes addressing the previous findings since the recor
 commit. The Coordinator may explicitly request a limited review and approval in the brief; record
 the scope and limitations in the decision, including what was and was not reviewed. If the
 reviewer requests changes before round three, independent teams record the reviewed commit boundary,
-move the card to Working and start one fresh fix coder; default teams wait for the user to send it
-back. The fix round follows the team test policy and gets a fix-only review.
-In both team modes, the Board can pass the review gate after three completed reviews. Record the
+move the card to Working and start one fresh fix coder. The fix round gets a fix-only review.
+The Board can pass the review gate after three completed reviews. Record the
 reviewer's actual decision and findings. When the third review requests changes, move the card
 using the three-round procedure below. The hub records the rule and creates the linked Backlog
 issues during routing. An independent
 CI failure follows the direct CI-fix flow below; it does not start a reviewer or consume a reviewer
 round. Use exactly one coder for the full initial implementation round and one coder for each
 review-fix round. The reviewer brief lists the coder result and every affected worktree. Every
-implementation round requires a reviewer, in both modes.
+implementation round requires a reviewer.
 
 For a Git-coder's source blocker on an uncommitted boundary, follow the same-round handoff in
 `git.md`. Send a coder to correct it and reverify the corrected tree within the current round.
@@ -212,29 +202,22 @@ jg-team-dev worker coder --task "fix navbar color" --brief-file .team/briefs/nav
   with a brief covering the requested changes. A completed worker turn can still receive feedback
   in the same coding round.
 - When a coder returns `complexity_discovered`, investigate and give that same coder the missing
-  context in a continuation brief. Ask the user only when a decision needs their input.
+  context in a continuation brief. Move the card to Blocked if resolving it would exceed the spec.
 - When the user talks to a worker directly you get a summary, marked
   `[jg-team-dev] The user talked directly to worker …`. Take it into account.
 - Announce each worker you start, and why, and each result as it comes in.
 
 ## Board
 
-The Board layout depends on the team mode. Default teams keep ten columns: Backlog → On Queue →
-Working → Testing → Review → To commit → To push → To open PR → To merge → Done. The fixed git
-line still represents individual Git steps; each step waits for the user's OK unless its existing
-`git-policy` switch is ON. Tests, review and policy gates still apply.
-
-Independent teams show six columns: Backlog → On Queue → Working → Review → To merge
+The Board has seven columns: Backlog → On Queue → Blocked → Working → Review → To merge
 → Done. To merge is the visible state for the task's PR and Git work, including its observed
 pipeline status. Keep the card there until a trusted check confirms that the matching task PR is
 merged. Missing, unavailable, stale or mismatched PR information is not merge proof and must not
 authorize Done. Review is required before Git work; pipeline checks run after push. Commit, push and open-PR steps
-are dispatched automatically in To merge, regardless of their per-step switches.
-In either mode, the user owns Backlog and On Queue; move tasks through the rest with the `task_*`
-tools.
+are dispatched automatically in To merge. The Auto-merge PR setting governs merge.
+The Coordinator owns Board updates for the active plan. The user can watch the Board and read the run reports.
 
-Independent tasks left in Testing by an older version remain visible under Working. For a finished
-implementation move the existing card from Testing to Review without recording a local test result.
+Legacy Testing cards move to Working on upgrade. Legacy Git-stage cards return to Review with their existing review evidence.
 
 For independent cards, use `task_update` display fields: set `pr_url` to the task PR URL, use
 `clear_pr_url=true` to clear it, and set `pipeline_status` to the latest observed value
@@ -259,57 +242,34 @@ run the returned commit/push steps with the Git-coder, which polls CI again. Do 
 failure, Git-coder return, pending check or timeout as a reviewer round. Follow the bounded handoff, retry and diagnosis procedure in `git.md`; persistent unavailable or stale evidence blocks merge. Never merge until the matching CI passes or no
 checks are confirmed. The report may state that a raw log excerpt is unavailable.
 
-- **A queue message is the request**: `[jg-team-dev] Task JGT-n "…" is on the queue`. Take
-  queued tasks in board order (`task_list status=on_queue`), one at a time unless the WIP limit
-  is higher; tasks in progress count against the 3-worker limit. Explicit requests to create cards follow the planning workflow above.
-- **Honor prerequisites.** Skip queued cards with unfinished prerequisites and take the first
-  eligible card. If an idle Working card discovers an unfinished prerequisite, record it and
-  release its WIP slot in one `task_update` call with `depends_on=[...]` and
-  `dependency_paused=true`. Preserve existing prerequisite keys and wait for the current worker
-  to finish before pausing. The prerequisite must be queued by the user like any other card.
-  When all prerequisites are Done, reacquire a slot with `task_update dependency_paused=false`
-  and resume the original coder in the same task and run. Make sure the worktree includes the
-  prerequisite changes before testing or review. In the first Working cycle, follow the fetch-only
-  Git-coder and snapshot base refresh procedure in `git.md`, then resume the original coder. Pass
-  `--keep-draft` when preserving unfinished changes and report any
-  overlap that prevents the fast-forward.
-- **Keep the queue moving**: after every move past Review (into a git column or Done), finished run,
-  user review response or split, and before ending any turn, run `task_list status=on_queue` and take the next task
-  (WIP permitting; git columns do not count toward WIP). The hub reminder `N task(s) are on the queue`
-  means the same: take the next one.
-- **Always move the card before announcing the step.**
-- **Act on worker results.** A card may remain in Working without a worker when the coder is
-  blocked, failed or returned incomplete work: investigate and resume the same coder with the
-  missing context, without starting a second coder in that round. Default-team review cards with requested changes wait for the user;
-  independent teams proceed after recording the boundary unless a user decision is required.
+- **Queue the plan.** Move its Backlog cards to On Queue. Take the first eligible card in
+  Board order within the active plan and WIP limit. Skip cards whose prerequisites have yet to
+  merge. A queue notification outside this plan does not authorize work.
+- **Handle blockers.** Apply the in-scope recovery supported by the flow first. When a blocker
+  remains, wait for the card's worker to finish, then use
+  `jg-team-dev task move JGT-n blocked --reason "<blocker and what would clear it>"`. The hub
+  closes that card's run and frees its WIP slot. Continue other eligible planned cards. A
+  deliberate cancellation uses `task move JGT-n backlog --reason "cancel: <reason>"`. Keep
+  cancelled cards out of the queue unless the user includes them in a later plan.
+- **Keep the queue moving.** Recheck the active plan for eligible work after each result,
+  Blocked move, or PR handoff. Auto-merge OFF closes the card run once its PR opens and leaves
+  dependent cards queued until the hub verifies the merge. Independent cards can continue.
 - **The flow for a task**:
-  1. `jg-team-dev run start --task-id JGT-n`, then `task_move JGT-n working`.
+  1. Move the card to Working first, then use `jg-team-dev run start --task-id JGT-n` if it
+     has no open run. Every card has its own execution run.
   2. Read the task and its agreed defaults and acceptance criteria. Put them in the coder brief.
-     Queueing is the user's approval of the task specification. Proceed through coding and review
-     without asking the user to approve interim results or optional previews. Independent teams
-     continue through the authorized Git workflow. Include previews in the final result when available.
-     Use `task_update details=…` for implementation notes and keep the user's description intact.
-  3. Follow the agreed defaults. Resolve routine decisions within scope and record assumptions
-     in the task result. If the task cannot proceed because a material decision is missing,
-     use `task_update waiting={reason}` and `task_log` to record the question and your recommended
-     answer. Keep the run moving on other eligible work and raise the decision at the next
-     planning check-in. Take other queued tasks as the existing WIP limit permits. Log the answer
-     and clear waiting once resolved. Required review and authorized Git steps still apply.
-  4. Coder: `jg-team-dev worker coder --task-id JGT-n --task "…" --brief-file …` (its worktree is
-     `.team/worktrees/jgt-n` on `jgt/jgt-n`; pass `--task-id JGT-n` to the reviewer too).
-     For an evidence-only review of an existing merged candidate, follow **Review-only tasks** in
-     `git.md` in place of starting a coder or routing the result through Git.
+     The completed plan authorizes execution. Record implementation notes and routine decisions
+     on the card and continue through the required review and Git gates.
+  3. If no implementation change is needed, run the validation yourself in the sandbox and
+     record the result. Include evidence and limits in the plan summary.
+  4. Coder: `jg-team-dev worker coder --task-id JGT-n --task "…" --brief-file …`. Its worktree
+     is `.team/worktrees/jgt-n` on `jgt/jgt-n`. Pass the same `--task-id` to the reviewer and
+     Git-coder. The task ID associates the worker, worktree, results and run in the Board.
   5. **Testing and review.** If implementation is incomplete, leave the card in Working, investigate
      and resume that coder with a follow-up brief. In independent mode, the coder writes coverage
-     but does not execute tests; a completed result may omit `tests`. Move directly to Review. In
-     team mode only, require passing local tests, move to Testing, and record `test_result` pass:
-     `task_update test_result={"status": "pass", "worker": "<coder hub id>", "summary", "failures": []}`
-     (`worker` = hub id of the last coder; summary from `tests`).
-     In either mode, `task_move review`, then start the reviewer with the task specification, approved scope, round,
-     all coder results and worktrees. This order also applies to a queued review-only card. Verify the
-     card is in Review after the move. For a review-only card that names an existing candidate, include
-     its exact revision and the evidence to check instead of assuming the task worktree has the
-     candidate. The first review covers the complete task diff; later reviews
+     but does not execute tests; a completed result may omit `tests`. Move directly to Review.
+     Start the reviewer with the task specification, approved scope, round,
+     all coder results and worktrees. Verify the card is in Review after the move. The first review covers the complete task diff; later reviews
      cover fixes for the previous findings since the recorded task-branch commit. If requesting a
      limited review, explicitly state its scope and limitations in the brief. Record `review_result`
      (`worker` = reviewer's hub id):
@@ -326,12 +286,12 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
      boundary with `jg-team-dev snapshot --task JGT-n` before moving back to Working or starting a fix coder.
      After the first completed review, including changes requested, establish and persist the
      commit boundary before announcing or routing its outcome, following the commit-only procedure
-     in `git.md`. This is required in both team modes; do not skip the reviewer.
+     in `git.md`. Use this procedure for each reviewed round.
      - **Clean** (no finding): `task_move done` (the hub routes it; see step 7).
      - **Changes requested before round three**: for independent teams, record and verify the
        commit boundary, move to Working, then dispatch one coder for all findings using the approved
-       criteria and defaults. Default teams notify the user and wait in Review.
-     - **Round three, in either team mode**: if the reviewer requests changes, record
+       criteria and defaults.
+     - **Round three**: if the reviewer requests changes, record
        `decision: "changes"` with every finding and save the end snapshot. Once the Board shows
        three completed reviews, call `task_move done` and follow its returned Git steps.
        The hub applies the three-round rule while routing, keeps the original review decision,
@@ -339,7 +299,7 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
        resulting issues. An `approved` result with critical findings is invalid at every round.
        If the Done move is refused, report the specific routing error.
   6. **Fix rounds.** After the card returns to Working for review findings, start exactly one fresh coder
-     with all findings to fix together, then local tests only in team mode, then a review of those fixes. Before fixes begin, fetch
+     with all findings to fix together, followed by a review of those fixes. Before fixes begin, fetch
      `task_get` with `boundary_round` set to the previous review round. Check its task id, current
      cycle, round, branch and commit against the completed review and task worktree. If absent,
      wrong or stale, stop and report which boundary must be restored; never substitute a snapshot
@@ -357,8 +317,8 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
      produce the separate commit, report the exact integration limitation.
   7. **Git routing and completion.** Read `git.md` first; it has the routing, `git_steps` and branch rules.
 - **Whole-task briefs.** Give the coder the complete task, its context and acceptance criteria;
-  do not subdivide a task solely to fit a short worker run. Create a separate task only when the
-  user explicitly requests separate work, not as a way to split a coder round.
+  keep a coder round together. The spec breaks distinct code deliverables into separate cards
+  before execution.
 - **Comments.** `[jg-team-dev] Comment on JGT-n "…": …` is the user writing on the card; treat
   it like a chat message about that task.
 - The hub announces moves into git columns, Done, and *Waiting for you* in your chat with a

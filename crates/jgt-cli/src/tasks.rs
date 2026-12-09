@@ -137,7 +137,7 @@ pub enum TaskCommand {
     },
     /// Comment on a task.
     Comment { task: String, text: Vec<String> },
-    /// Delete a task (the user only; its key is never reused).
+    /// Delete a task. A Coordinator can delete a card in its active plan.
     Delete { task: String },
     /// Show a task's activity log.
     Log { task: String },

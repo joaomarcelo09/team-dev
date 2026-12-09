@@ -14,7 +14,7 @@ use jgt_core::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{path::Path, sync::Mutex};
 
-pub(crate) const SCHEMA_VERSION: i64 = 36;
+pub(crate) const SCHEMA_VERSION: i64 = 37;
 pub(crate) const LEGACY_COORDINATOR_HANDOFF: &str = "handed off to workspace scheduler";
 
 const PIPELINE_ROUNDS_SCHEMA: &str = r#"
@@ -62,6 +62,24 @@ CREATE TABLE IF NOT EXISTS task_completed_reviews (
     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     round INTEGER NOT NULL,
     PRIMARY KEY (task_id, round)
+);
+"#;
+
+const EXECUTION_PLANS_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS execution_plans (
+    workspace TEXT NOT NULL,
+    run TEXT NOT NULL,
+    summary TEXT,
+    PRIMARY KEY (workspace, run)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS active_execution_plan
+    ON execution_plans(workspace) WHERE summary IS NULL;
+CREATE TABLE IF NOT EXISTS execution_plan_tasks (
+    workspace TEXT NOT NULL,
+    run TEXT NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    PRIMARY KEY (workspace, run, task_id),
+    FOREIGN KEY (workspace, run) REFERENCES execution_plans(workspace, run) ON DELETE CASCADE
 );
 "#;
 
@@ -288,6 +306,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (34, conversations::ACTIVE_INITIAL_TURNS),
     (35, conversations::PENDING_QUESTION_TRIGGER),
     (36, launches::WORKER_ORIGIN_SCHEMA),
+    (37, EXECUTION_PLANS_SCHEMA),
 ];
 
 /// Columns selected for a `Session`, including the computed counters.
@@ -558,6 +577,7 @@ impl Db {
             conn.execute_batch(conversations::ACTIVE_INITIAL_TURNS)?;
             conn.execute_batch(launches::WORKER_ORIGIN_SCHEMA)?;
             conn.execute_batch(conversations::PENDING_QUESTION_TRIGGER)?;
+            conn.execute_batch(EXECUTION_PLANS_SCHEMA)?;
             ensure_task_display_metadata(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         } else if version < SCHEMA_VERSION {
@@ -981,6 +1001,51 @@ impl Db {
                 "UPDATE sessions SET status = 'idle', updated_at = ?1 WHERE status = 'listening'",
                 params![now],
             )
+        })
+    }
+
+    pub(crate) fn migrate_independent_workflow(&self) -> Result<()> {
+        self.board(|board| {
+            let now = now_ms();
+            let workers = {
+                let mut stmt = board.c.prepare("SELECT id, external_id FROM sessions
+                    WHERE sandbox_project IS NULL AND role IS NOT NULL AND role != ''
+                    AND role != 'coordinator' AND status != 'ended'")?;
+                stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (session, external_id) in workers {
+                let tasks = {
+                    let mut stmt = board.c.prepare("SELECT DISTINCT started.task_id FROM task_events started
+                        WHERE started.kind = 'worker_started' AND json_extract(started.meta, '$.worker') = ?1
+                        AND NOT EXISTS (SELECT 1 FROM task_events finished WHERE finished.task_id = started.task_id
+                            AND finished.kind = 'worker_finished' AND finished.id > started.id
+                            AND json_extract(finished.meta, '$.worker') = ?1)")?;
+                    stmt.query_map([&external_id], |row| row.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                for task in tasks {
+                    board.insert_event(&task, jgt_core::TaskEventKind::WorkerFinished,
+                        &jgt_core::Actor::Hub, "Unsandboxed Git or agent session retired during upgrade",
+                        &serde_json::json!({"worker": external_id, "session": session}))?;
+                }
+            }
+            board.c.execute("UPDATE sessions SET status = 'ended', ended_reason = 'Independent-only upgrade', updated_at = ?1
+                WHERE sandbox_project IS NULL AND role IS NOT NULL AND role != '' AND status != 'ended'", [now])?;
+            let tasks = {
+                let mut stmt = board.c.prepare("SELECT id, workspace, status FROM tasks WHERE archived = 0
+                    AND status IN ('testing', 'to_commit', 'to_push', 'to_open_pr')
+                    ORDER BY workspace, position, number")?;
+                    stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, parse::<TaskStatus>(2, row.get(2)?)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (id, workspace, from) in tasks {
+                let to = if from == TaskStatus::Testing { TaskStatus::Working } else { TaskStatus::Review };
+                board.place(&id, &workspace, to, None)?;
+                board.insert_event(&id, jgt_core::TaskEventKind::Moved, &jgt_core::Actor::Hub,
+                    "Migrated to the Independent workflow", &serde_json::json!({"from": from, "to": to}))?;
+            }
+            Ok::<_, anyhow::Error>(())
         })
     }
 

@@ -37,8 +37,7 @@ async fn main() -> Result<()> {
         std::fs::remove_file(&socket)?;
     }
 
-    // The second listener for sandboxed processes. Its requests must carry a launch token; the
-    // host/default socket above stays open to untagged default-team clients.
+    // The second listener authenticates sandboxed processes. The host socket serves the UI and CLI.
     let sandbox_socket = paths::sandbox_socket_path(&paths::data_dir());
     if let Some(dir) = sandbox_socket.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -60,11 +59,14 @@ async fn main() -> Result<()> {
     let new_install = !db_path.exists() && !jgt_core::registry::file(&paths::data_dir()).exists();
     jgt_core::registry::prepare_new_install(&paths::data_dir(), &db_path)
         .context("checking host team registry initialization")?;
+    jgt_core::registry::enable_independent_only(&paths::data_dir())
+        .context("migrating team workspaces to Independent mode")?;
     if new_install && !paths::config_path().exists() {
         Config::try_create_default_if_missing(&paths::config_path()).context("initializing new host settings")?;
     }
     let db = db::Db::open(&db_path).with_context(|| format!("opening {}", db_path.display()))?;
     db.interrupt_claimed_turns()?;
+    db.migrate_independent_workflow()?;
     // Waiters from a previous run are gone; their hooks re-park when they reconnect.
     let reset = db.reset_listening()?;
     if reset > 0 {

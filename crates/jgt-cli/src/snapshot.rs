@@ -1600,8 +1600,7 @@ mod tests {
         let normalized = guide.split_whitespace().collect::<Vec<_>>().join(" ");
         for requirement in [
             "jg-team-dev task pipeline JGT-n --wait",
-            "after opening or updating the PR",
-            "again immediately before merge",
+            "Immediately before an authorized merge, repeat the gate",
             "accept only `passed` or `no_checks` for merge",
             "return the `checks`, `head` and the generated `report_path`",
             "For `pending` or `timeout`, stop and report waiting",

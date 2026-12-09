@@ -12,8 +12,8 @@
 use crate::worktree;
 use anyhow::{Context, Result, bail};
 use jgt_core::{
-    Harness, HubClient, Session, Task,
-    api::{ActorRequest, PatchSessionRequest, PatchTaskRequest},
+    Harness, HubClient, Session, Task, TaskStatus,
+    api::{ActorRequest, ExecutionPlan, ExecutionPlanAction, ExecutionPlanRequest, PatchSessionRequest, PatchTaskRequest},
     client::encode_query,
     confined, now_ms,
 };
@@ -45,6 +45,26 @@ pub enum RunCommand {
         parent: Option<String>,
         /// The request, in the user's words.
         request: Vec<String>,
+    },
+    /// Start the execution phase of a finished planning run with the specified card keys.
+    PlanActivate {
+        #[arg(long)]
+        run: String,
+        #[arg(required = true, num_args = 1..)]
+        tasks: Vec<String>,
+    },
+    /// Show the active plan and its card states.
+    PlanShow {
+        /// Optional run ID of a previous plan.
+        #[arg(long)]
+        run: Option<String>,
+    },
+    /// Close the execution phase of a plan and save its summary.
+    PlanFinish {
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        report_file: PathBuf,
     },
     /// Close a run with its final report; its finished worker chats are archived.
     Finish {
@@ -282,6 +302,10 @@ pub fn create_planning(project: &Path, title: &str, request: &str, coordinator: 
     create_run(project, title, request, coordinator, true)
 }
 
+pub(crate) fn create_for_task(project: &Path, task: &Task, coordinator: &str) -> Result<Run> {
+    create(project, &task_run_title(&task.key, &task.title), &task_request(task), coordinator)
+}
+
 fn create_run(project: &Path, title: &str, request: &str, coordinator: &str, planning: bool) -> Result<Run> {
     if let Some(root) = worktree::repo_root(project) {
         worktree::exclude_team_dir(&root)?;
@@ -393,6 +417,46 @@ pub async fn archive_finished_workers(client: &HubClient, run: &Run) -> usize {
     n
 }
 
+fn finish_in(files: Files<'_>, run: &Run, report: &str) -> Result<()> {
+    let costs = match run.harness_costs() {
+        h if h.is_empty() => String::new(),
+        h => format!("\n\nCost per harness: {h}.\n"),
+    };
+    files.write(&run.dir.join("final-report.md"), format!("{}\n{costs}", report.trim()).as_bytes(), confined::WriteMode::Replace)?;
+    append_in(files, &run.dir, json!({"event": "run_finished", "cost_usd": run.cost_usd, "cost_by_harness": run.cost_by_harness}))
+}
+
+pub(crate) async fn finish_manual_merge_handoff(
+    client: &HubClient, files: Files<'_>, run_dir: &Path, task_id: &str, reported_pr: &str,
+) -> Result<bool> {
+    let config = jgt_core::config::Config::try_load_from(&jgt_core::paths::config_path())?;
+    if config.git.auto_merge_pr {
+        return Ok(false);
+    }
+    let task: Task = client.get(&format!("/v1/tasks/{task_id}")).await?;
+    let Some(run) = finish_manual_merge_run(files, run_dir, &task, reported_pr)? else {
+        return Ok(false);
+    };
+    archive_finished_workers(client, &run).await;
+    Ok(true)
+}
+
+fn finish_manual_merge_run(files: Files<'_>, run_dir: &Path, task: &Task, reported_pr: &str) -> Result<Option<Run>> {
+    if task.status != TaskStatus::ToMerge || task.archived || task.current_worker.is_some()
+        || task.pr_url.as_deref() != Some(reported_pr)
+        || !reported_pr.starts_with("https://") || reported_pr.contains(char::is_control)
+        || !task.run_id.as_ref().is_some_and(|id| runs_root(Path::new(&task.workspace)).join(id) == run_dir)
+    {
+        return Ok(None);
+    }
+    let Some(run) = load_in(files, run_dir) else { return Ok(None); };
+    if run.finished || run.planning || run.workers_done != run.workers.len() {
+        return Ok(None);
+    }
+    finish_in(files, &run, &format!("# {} · {}\n\nOpened {reported_pr} for manual merge. The card remains in To merge. Required checks apply before merging.", task.key, task.title))?;
+    Ok(Some(run))
+}
+
 /// Text from a file, else the words given, else stdin.
 pub(crate) fn read_text(file: Option<&Path>, words: &[String], what: &str) -> Result<String> {
     let text = if let Some(file) = file {
@@ -425,6 +489,13 @@ pub async fn command(cmd: RunCommand) -> Result<()> {
                 }
                 None => None,
             };
+            if let Some(id) = task.as_ref().and_then(|task| task.run_id.as_deref())
+                && let Ok(run) = open(&project, id)
+                && !run.finished
+            {
+                println!("Run {} is already open in {}.", run.id, run.dir.display());
+                return Ok(());
+            }
             let (title, request) = match &task {
                 Some(t) => {
                     let request = if request_file.is_some() || !request.is_empty() {
@@ -464,12 +535,10 @@ pub async fn command(cmd: RunCommand) -> Result<()> {
             if run.finished {
                 bail!("run {} is already finished", run.id);
             }
-            let costs = match run.harness_costs() {
-                h if h.is_empty() => String::new(),
-                h => format!("\n\nCost per harness: {h}.\n"),
-            };
-            std::fs::write(run.dir.join("final-report.md"), format!("{}\n{costs}", report.trim()))?;
-            append(&run.dir, json!({"event": "run_finished", "cost_usd": run.cost_usd, "cost_by_harness": run.cost_by_harness}))?;
+            if run.planning && run.workers_done != run.workers.len() {
+                bail!("wait for the Spec-builder to finish before closing its planning run");
+            }
+            finish_in(Files::Direct, &run, &report)?;
             let archived = archive_finished_workers(&client, &run).await;
             let running = run.workers.len() - run.workers_done;
             let by_harness = match run.harness_costs() {
@@ -508,6 +577,39 @@ pub async fn command(cmd: RunCommand) -> Result<()> {
                     r.title
                 );
             }
+        }
+        RunCommand::PlanActivate { run, tasks } => execution_plan(ExecutionPlanAction::Activate { run, tasks }).await?,
+        RunCommand::PlanShow { run } => execution_plan(ExecutionPlanAction::Show { run }).await?,
+        RunCommand::PlanFinish { run, report_file } => {
+            let summary = read_text(Some(&report_file), &[], "plan summary")?;
+            execution_plan(ExecutionPlanAction::Finish { run, summary }).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn execution_plan(action: ExecutionPlanAction) -> Result<()> {
+    let board = crate::tasks::Board::new(None).await?;
+    let project = PathBuf::from(&board.workspace);
+    let write_report = matches!(action, ExecutionPlanAction::Finish { .. });
+    let req = ExecutionPlanRequest {
+        actor: board.actor,
+        workspace: board.workspace,
+        action,
+    };
+    let plan: ExecutionPlan = board.client.post("/v1/execution-plan", &req).await?;
+    println!("Plan {}", plan.run);
+    for task in plan.tasks {
+        let run = task.run_id.as_deref().unwrap_or("—");
+        println!("{}  {}  {}  {run}", task.key, task.status.label(), task.title);
+    }
+    if let Some(summary) = plan.summary {
+        if write_report {
+            let path = open(&project, &plan.run)?.dir.join("execution-report.md");
+            Files::Beneath(&project).write(&path, summary.as_bytes(), confined::WriteMode::Replace)?;
+            println!("Execution summary saved to {}", path.display());
+        } else {
+            println!("{summary}");
         }
     }
     Ok(())
@@ -555,6 +657,32 @@ mod tests {
         assert_ne!(first_path, second_path);
         assert!(std::fs::read_to_string(first_path).unwrap().contains("first attempt"));
         assert!(std::fs::read_to_string(second_path).unwrap().contains("second attempt"));
+    }
+
+    #[test]
+    fn manual_merge_closes_a_run_after_its_workers_finish() {
+        let dir = project("manual-merge");
+        let run = create(&dir, "Fix", "brief", "coord-1").unwrap();
+        let mut task = Task::new(dir.to_str().unwrap(), 1, "Fix", TaskStatus::ToMerge);
+        let pr = "https://github.com/example/project/pull/1";
+        task.run_id = Some(run.id.clone());
+        task.pr_url = Some(pr.into());
+        let files = Files::Beneath(&dir);
+        let worker = "w-111111111";
+        worker_started(&run.dir, worker, "git-coder", &task.key, &dir).unwrap();
+        assert!(finish_manual_merge_run(files, &run.dir, &task, pr).unwrap().is_none());
+        let result = Finished { skill: "git-coder", ..finished_coder(worker) };
+        worker_finished_in(files, &run.dir, &result).unwrap();
+
+        let different_pr = "https://github.com/example/project/pull/2";
+        assert!(finish_manual_merge_run(files, &run.dir, &task, different_pr).unwrap().is_none());
+        assert!(finish_manual_merge_run(files, &run.dir, &task, pr).unwrap().is_some());
+        assert!(load(&run.dir).unwrap().finished);
+        let report = std::fs::read_to_string(run.dir.join("final-report.md")).unwrap();
+        assert!(report.contains(pr));
+        assert!(report.contains("The card remains in To merge"));
+        assert!(finish_manual_merge_run(files, &run.dir, &task, pr).unwrap().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

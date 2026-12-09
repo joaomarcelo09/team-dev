@@ -24,6 +24,7 @@ use tokio::sync::{broadcast, watch};
 
 pub(crate) mod board;
 pub(crate) mod merge_verification;
+mod plans;
 
 use merge_verification::{CliMergeVerifier, HostRepositoryResolver, MergeVerifier};
 
@@ -602,6 +603,13 @@ impl Hub {
                     .ok_or_else(|| HubError::Forbidden("invalid sandbox launch".into()))
             })
             .transpose()?;
+        if launch.as_ref().is_none_or(|launch| launch.host)
+            && req.role.as_deref().is_some_and(|role| !role.is_empty())
+            && jgt_core::registry::independent_only(&self.data_dir)
+                .map_err(|_| HubError::Forbidden("host team policy is unavailable".into()))?
+        {
+            return Err(HubError::Forbidden("team agents require an authorized sandbox launch".into()));
+        }
         let sandbox_project = launch
             .as_ref()
             .filter(|l| !l.host)
@@ -1358,6 +1366,7 @@ impl Hub {
 
     pub fn ask(&self, id: &str, req: &QuestionRequest) -> HubResult<Question> {
         let session = self.session(id)?;
+        self.require_planning_for_question(&session)?;
         if !matches!(req.kind, MessageKind::Question | MessageKind::Permission) {
             return Err(HubError::BadRequest(
                 "kind must be question or permission".into(),
@@ -1634,6 +1643,11 @@ impl Hub {
                 jgt_core::team::WORKER_SKILLS.join(", ")
             )));
         }
+        let scoped_plan = self.plans_required()?;
+        let planning = req.skill == jgt_core::team::SPEC_BUILDER;
+        if !planning && req.task_id.is_none() && scoped_plan {
+            return Err(HubError::BadRequest(format!("{} requires a Board task ID", req.skill)));
+        }
         if let Some(effort) = req
             .effort
             .as_deref()
@@ -1676,9 +1690,19 @@ impl Hub {
             .to_string();
         if let Some(id) = &req.task_id {
             let task = self.task(id, project.to_str())?;
+            if task.workspace != project.to_string_lossy() {
+                return Err(HubError::Forbidden("task belongs to another workspace".into()));
+            }
+            let actor = jgt_core::Actor::Coordinator { session: parent.id.clone() };
+            self.db.board(|b| self.require_plan_task(b, &task, &actor))?;
+            if scoped_plan && task.run_id.as_deref() != Some(run.as_str()) {
+                return Err(HubError::Conflict("worker must participate in the run linked to its card".into()));
+            }
+            if req.skill == "coder" && scoped_plan && task.status != jgt_core::TaskStatus::Working {
+                return Err(HubError::Conflict("move the coding task to Working first".into()));
+            }
             board::ensure_task_can_run(&task)?;
         }
-        let planning = req.skill == jgt_core::team::SPEC_BUILDER;
         if planning && (req.task_id.is_some() || req.worktree.is_some() || req.review_round.is_some() || cwd != project) {
             return Err(HubError::BadRequest("spec-builder must plan in the project without a Board task".into()));
         }
@@ -1837,6 +1861,10 @@ impl Hub {
                 let task = b.task(id)?.ok_or(HubError::NotFound("task"))?;
                 if task.workspace != project.to_string_lossy() {
                     return Err(HubError::Forbidden("worker task belongs to another workspace".into()));
+                }
+                self.require_plan_task(b, &task, &jgt_core::Actor::Coordinator { session: req.parent.clone() })?;
+                if self.plans_required()? && task.run_id.as_deref() != Some(run.as_str()) {
+                    return Err(HubError::Conflict("the task's run changed before launch".into()));
                 }
                 board::ensure_task_can_run(&task)?;
             }

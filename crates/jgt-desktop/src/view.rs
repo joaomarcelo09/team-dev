@@ -1,7 +1,7 @@
 //! Everything on screen: the session sidebar, the chat, the composer.
 
 use crate::{
-    app::{AgentRow, App, Conn, GitSwitch, MESSAGES_ID, Msg, ThemePref, ThemeStyle, Thread},
+    app::{AgentRow, App, Conn, MESSAGES_ID, Msg, ThemePref, ThemeStyle, Thread},
     icons, style,
 };
 
@@ -20,7 +20,7 @@ use iced::{
 };
 use jgt_core::{
     Delivery, Direction, Harness, Message, MessageKind, NotifyLevel, QuestionStatus, ReconnectMode, Session,
-    SessionStatus, config::TeamType,
+    SessionStatus,
 };
 
 pub(crate) fn bold() -> Font {
@@ -361,24 +361,8 @@ fn settings(app: &App) -> Element<'_, Msg> {
             .style(if app.theme_style == s { style::primary_button } else { style::pill_button })
             .padding([4, 12])
     };
-    let team_type_button = |label: &'static str, team_type: TeamType| {
-        button(text(label).size(style::fs(13)))
-            .on_press(Msg::SetTeamType(team_type))
-            .style(if app.team_type == team_type { style::primary_button } else { style::pill_button })
-            .padding([4, 12])
-    };
     let line = |label: &'static str, control: Element<'static, Msg>| {
         row![text(label).size(style::fs(14)).width(style::fs(14) * 10.0), control].spacing(12).align_y(Alignment::Center)
-    };
-    let team_type_control: Element<'static, Msg> = if app.workspace.is_some() {
-        row![
-            team_type_button("Default", TeamType::Default),
-            team_type_button("Independent", TeamType::Independent),
-        ]
-        .spacing(6)
-        .into()
-    } else {
-        muted("Select a team to change its type").size(style::fs(12)).into()
     };
     let card = container(
         column![
@@ -411,17 +395,6 @@ fn settings(app: &App) -> Element<'_, Msg> {
                         ),
                         muted("Turns off only the desktop pop-up. The tray dot and unread counts stay.")
                             .size(style::fs(12)),
-                        line("Team type", team_type_control),
-                        muted("Independent teams hide To commit, To push and To open PR.")
-                            .size(style::fs(12)),
-                        line(
-                            "Auto-commit",
-                            button(text(if app.auto_commit { "On" } else { "Off" }).size(style::fs(13)))
-                                .on_press(Msg::ToggleGit(GitSwitch::Commit))
-                                .style(if app.auto_commit { style::primary_button } else { style::pill_button })
-                                .padding([4, 12])
-                                .into(),
-                        ),
                         line(
                             "Branch name",
                             text_input("jgt/{key}", &app.branch_pattern)
@@ -434,30 +407,14 @@ fn settings(app: &App) -> Element<'_, Msg> {
                         ),
                         muted("{key} {slug} {title}, empty = jgt/<key>").size(style::fs(12)),
                         line(
-                            "Auto-push",
-                            button(text(if app.auto_push { "On" } else { "Off" }).size(style::fs(13)))
-                                .on_press(Msg::ToggleGit(GitSwitch::Push))
-                                .style(if app.auto_push { style::primary_button } else { style::pill_button })
-                                .padding([4, 12])
-                                .into(),
-                        ),
-                        line(
-                            "Auto-open PR",
-                            button(text(if app.auto_open_pr { "On" } else { "Off" }).size(style::fs(13)))
-                                .on_press(Msg::ToggleGit(GitSwitch::OpenPr))
-                                .style(if app.auto_open_pr { style::primary_button } else { style::pill_button })
-                                .padding([4, 12])
-                                .into(),
-                        ),
-                        line(
                             "Auto-merge PR",
                             button(text(if app.auto_merge_pr { "On" } else { "Off" }).size(style::fs(13)))
-                                .on_press(Msg::ToggleGit(GitSwitch::MergePr))
+                                .on_press(Msg::ToggleAutoMerge)
                                 .style(if app.auto_merge_pr { style::primary_button } else { style::pill_button })
                                 .padding([4, 12])
                                 .into(),
                         ),
-                        muted("ON = the team does it after review. Never on main, never force-push.")
+                        muted("Off leaves the pull request open and closes the run for manual merge.")
                             .size(style::fs(12)),
                         line(
                             "Style",
@@ -1140,12 +1097,6 @@ fn sidebar<'a>(app: &'a App, theme: &Theme) -> Element<'a, Msg> {
 
     let mut sidebar_col = column![].spacing(8);
     if let Some(folder) = &app.new_team {
-        let team_type_button = |label: &'static str, team_type: TeamType| {
-            button(text(label).size(style::fs(12)))
-                .on_press_maybe((!app.starting_team).then_some(Msg::NewTeamType(team_type)))
-                .style(if app.new_team_type == team_type { style::primary_button } else { style::pill_button })
-                .padding([4, 9])
-        };
         let input = text_input("Project folder", folder)
             .id(NEW_TEAM_FOLDER_ID)
             .padding([7, 10])
@@ -1169,15 +1120,8 @@ fn sidebar<'a>(app: &'a App, theme: &Theme) -> Element<'a, Msg> {
             .padding([6, 10])
             .on_press_maybe((!app.starting_team).then_some(Msg::NewTeamBrowse));
         let mut form = column![
-            muted("New team session: the Coordinator works in this folder").size(style::fs(11)),
+            muted("Start an Independent team in this folder").size(style::fs(11)),
             input,
-            row![
-                muted("Team type").size(style::fs(11)),
-                team_type_button("Default", TeamType::Default),
-                team_type_button("Independent", TeamType::Independent),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
             row![browse, space::horizontal(), cancel, start].spacing(6),
         ]
         .spacing(6);
