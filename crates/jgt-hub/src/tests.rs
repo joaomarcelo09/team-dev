@@ -2802,8 +2802,11 @@ mod board {
         details.depends_on = Some(vec![feature.key.clone()]);
         t.hub.patch_task(&follow_on.id, None, &details).unwrap();
         for task in [&feature, &fix, &follow_on] {
-            t.mv(task, OnQueue).unwrap();
+            let queued = t.mv_full(task, OnQueue).unwrap();
+            assert!(queued.queued);
+            assert!(queued.coordinator.is_none(), "the Coordinator already knows which cards it queued");
         }
+        assert!(inbox(&t.hub, &t.coord).iter().all(|message| !message.body.contains("is on the queue")));
         t.mv(&feature, Working).unwrap();
         let run = new_run("feature-run", "{\"event\":\"run_started\"}\n");
         let mut link = PatchTaskRequest::new(t.coordinator());

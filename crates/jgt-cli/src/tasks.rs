@@ -493,7 +493,7 @@ pub async fn command(args: TaskArgs) -> Result<()> {
             match &r.coordinator {
                 // The queue message waits for it; wake it if it sleeps.
                 Some(coordinator) => jgt_core::team::wake(&cx.client, coordinator).await.map_err(anyhow::Error::msg)?,
-                None if r.queued => println!(
+                None if r.queued && cx.actor == ActorRequest::User => println!(
                     "{} (the queue waits). Start the team with `jg-team-dev start {}`.",
                     NO_COORDINATOR, cx.workspace
                 ),
