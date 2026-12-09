@@ -41,6 +41,10 @@ returns commit, push and open-PR steps. For merge, require the current `auto-mer
 to be ON or the user's explicit approval. Your brief says exactly which steps were authorized, the task's worktree
 and the branch name the hub worked out.
 
+For a delivery brief, an instruction to merge after the matching checks with the current
+`auto-merge-PR` policy ON authorizes the merge step separately from the Board's pre-merge
+`git_steps`. Keep the original scope of fetch-only, staging-only and commit-only briefs.
+
 - Do exactly the git steps in your brief, in this order: commit, push, open PR, merge PR. Nothing
   more, and never a later step without the earlier ones done.
 - Before any step, check that the brief says the changes were reviewed and that the
@@ -205,7 +209,8 @@ the hub binds the existing worktree branch before dispatch; keep that branch for
 
 Run `jg-team-dev task pipeline JGT-n --wait` for the task and its recorded PR. The hub verifies
 the bound task branch, PR and worktree HEAD against provider evidence; it polls pending checks
-with a bounded timeout. Record `git -C <worktree> rev-parse --verify HEAD^{commit}` before and
+with a bounded timeout. The wait also gives the provider time to register checks before returning
+`no_checks`. Record `git -C <worktree> rev-parse --verify HEAD^{commit}` before and
 after the command. If either read fails or the heads differ, discard the result and stop blocked.
 After every push or provider rerun, obtain a new observation for the current head. Never reuse an
 earlier result. Immediately before an authorized merge, repeat the gate; any head change or

@@ -427,6 +427,11 @@ pub(crate) fn render_move(r: &MoveResponse) -> String {
     if let Some(branch) = &r.branch {
         out.push_str(&format!(" Branch: {branch}."));
     }
+    if r.task.status == TaskStatus::ToMerge && !r.git_steps.is_empty()
+        && !r.git_steps.iter().any(|step| step == "merge_pr")
+    {
+        out.push_str(" Read the current auto-merge-PR policy and explicitly authorize merge in the Git-coder delivery brief when permitted.");
+    }
     out
 }
 
@@ -1424,7 +1429,7 @@ mod tests {
         r.branch = Some("feat/jgt-1-fix-navbar".into());
         assert_eq!(
             render_move(&r),
-            "JGT-1 is in To merge. Run now: commit, push, open_pr. Branch: feat/jgt-1-fix-navbar."
+            "JGT-1 is in To merge. Run now: commit, push, open_pr. Branch: feat/jgt-1-fix-navbar. Read the current auto-merge-PR policy and explicitly authorize merge in the Git-coder delivery brief when permitted."
         );
 
         // Waiting in a git column with nothing to run: the branch is still named.

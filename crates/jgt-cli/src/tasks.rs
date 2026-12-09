@@ -48,7 +48,7 @@ pub enum TaskCommand {
     /// Observe the task pull request CI status.
     Pipeline {
         task: String,
-        /// Poll pending checks and retry temporarily unavailable observations within the timeout.
+        /// Poll pending checks, allow time for checks to appear, and retry temporary outages.
         #[arg(long)]
         wait: bool,
         /// Seconds between observations (requires --wait).
@@ -264,9 +264,12 @@ where
     Sleep: FnMut(std::time::Duration) -> Sleeping,
     Sleeping: std::future::Future<Output = ()>,
 {
+    // Providers can briefly return an empty list after a push or a PR is opened.
+    const CHECK_REGISTRATION_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
     let start = now();
     let mut last_head = None;
     let mut unavailable_count = 0;
+    let mut empty_since = None;
     loop {
         let remaining = timeout.saturating_sub(now().saturating_sub(start));
         let result = match tokio::time::timeout(remaining, observe()).await {
@@ -276,6 +279,29 @@ where
         if let TaskPipelineResponse::Pending { head } = &result {
             last_head = head.clone();
         }
+        let elapsed = now().saturating_sub(start);
+        let registration_wait = match &result {
+            TaskPipelineResponse::NoChecks { head: Some(head) } => {
+                last_head = Some(head.clone());
+                let since = match &empty_since {
+                    Some((previous, since)) if previous == head => *since,
+                    _ => {
+                        empty_since = Some((head.clone(), elapsed));
+                        elapsed
+                    }
+                };
+                let wait = CHECK_REGISTRATION_GRACE.saturating_sub(elapsed.saturating_sub(since));
+                (!wait.is_zero()).then_some(wait)
+            }
+            TaskPipelineResponse::NoChecks { head: None } => {
+                empty_since = None;
+                Some(interval)
+            }
+            _ => {
+                empty_since = None;
+                None
+            }
+        };
         if matches!(result, TaskPipelineResponse::Unavailable) {
             unavailable_count += 1;
             if unavailable_count >= 3 {
@@ -290,11 +316,14 @@ where
             }
             return Ok(TaskPipelineResponse::Timeout { head: last_head });
         }
-        if !matches!(result, TaskPipelineResponse::Pending { .. } | TaskPipelineResponse::Unavailable) {
+        if registration_wait.is_none()
+            && !matches!(result, TaskPipelineResponse::Pending { .. } | TaskPipelineResponse::Unavailable)
+        {
             return Ok(result);
         }
         let remaining = timeout.saturating_sub(now().saturating_sub(start));
-        sleep(interval.min(remaining)).await;
+        let delay = registration_wait.map_or(interval, |wait| interval.min(wait));
+        sleep(delay.min(remaining)).await;
         if now().saturating_sub(start) >= timeout {
             if matches!(result, TaskPipelineResponse::Unavailable) {
                 return Ok(result);
@@ -800,10 +829,19 @@ mod tests {
         let failure = Failed { checks: vec!["build".into()], head: Some("a".into()) };
         assert_eq!(run(vec![pending("a"), failure.clone()], 10).await, (failure, 2));
         let no_checks = NoChecks { head: Some("a".into()) };
-        assert_eq!(run(vec![no_checks.clone()], 10).await, (no_checks.clone(), 1));
+        assert_eq!(run(vec![no_checks.clone(); 6], 20).await, (no_checks.clone(), 6));
+        let fresh_checks = Passed { head: Some("a".into()) };
+        assert_eq!(run(vec![no_checks.clone(), pending("a"), fresh_checks.clone()], 20).await, (fresh_checks, 3));
+        let changed_head = NoChecks { head: Some("b".into()) };
+        let mut changed_observations = vec![no_checks.clone(); 5];
+        changed_observations.extend(vec![changed_head.clone(); 6]);
+        assert_eq!(run(changed_observations, 25).await, (changed_head, 11));
+        assert_eq!(run(vec![no_checks.clone(); 2], 4).await, (Timeout { head: Some("a".into()) }, 2));
         assert_eq!(run(vec![pending("a"), pending("b")], 4).await, (Timeout { head: Some("b".into()) }, 2));
         assert_eq!(run(vec![Unavailable, Unavailable, Unavailable], 10).await, (Unavailable, 3));
-        assert_eq!(run(vec![Unavailable, no_checks.clone()], 10).await, (no_checks, 2));
+        let mut recovered = vec![Unavailable];
+        recovered.extend(vec![no_checks.clone(); 6]);
+        assert_eq!(run(recovered, 20).await, (no_checks, 7));
         let failure = Failed { checks: vec!["build".into()], head: Some("a".into()) };
         assert_eq!(run(vec![Unavailable, failure.clone()], 10).await, (failure, 2));
         let passed = Passed { head: Some("b".into()) };
