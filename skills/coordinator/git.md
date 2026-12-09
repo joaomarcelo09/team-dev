@@ -186,11 +186,14 @@ tree; otherwise stop with the reported blocker. The worker starts the boundary a
 Coordinator does not need CI retry automation or a separate approval for each round.
 
 Every review-fix or CI-fix round is one distinct commit on the same task branch, after its
-applicable test, review and policy gates pass. Number commits consecutively and include the number
-and concise fix description in each message (for example, `fix: round 2 - handle the failed
-check`). Never combine rounds, amend or rebase published commits, or force-push. If the current
-gates or tools cannot produce a separate commit for a round, stop and report the precise
-integration limitation; do not bypass a gate or silently combine rounds. Do not assume JGT-120,
+applicable test, review and policy gates pass. Authorize an exact scoped subject for every
+changed round in the Git-coder brief. For later rounds use `fix(scope): round N - description`,
+including both the affected scope and the consecutive round number, such as
+`fix(quest): round 2 - preserve quest progress`. If `commit-boundary` rejects only the subject
+format, authorize a corrected subject and retry the same reviewed tree on the same card and run.
+Keep committed earlier rounds intact. Never combine rounds, amend or rebase published commits,
+or force-push. If the current gates or tools cannot produce a separate commit for a round, report
+the precise integration limitation and stop. Do not assume JGT-120,
 JGT-121 or JGT-122 automation, CI retry support, GitHub CLI access or credentials are available;
 check the actual live policy and tools.
 
