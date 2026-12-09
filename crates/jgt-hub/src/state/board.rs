@@ -1239,10 +1239,15 @@ impl Hub {
                 if let Some(waiting) = &task.waiting {
                     return refused(format!("{} waits for the user: {}", task.key, waiting.reason));
                 }
+                let implementation_correction = team_type == TeamType::Independent
+                    && reason.and_then(|text| text.strip_prefix("implementation correction:"))
+                        .is_some_and(|detail| !detail.trim().is_empty());
                 let Some(review) = task
                     .review_result
                     .as_ref()
-                    .filter(|r| r.decision == ReviewDecision::Changes)
+                    .filter(|r| r.round == task.round().0
+                        && (r.decision == ReviewDecision::Changes
+                            || (implementation_correction && r.decision == ReviewDecision::Approved)))
                 else {
                     return refused(
                         "back to Working needs a review of this pass that requests changes".into(),

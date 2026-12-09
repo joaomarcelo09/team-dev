@@ -5387,6 +5387,35 @@ mod board {
     }
 
     #[test]
+    fn independent_implementation_correction_reopens_an_approved_boundary_for_fresh_review() {
+        let dir = temp_project("approved-correction");
+        let t = team_in(dir.to_str().unwrap());
+        set_team_type(&t, TeamType::Independent);
+        let task = t.working("Finish the approved scope");
+        let head = boundary_fixture(&task, 1);
+        t.pass(&task, ReviewDecision::Approved, vec![]);
+        let correction = "implementation correction: add the missing movement feedback";
+        assert!(conflict(t.mv_with_reason(&task, Working, correction)).contains("commit boundary"));
+        let boundary = jgt_core::ReviewBoundary {
+            task_id: task.id.clone(), cycle: 1, round: 1,
+            branch: t.hub.config().git.branch_name(&task.key, &task.title),
+            commit_id: head, repositories: Default::default(),
+        };
+        t.hub.record_review_boundary(&task.id, None, &t.coordinator(), &boundary).unwrap();
+        assert!(t.mv(&task, Working).is_err());
+        assert!(t.mv_with_reason(&task, Working, "implementation correction: ").is_err());
+        let moved = t.mv_with_reason(&task, Working, correction).unwrap();
+        assert_eq!(moved.task.status, Working);
+        assert_eq!(moved.task.round().0, 2);
+        assert_eq!(moved.task.completed_review_rounds, 1);
+        assert!(moved.task.review_result.is_none());
+        assert!(moved.git_steps.is_empty());
+        assert_eq!(t.hub.review_boundary(&task.id, None, 1).unwrap().1, Some(boundary));
+        assert!(t.mv(&task, Done).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn three_completed_reviews_pass_with_findings_in_both_modes() {
         for mode in [TeamType::Default, TeamType::Independent] {
             let dir = temp_project(&format!("three-review-rule-{}", mode.as_str()));
