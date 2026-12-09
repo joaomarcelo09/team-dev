@@ -4,7 +4,10 @@ mod view;
 
 use crate::terminal_chat::{UiCommand, UiEvent, clean};
 use anyhow::{Context, Result, ensure};
-use crossterm::event::{self, Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::{
+    clipboard::CopyToClipboard,
+    event::{self, Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+};
 use futures::StreamExt;
 use jgt_core::{
     AgentSetting, Direction, HubClient, Message, Session, Task, TaskStatus, TeamAgents,
@@ -12,8 +15,9 @@ use jgt_core::{
 };
 use std::{
     collections::{HashMap, VecDeque},
-    io,
+    io::{self, Write},
     path::PathBuf,
+    process::{Command, Stdio},
     time::Duration,
 };
 use tokio::sync::mpsc;
@@ -261,6 +265,37 @@ enum Update {
     Files(Vec<data::ChangedFile>),
     Diff(usize, String, String),
     Notice(String),
+    Copy(String),
+}
+
+fn copy_to_clipboard(text: &str) -> io::Result<()> {
+    let providers = [
+        ("WAYLAND_DISPLAY", "wl-copy", &["--type", "text/plain;charset=utf-8"][..]),
+        ("DISPLAY", "xclip", &["-selection", "clipboard"][..]),
+    ];
+    for (display, program, args) in providers {
+        if std::env::var_os(display).is_none() {
+            continue;
+        }
+        let Ok(mut child) = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        let written = child
+            .stdin
+            .take()
+            .is_some_and(|mut input| input.write_all(text.as_bytes()).is_ok());
+        let success = child.wait().is_ok_and(|status| status.success());
+        if written && success {
+            return Ok(());
+        }
+    }
+    crossterm::execute!(io::stdout(), CopyToClipboard::to_clipboard_from(text))
 }
 
 struct App {
@@ -543,6 +578,12 @@ impl App {
             }
             Update::Diff(..) => {}
             Update::Notice(text) => self.notice = Some(text),
+            Update::Copy(text) => {
+                self.notice = Some(match copy_to_clipboard(&text) {
+                    Ok(()) => "Clipboard copy sent.".into(),
+                    Err(error) => format!("Could not copy to clipboard: {error}"),
+                });
+            }
         }
     }
 
@@ -614,14 +655,18 @@ impl App {
         });
     }
 
-    fn open_event(&mut self, full_result: bool) {
+    fn selected_event(&self) -> Option<&Entry> {
         let events = self.visible_events();
         let index = if self.event_follow {
             events.len().saturating_sub(1)
         } else {
             self.event_index
         };
-        let Some(event) = events.get(index).copied().cloned() else {
+        events.get(index).copied()
+    }
+
+    fn open_event(&mut self, full_result: bool) {
+        let Some(event) = self.selected_event().cloned() else {
             return;
         };
         if full_result
@@ -807,8 +852,11 @@ impl App {
                     }
                     _ => {}
                 },
-                Dialog::Detail { scroll, .. } => match key.code {
+                Dialog::Detail { scroll, text, .. } => match key.code {
                     KeyCode::Char('q' | 'v') => return true,
+                    KeyCode::Char('y') if key.modifiers.is_empty() => {
+                        let _ = updates.send(Update::Copy(text.clone()));
+                    }
                     KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
                     KeyCode::Down | KeyCode::Char('j') => *scroll += 1,
                     KeyCode::PageUp => *scroll = scroll.saturating_sub(12),
@@ -921,6 +969,11 @@ impl App {
                 KeyCode::End | KeyCode::Char('f') => self.event_follow = true,
                 KeyCode::Enter => self.open_event(false),
                 KeyCode::Char('v') => self.open_event(true),
+                KeyCode::Char('y') => {
+                    if let Some(entry) = self.selected_event() {
+                        let _ = updates.send(Update::Copy(entry.body.clone()));
+                    }
+                }
                 _ if delta != 0 => {
                     let end = self.visible_events().len().saturating_sub(1);
                     let index = if self.event_follow {
@@ -1199,7 +1252,6 @@ pub(crate) async fn inspect_worker(query: &str) -> Result<()> {
 }
 
 pub(crate) async fn worker_logs(query: &str, follow: bool) -> Result<()> {
-    use std::io::Write;
     let worker = crate::commands::find(query).await?;
     ensure!(worker.is_worker(), "session is not a worker");
     let mut cursor = None;
@@ -1291,6 +1343,33 @@ mod tests {
     }
 
     #[test]
+    fn copy_uses_only_the_selected_message_body() {
+        let mut app = app();
+        let body = "First line\n  indented second line\n\nLast line";
+        for (source, text) in [(Source::Coordinator, body), (Source::Worker, "Worker result")] {
+            app.push(Entry {
+                at: 0,
+                source,
+                label: "Chat sender".into(),
+                body: text.into(),
+                worker: None,
+            });
+        }
+        let client = HubClient::new("/unused".into());
+        let (commands, _) = mpsc::unbounded_channel();
+        let (updates, mut received) = mpsc::unbounded_channel();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        assert!(app.key(key(KeyCode::Up), &client, &commands, &updates));
+        assert!(app.key(key(KeyCode::Char('y')), &client, &commands, &updates));
+        assert!(matches!(received.try_recv(), Ok(Update::Copy(text)) if text == body));
+
+        assert!(app.key(key(KeyCode::Enter), &client, &commands, &updates));
+        assert!(app.key(key(KeyCode::Char('y')), &client, &commands, &updates));
+        assert!(matches!(received.try_recv(), Ok(Update::Copy(text)) if text == body));
+    }
+
+    #[test]
     fn settings_validate_and_save_only_the_edited_role_fields() {
         let mut app = app();
         let workspace =
@@ -1345,6 +1424,50 @@ mod tests {
         std::fs::remove_file(workspace.join(".team/agents.json")).unwrap();
         std::fs::remove_dir(workspace.join(".team")).unwrap();
         std::fs::remove_dir(workspace).unwrap();
+    }
+
+    #[test]
+    fn coordinator_wraps_long_replies_and_advertises_the_full_message() {
+        for width in [54, 120] {
+            let mut app = app();
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            let render = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
+                terminal.draw(|frame| view::draw(frame, app)).unwrap();
+                terminal.backend().buffer().content.iter()
+                    .map(|cell| cell.symbol()).collect::<String>()
+            };
+            app.push(Entry {
+                at: 0,
+                source: Source::User,
+                label: "You".into(),
+                body: "Earlier message\n".repeat(18),
+                worker: None,
+            });
+            app.push(Entry {
+                at: 0,
+                source: Source::Coordinator,
+                label: "Coordinator".into(),
+                body: format!("{}\n\nSecond paragraph\nThird paragraph\nFinal paragraph",
+                    "A long reply should wrap in the Coordinator pane. ".repeat(3)),
+                worker: None,
+            });
+            let screen = render(&mut terminal, &mut app);
+            assert!(screen.contains("Final paragraph"));
+            assert_eq!(screen.matches("A long reply").count(), 3);
+
+            let reply = app.entries.back_mut().unwrap();
+            reply.body = format!("Beginning of reply\n{}End of reply", "More content\n".repeat(30));
+            let screen = render(&mut terminal, &mut app);
+            assert!(screen.contains("Beginning of reply"));
+            assert!(screen.contains("Enter to read full message"));
+            assert!(!screen.contains("End of reply"));
+
+            app.open_event(false);
+            if let Some(Dialog::Detail { scroll, .. }) = &mut app.dialog {
+                *scroll = 100;
+            }
+            assert!(render(&mut terminal, &mut app).contains("End of reply"));
+        }
     }
 
     #[test]

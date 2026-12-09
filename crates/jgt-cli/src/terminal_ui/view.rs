@@ -5,7 +5,7 @@ use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
     style::{Color, Style},
-    text::{Line, Span},
+    text::{Line, Span, Text},
     widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 
@@ -453,11 +453,11 @@ fn entry_lines(entry: &Entry, selected: bool, p: Colors) -> Vec<Line<'static>> {
     }
 
     let mut lines = entry.body.lines();
-    let mut result = vec![header(compact(lines.next().unwrap_or_default()))];
-    for line in lines.filter(|line| !line.trim().is_empty()).take(2) {
+    let mut result = vec![header(clean(lines.next().unwrap_or_default()))];
+    for line in lines {
         result.push(Line::from(vec![
             p.label(format!(" {marker} "), color),
-            Span::raw(format!("       {}", compact(line))),
+            Span::raw(format!("       {}", clean(line))),
         ]));
     }
     result
@@ -471,9 +471,9 @@ fn stream(frame: &mut Frame, area: Rect, app: &App, p: Colors) {
     );
     let block = p.block(title, app.page == Page::Coordinator && !app.sidebar_focus);
     let inner = block.inner(area);
-    frame.render_widget(block, area);
     let events = app.visible_events();
     if events.is_empty() {
+        frame.render_widget(block, area);
         let text = if app.filter.is_empty() {
             " Send a message to the Coordinator."
         } else {
@@ -489,11 +489,17 @@ fn stream(frame: &mut Frame, area: Rect, app: &App, p: Colors) {
     };
     let mut entries = Vec::new();
     let mut rows = 0;
+    let mut selected_rows = 0;
+    let wrap = Wrap { trim: false };
     for (index, entry) in events.iter().enumerate().take(selected + 1).rev() {
-        let lines = entry_lines(entry, index == selected, p);
-        rows += lines.len() + 1;
-        entries.push(lines);
-        if rows >= inner.height as usize + 1 {
+        let lines = Text::from(entry_lines(entry, index == selected, p));
+        let height = Paragraph::new(lines.clone()).wrap(wrap).line_count(inner.width);
+        if index == selected {
+            selected_rows = height;
+        }
+        rows += height + usize::from(!entries.is_empty());
+        entries.push(lines.lines);
+        if rows >= inner.height as usize {
             break;
         }
     }
@@ -504,8 +510,14 @@ fn stream(frame: &mut Frame, area: Rect, app: &App, p: Colors) {
         }
         lines.extend(entry);
     }
-    let start = lines.len().saturating_sub(inner.height as usize);
-    frame.render_widget(Paragraph::new(lines.split_off(start)), inner);
+    let paragraph = Paragraph::new(lines).wrap(wrap);
+    let (block, scroll) = if selected_rows > inner.height as usize {
+        (block.title_bottom(Line::from(p.muted(" Enter to read full message "))), 0)
+    } else {
+        (block, paragraph_height(&paragraph, inner) as u16)
+    };
+    frame.render_widget(block, area);
+    frame.render_widget(paragraph.scroll((scroll, 0)), inner);
 }
 
 fn worker(frame: &mut Frame, area: Rect, app: &mut App, p: Colors) {
@@ -1014,7 +1026,7 @@ fn footer(frame: &mut Frame, area: Rect, app: &App, p: Colors) {
             Page::Ide => "↑↓ Files   Enter Diff   / Search   c Coordinator   ? Help   q Quit",
             Page::Settings => "↑↓ Select role   Enter Edit   Esc Back",
             Page::Coordinator => {
-                "i Message   b Board   w Workers   s Settings   v Result   ? Help   q Quit"
+                "i Message   ↑↓ Select   Enter Open   y Copy   v Result   ? Help   q Quit"
             }
         }
     };
@@ -1064,7 +1076,8 @@ fn draw_dialog(
         Dialog::Palette { .. } => 17,
         Dialog::NewTask(_) => 10,
         Dialog::EditAgent(_) => 12,
-        Dialog::MoveTask { .. } | Dialog::Help => 15,
+        Dialog::MoveTask { .. } => 15,
+        Dialog::Help => 16,
         Dialog::Detail { .. } => area.height.saturating_sub(6),
     }
     .min(area.height.saturating_sub(2));
@@ -1083,7 +1096,10 @@ fn draw_dialog(
         height,
     );
     frame.render_widget(Clear, dialog_area);
-    let block = p.block(title, true);
+    let mut block = p.block(title, true);
+    if matches!(dialog, Dialog::Detail { .. }) {
+        block = block.title_bottom(Line::from(p.muted(" y Copy · Esc Close ")));
+    }
     let inner = block.inner(dialog_area);
     frame.render_widget(block, dialog_area);
     match dialog {
@@ -1093,7 +1109,7 @@ fn draw_dialog(
             frame.render_widget(paragraph.scroll((*scroll as u16, 0)), inner);
         }
         Dialog::Help => frame.render_widget(Paragraph::new(sanitized_lines(
-            " Tab                     Switch panel\n j/k or ↑/↓              Select or scroll\n h/l or ←/→              Columns or worker tabs\n Enter                   Open selection\n i / Esc                 Compose / return\n Enter / Alt+Enter       Send / insert new line\n b / e / c / w           Board / IDE / Coordinator / Workers\n s                       Settings\n 1–4 / [ and ]           Worker tabs / previous and next worker\n v / f                   Full result / follow logs\n / / Ctrl+P              Search / commands and themes\n n / m                   Create or move a task on the Board\n q / Ctrl+D              Detach")).wrap(Wrap { trim: false }), inner),
+            " Tab                     Switch panel\n j/k or ↑/↓              Select or scroll\n h/l or ←/→              Columns or worker tabs\n Enter                   Open selection\n y                       Copy selected message or open detail\n i / Esc                 Compose / return\n Enter / Alt+Enter       Send / insert new line\n b / e / c / w           Board / IDE / Coordinator / Workers\n s                       Settings\n 1–4 / [ and ]           Worker tabs / previous and next worker\n v / f                   Full result / follow logs\n / / Ctrl+P              Search / commands and themes\n n / m                   Create or move a task on the Board\n q / Ctrl+D              Detach")).wrap(Wrap { trim: false }), inner),
         Dialog::EditAgent(agent) => edit_agent(frame, inner, agent, p),
         Dialog::Search(editor) | Dialog::NewTask(editor) => {
             let mut lines = editor_lines(editor, p);
