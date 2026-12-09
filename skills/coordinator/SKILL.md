@@ -54,7 +54,10 @@ explicitly asks for planning only, deliver the spec and finish the planning run 
 
 1. Start one Spec-builder with `jg-team-dev worker spec-builder --task "Plan <stack>" --brief-file <brief>`.
    Give it the entire request and prior decisions. Save the planning run and worker session IDs.
-   Read the result, answer questions the request or project already resolves, and group any
+   Ask for the complete spec and cards in the final reply. Read the shared `Full result` file
+   from the worker's completion message. If the reply only points to an inaccessible draft,
+   resume the same session and request the complete contents in its next reply. Answer questions
+   the request or project already resolves, and group any
    remaining material questions for the user during planning. Resume that exact worker with
    `jg-team-dev worker spec-builder --resume <session> --run <planning-run> --task "Continue planning" --brief-file <brief>`.
    Keep the same conversation for the full stack. Start a fresh Spec-builder for the next stack.

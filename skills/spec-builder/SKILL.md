@@ -23,3 +23,10 @@ Explain that requirement for each dependency. Put preferred sequence in a separa
 queue order. Unrelated features and fixes have an empty prerequisite list. Identify existing
 cards by key only when they are explicitly part of the stack. Mark the spec ready once the
 scope, card breakdown and material decisions are complete.
+
+Include the complete spec and card descriptions in your final reply. JG Team saves that reply
+in the planning run's `worker-results/` directory and sends the Coordinator its path. The
+project is read-only for this role, and temporary files such as `/tmp` drafts are private to
+your sandbox. If you use a draft for planning, copy its contents into your final reply, using
+the format requested by the Coordinator. A ready result must be usable from the saved reply
+alone.
