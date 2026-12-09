@@ -53,6 +53,13 @@ pub enum RunCommand {
         #[arg(required = true, num_args = 1..)]
         tasks: Vec<String>,
     },
+    /// Include a new Backlog follow-up linked to a card in the active plan.
+    PlanAddFollowUp {
+        #[arg(long)]
+        run: String,
+        /// Key of the follow-up card.
+        task: String,
+    },
     /// Show the active plan and its card states.
     PlanShow {
         /// Optional run ID of a previous plan.
@@ -579,6 +586,7 @@ pub async fn command(cmd: RunCommand) -> Result<()> {
             }
         }
         RunCommand::PlanActivate { run, tasks } => execution_plan(ExecutionPlanAction::Activate { run, tasks }).await?,
+        RunCommand::PlanAddFollowUp { run, task } => execution_plan(ExecutionPlanAction::AddFollowUp { run, task }).await?,
         RunCommand::PlanShow { run } => execution_plan(ExecutionPlanAction::Show { run }).await?,
         RunCommand::PlanFinish { run, report_file } => {
             let summary = read_text(Some(&report_file), &[], "plan summary")?;

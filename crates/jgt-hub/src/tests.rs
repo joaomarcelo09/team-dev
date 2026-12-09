@@ -2833,6 +2833,60 @@ mod board {
         std::fs::remove_dir_all(folder).unwrap();
     }
 
+    #[test]
+    fn execution_plan_adds_only_new_follow_ups_of_scoped_parents() {
+        let folder = temp_project("execution-plan-follow-up");
+        let t = team_in(folder.to_str().unwrap());
+        jgt_core::registry::enable_independent_only(t.hub.data_dir()).unwrap();
+        let run = "feature-stack";
+        let planning = folder.join(".team/runs").join(run);
+        std::fs::create_dir_all(&planning).unwrap();
+        std::fs::write(planning.join("events.jsonl"),
+            "{\"event\":\"run_started\",\"planning\":true}\n{\"event\":\"run_finished\"}\n").unwrap();
+
+        let parent = t.create(t.coordinator(), "Feature", None).unwrap();
+        let outsider = t.create(t.coordinator(), "Outside feature", None).unwrap();
+        let follow_up = |parent: &Task| t.hub.create_task(&CreateTaskRequest {
+            actor: t.coordinator(), workspace: t.ws.clone(), title: "Implementation correction".into(),
+            description: "Fix the same feature".into(), parent_id: Some(parent.id.clone()),
+            priority: None, status: None, depends_on: Vec::new(),
+        }).unwrap();
+        let correction = follow_up(&parent);
+        let outside_correction = follow_up(&outsider);
+        let after_closure = follow_up(&parent);
+        let plan_as = |actor, action| t.hub.execution_plan(ExecutionPlanRequest {
+            actor, workspace: t.ws.clone(), action,
+        });
+        let plan = |action| plan_as(t.coordinator(), action);
+        let activate = |tasks: &[&Task]| ExecutionPlanAction::Activate {
+            run: run.into(), tasks: tasks.iter().map(|t| t.key.clone()).collect(),
+        };
+        let add = |task: &Task| ExecutionPlanAction::AddFollowUp { run: run.into(), task: task.key.clone() };
+        assert!(plan(add(&correction)).is_err());
+        assert_eq!(plan(activate(&[&parent])).unwrap().tasks.len(), 1);
+        assert!(plan(activate(&[&parent, &correction])).is_err());
+        forbidden(plan_as(ActorRequest::User, add(&correction)));
+        assert!(plan(add(&outsider)).is_err());
+        assert!(plan(add(&outside_correction)).is_err());
+        forbidden(t.mv(&correction, OnQueue));
+
+        let tasks = plan(add(&correction)).unwrap().tasks;
+        assert_eq!(tasks.len(), 2);
+        assert!(tasks.iter().any(|task| task.id == parent.id));
+        assert!(tasks.iter().any(|task| task.id == correction.id));
+        t.mv(&parent, OnQueue).unwrap();
+        t.mv(&correction, OnQueue).unwrap();
+        assert_eq!(plan(add(&correction)).unwrap().tasks.len(), 2, "a retry keeps the same scope");
+        assert_eq!(t.events(&correction).iter().filter(|event| event.meta["plan"] == run).count(), 1);
+        forbidden(t.mv(&outside_correction, OnQueue));
+        t.mv_with_reason(&correction, Backlog, "cancel: no longer needed").unwrap();
+        t.mv_with_reason(&parent, Backlog, "cancel: no longer needed").unwrap();
+        plan(ExecutionPlanAction::Finish { run: run.into(), summary: "Closed stack".into() }).unwrap();
+        assert!(plan(add(&after_closure)).is_err());
+        assert_eq!(plan(activate(&[&parent, &correction])).unwrap().tasks.len(), 2);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
     /// A team whose workspace is `ws`.
     fn team_in(ws: &str) -> Team {
         let hub = hub();
