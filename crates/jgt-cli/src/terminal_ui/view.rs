@@ -46,7 +46,7 @@ impl ThemeName {
                 0x78d9ed, 0x4edea3, 0xe0a63a, 0xffb4ab,
             ],
             Self::TokyoNight => [
-                0x1a1b26, 0x16161e, 0x414868, 0xc0caf5, 0x898fb1, 0xbb9af7, 0x342d4e, 0x7aa2f7,
+                0x1c1d26, 0x222430, 0x414868, 0xc0caf5, 0x787c99, 0xbb9af7, 0x342d4e, 0x7aa2f7,
                 0x7dcfff, 0x9ece6a, 0xe0af68, 0xf7768e,
             ],
             Self::Dracula => [
@@ -177,34 +177,6 @@ fn sanitized_lines(text: &str) -> Vec<Line<'static>> {
     text.lines().map(|line| Line::from(clean(line))).collect()
 }
 
-fn compact(text: &str) -> String {
-    text.split_whitespace()
-        .map(|word| {
-            let count = word.chars().count();
-            let hash = (count == 40 || count == 64) && word.bytes().all(|b| b.is_ascii_hexdigit());
-            let id = count == 26
-                && word
-                    .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
-            if (hash || id) && count > 8 {
-                format!("{}…", &word[..8])
-            } else if count > 40 && word.contains('/') {
-                let tail: String = word
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(word)
-                    .chars()
-                    .take(32)
-                    .collect();
-                format!("…/{tail}")
-            } else {
-                clean(word)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     let p = app.theme.colors();
@@ -214,6 +186,13 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     );
     if area.width < 34 || area.height < 12 {
         frame.render_widget(Paragraph::new("Resize to at least 34 × 12. q quits."), area);
+        return;
+    }
+    if app.page == Page::Coordinator {
+        coordinator_view(frame, area, app, p);
+        if let Some(dialog) = &mut app.dialog {
+            draw_dialog(frame, area, dialog, p, &app.tasks, app.team_type);
+        }
         return;
     }
     let [head, body, foot] = Layout::vertical([
@@ -248,7 +227,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     let [content, composer] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(composer_size)]).areas(main);
     match app.page {
-        Page::Coordinator => stream(frame, content, app, p),
+        Page::Coordinator => unreachable!(),
         Page::Workers => worker(frame, content, app, p),
         Page::Board if app.task_key.is_some() => task(frame, content, app, p),
         Page::Board => board(frame, content, app, p),
@@ -262,6 +241,114 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     if let Some(dialog) = &mut app.dialog {
         draw_dialog(frame, area, dialog, p, &app.tasks, app.team_type);
     }
+}
+
+fn chat_width(area: Rect) -> Rect {
+    let width = area.width.saturating_sub(2).min(112);
+    Rect::new(area.x + (area.width - width) / 2, area.y, width, area.height)
+}
+
+fn coordinator_view(frame: &mut Frame, area: Rect, app: &mut App, p: Colors) {
+    let narrow = chat_width(area).width < 46;
+    let status = app.notice.as_deref().filter(|text| !text.is_empty()).map(clean)
+        .or_else(|| (!app.filter.is_empty()).then(|| format!("Filter /{}", clean(&app.filter))));
+    let [head, _, body, foot] = Layout::vertical([
+        Constraint::Length(1), Constraint::Length(1), Constraint::Min(0),
+        Constraint::Length(2 + u16::from(narrow) + u16::from(status.is_some())),
+    ]).areas(area);
+
+    let head = chat_width(head);
+    let name = app.coordinator.title.as_deref().filter(|name| !name.trim().is_empty())
+        .unwrap_or("Coordinator");
+    let state = if app.connected {
+        app.coordinator.status.to_string()
+    } else if narrow {
+        "offline".into()
+    } else {
+        "reconnecting".into()
+    };
+    let state_color = if !app.connected { p.warning } else if app.coordinator.status.is_connected() { p.success } else { p.muted };
+    let state = format!("● {state}");
+    let provider = match (narrow, app.coordinator.harness.label()) {
+        (true, "Claude Code") => "Claude",
+        (_, label) => label,
+    };
+    let provider = Line::from(p.muted(format!(" · {provider}")));
+    let name = Line::from(p.label(clean(name), p.accent));
+    let state_width = state.chars().count() as u16;
+    let available = head.width.saturating_sub(state_width + provider.width() as u16 + 1);
+    let [identity, provider_area, execution] = Layout::horizontal([
+        Constraint::Length(available.min(name.width().min(u16::MAX as usize) as u16)),
+        Constraint::Min(0), Constraint::Length(state_width),
+    ]).areas(head);
+    frame.render_widget(Paragraph::new(name), identity);
+    frame.render_widget(Paragraph::new(provider), provider_area);
+    frame.render_widget(Paragraph::new(Span::styled(state, Style::new().fg(state_color))), execution);
+
+    let body = if app.sidebar_focus {
+        let [nav, chat] = Layout::horizontal([
+            Constraint::Length((body.width / 3).clamp(14, 30)), Constraint::Min(0),
+        ]).spacing(1).areas(body);
+        sidebar(frame, nav, app, p);
+        chat
+    } else { body };
+    let body = chat_width(body);
+    let empty_draft = Editor::default();
+    let editor = app.draft().unwrap_or(&empty_draft);
+    let draft_lines = app.drafting.then(|| editor_lines(editor, p));
+    let composer_rows = draft_lines.as_ref().map_or(0, |lines| {
+        Paragraph::new(lines.clone()).wrap(Wrap { trim: false })
+            .line_count(body.width.saturating_sub(2)).clamp(1, 4) as u16
+    });
+    let [conversation, _, composer] = Layout::vertical([
+        Constraint::Min(0), Constraint::Length(u16::from(app.drafting)),
+        Constraint::Length(composer_rows),
+    ]).areas(body);
+    stream(frame, conversation, app, p);
+    if let Some(lines) = draft_lines {
+        let [prompt, input] = Layout::horizontal([Constraint::Length(2), Constraint::Min(0)]).areas(composer);
+        frame.render_widget(Paragraph::new(p.label("›", p.success)), prompt);
+        let editor = app.draft().unwrap_or(&empty_draft);
+        let mut prefix: String = editor.text[..editor.cursor].iter().collect();
+        prefix.push(' ');
+        let wrap = Wrap { trim: false };
+        let scroll = paragraph_height(&Paragraph::new(sanitized_lines(&prefix)).wrap(wrap), input) as u16;
+        frame.render_widget(Paragraph::new(lines).wrap(wrap).scroll((scroll, 0)), input);
+    }
+
+    let foot = chat_width(foot);
+    let (mode, mode_color, hint, keys) = if app.drafting {
+        ("INSERT", p.success, "", "Enter Send   Alt+Enter New line   Esc Back")
+    } else if app.sidebar_focus {
+        ("NORMAL", p.accent, "Press i to write a message", "↑↓ Select   Enter Open   Tab Chat   ? Help")
+    } else if app.event_overflow > 0 {
+        ("NORMAL", p.accent, "Press i to write a message", "Enter to read full message   PgUp/PgDn Scroll   y Copy   o Links   ? Help")
+    } else if foot.width < 51 {
+        ("NORMAL", p.accent, "Press i to write a message", "↑↓ Select  y Copy  o Links  ? Help")
+    } else {
+        ("NORMAL", p.accent, "Press i to write a message", "↑↓ Select   Enter Open   y Copy   o Links   ? Help")
+    };
+    let mut footer = vec![Line::from(p.label(mode, mode_color))];
+    if narrow {
+        if app.drafting {
+            footer.push(Line::from(p.muted("Enter Send   Esc Back")));
+            footer.push(Line::from(p.muted("Alt+Enter New line")));
+        } else {
+            footer.push(Line::from(Span::raw(hint)));
+            footer.push(Line::from(p.muted(if app.event_overflow > 0 && !app.sidebar_focus {
+                "Enter to read full message"
+            } else { keys })));
+        }
+    } else {
+        if !hint.is_empty() {
+            footer[0].spans.push(Span::raw(format!("  {hint}")));
+        }
+        footer.push(Line::from(p.muted(keys)));
+    }
+    if let Some(status) = status {
+        footer.push(Line::from(p.muted(status)));
+    }
+    frame.render_widget(Paragraph::new(footer), foot);
 }
 
 fn header(frame: &mut Frame, area: Rect, app: &App, p: Colors) {
@@ -395,91 +482,47 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App, p: Colors) {
 }
 
 fn entry_lines(entry: &Entry, selected: bool, p: Colors) -> Vec<Line<'static>> {
-    let color = match entry.source {
-        Source::User => p.text,
-        Source::Coordinator => p.accent,
-        Source::Worker => p.worker,
-        Source::Reviewer => p.reviewer,
-        Source::System => p.muted,
-    };
-    let marker = if selected { "▌" } else { "│" };
-    let header = |label: String| {
-        Line::from(vec![
-            p.label(format!(" {marker} "), color),
-            p.muted(format!("{}  ", time(entry.at))),
-            p.label(format!("[{}] ", clean(&entry.label)), color),
-            Span::raw(label),
-        ])
-    };
-    if matches!(entry.source, Source::Worker | Source::Reviewer) {
-        let mut lines = entry.body.lines();
-        let title = lines
-            .next()
-            .unwrap_or_default()
-            .trim_start_matches("[jg-team-dev] ")
-            .trim_start_matches("Worker ")
-            .replace("**", "");
-        let mut result = vec![header(compact(&title))];
-        for line in lines
-            .map(str::trim)
-            .filter(|line| {
-                line.starts_with("Status:")
-                    || line.starts_with("Summary:")
-                    || line.starts_with("Decision:")
-                    || line.starts_with("Findings:")
-            })
-            .take(3)
-        {
-            let lower = line.to_ascii_lowercase();
-            let status_color = if lower.contains("approved") || lower.contains("completed") {
-                p.success
-            } else if lower.contains("blocked")
-                || lower.contains("failed")
-                || lower.contains("changes_requested")
-            {
-                p.danger
-            } else {
-                p.text
+    let (label, color) = match entry.activity {
+        Some(ChatActivity::TaskCreated) => ("Task created", p.success),
+        Some(ChatActivity::Blocked) => ("Blocked", p.warning),
+        Some(ChatActivity::Approval) => ("Approval requested", p.warning),
+        Some(ChatActivity::Question) => ("Question", p.warning),
+        Some(ChatActivity::Error) => ("Error", p.danger),
+        None => {
+            let color = match entry.source {
+                Source::Coordinator => p.accent,
+                Source::User | Source::Reviewer => p.reviewer,
+                Source::Worker => p.worker,
+                Source::System => p.muted,
             };
-            result.push(Line::from(vec![
-                p.label(format!(" {marker} "), color),
-                Span::styled(
-                    format!("       {}", compact(line)),
-                    Style::new().fg(status_color),
-                ),
-            ]));
+            (entry.label.as_str(), color)
         }
-        return result;
+    };
+    let author = Style::new().fg(color).bold();
+    let author = if selected { author.bg(p.selection) } else { author };
+    let mut lines = vec![Line::from(vec![
+        Span::styled(clean(label), author),
+        p.muted(format!("  {}", time(entry.at))),
+    ])];
+    if entry.activity.is_some() || entry.source == Source::System {
+        lines.extend(sanitized_lines(&entry.body));
+    } else {
+        lines.extend(markdown::render(&entry.body, p.accent, p.reviewer, p.panel).lines);
     }
-
-    let mut lines = entry.body.lines();
-    let mut result = vec![header(clean(lines.next().unwrap_or_default()))];
-    for line in lines {
-        result.push(Line::from(vec![
-            p.label(format!(" {marker} "), color),
-            Span::raw(format!("       {}", clean(line))),
-        ]));
-    }
-    result
+    lines
 }
 
-fn stream(frame: &mut Frame, area: Rect, app: &App, p: Colors) {
-    let title = format!(
-        "COORDINATOR · {} · {}",
-        app.coordinator.harness.label(),
-        app.coordinator.status
-    );
-    let block = p.block(title, app.page == Page::Coordinator && !app.sidebar_focus);
-    let inner = block.inner(area);
+pub(super) fn message_links(text: &str) -> Vec<markdown::Link> {
+    markdown::render(text, Color::Reset, Color::Reset, Color::Reset).links
+}
+
+fn stream(frame: &mut Frame, area: Rect, app: &mut App, p: Colors) {
     let events = app.visible_events();
     if events.is_empty() {
-        frame.render_widget(block, area);
-        let text = if app.filter.is_empty() {
-            " Send a message to the Coordinator."
-        } else {
-            " No matching events."
-        };
-        frame.render_widget(Paragraph::new(p.muted(text)), inner);
+        if !app.filter.is_empty() {
+            frame.render_widget(Paragraph::new(p.muted("No matching messages.")), area);
+        }
+        app.event_overflow = 0;
         return;
     }
     let selected = if app.event_follow {
@@ -492,32 +535,51 @@ fn stream(frame: &mut Frame, area: Rect, app: &App, p: Colors) {
     let mut selected_rows = 0;
     let wrap = Wrap { trim: false };
     for (index, entry) in events.iter().enumerate().take(selected + 1).rev() {
-        let lines = Text::from(entry_lines(entry, index == selected, p));
-        let height = Paragraph::new(lines.clone()).wrap(wrap).line_count(inner.width);
+        let text = Text::from(entry_lines(entry, index == selected, p));
+        let sent = entry.source == Source::User;
+        let width = if sent {
+            let limit = area.width - area.width / 5;
+            text.width().min(limit as usize).max(1) as u16
+        } else {
+            area.width
+        };
+        let x = if sent { area.right() - width } else { area.x };
+        let paragraph = Paragraph::new(text).wrap(wrap);
+        let height = paragraph.line_count(width);
         if index == selected {
             selected_rows = height;
         }
         rows += height + usize::from(!entries.is_empty());
-        entries.push(lines.lines);
-        if rows >= inner.height as usize {
+        entries.push((paragraph, x, width, height));
+        if rows >= area.height as usize {
             break;
         }
     }
-    let mut lines = Vec::new();
-    for entry in entries.into_iter().rev() {
-        if !lines.is_empty() {
-            lines.push(Line::default());
-        }
-        lines.extend(entry);
-    }
-    let paragraph = Paragraph::new(lines).wrap(wrap);
-    let (block, scroll) = if selected_rows > inner.height as usize {
-        (block.title_bottom(Line::from(p.muted(" Enter to read full message "))), 0)
+    app.event_overflow = selected_rows.saturating_sub(area.height as usize).min(u16::MAX as usize);
+    app.event_scroll = app.event_scroll.min(app.event_overflow);
+    let mut scroll = if app.event_overflow > 0 {
+        app.event_scroll
     } else {
-        (block, paragraph_height(&paragraph, inner) as u16)
+        rows.saturating_sub(area.height as usize).min(u16::MAX as usize)
     };
-    frame.render_widget(block, area);
-    frame.render_widget(paragraph.scroll((scroll, 0)), inner);
+    let mut y = area.y;
+    for (paragraph, x, width, height) in entries.into_iter().rev() {
+        let hidden = scroll.min(height);
+        scroll -= hidden;
+        let visible = (height - hidden).min((area.bottom() - y) as usize) as u16;
+        if visible > 0 {
+            frame.render_widget(paragraph.scroll((hidden as u16, 0)), Rect::new(x, y, width, visible));
+            y += visible;
+        }
+        if y == area.bottom() {
+            break;
+        }
+        if scroll == 0 {
+            y += 1;
+        } else {
+            scroll -= 1;
+        }
+    }
 }
 
 fn worker(frame: &mut Frame, area: Rect, app: &mut App, p: Colors) {
@@ -1069,6 +1131,7 @@ fn draw_dialog(
         Dialog::NewTask(_) => "NEW BACKLOG TASK".into(),
         Dialog::EditAgent(agent) => format!("EDIT {}", agent.role),
         Dialog::MoveTask { key, .. } => format!("MOVE {key}"),
+        Dialog::Links { .. } => "MESSAGE LINKS".into(),
         Dialog::Detail { title, .. } => clean(title),
     };
     let height = match dialog {
@@ -1078,6 +1141,7 @@ fn draw_dialog(
         Dialog::EditAgent(_) => 12,
         Dialog::MoveTask { .. } => 15,
         Dialog::Help => 16,
+        Dialog::Links { links, .. } => links.len().min(12) as u16 + 2,
         Dialog::Detail { .. } => area.height.saturating_sub(6),
     }
     .min(area.height.saturating_sub(2));
@@ -1099,17 +1163,24 @@ fn draw_dialog(
     let mut block = p.block(title, true);
     if matches!(dialog, Dialog::Detail { .. }) {
         block = block.title_bottom(Line::from(p.muted(" y Copy · Esc Close ")));
+    } else if matches!(dialog, Dialog::Links { .. }) {
+        block = block.title_bottom(Line::from(p.muted(" Enter Open · Esc Close ")));
     }
     let inner = block.inner(dialog_area);
     frame.render_widget(block, dialog_area);
     match dialog {
+        Dialog::Links { links, selected } => {
+            let mut state = ListState::default().with_selected(Some(*selected));
+            let items = links.iter().map(|link| ListItem::new(link.label.as_str()));
+            frame.render_stateful_widget(List::new(items).highlight_style(p.selected()), inner, &mut state);
+        }
         Dialog::Detail { text, scroll, .. } => {
             let paragraph = Paragraph::new(sanitized_lines(text)).wrap(Wrap { trim: false });
             *scroll = (*scroll).min(paragraph_height(&paragraph, inner));
             frame.render_widget(paragraph.scroll((*scroll as u16, 0)), inner);
         }
         Dialog::Help => frame.render_widget(Paragraph::new(sanitized_lines(
-            " Tab                     Switch panel\n j/k or ↑/↓              Select or scroll\n h/l or ←/→              Columns or worker tabs\n Enter                   Open selection\n y                       Copy selected message or open detail\n i / Esc                 Compose / return\n Enter / Alt+Enter       Send / insert new line\n b / e / c / w           Board / IDE / Coordinator / Workers\n s                       Settings\n 1–4 / [ and ]           Worker tabs / previous and next worker\n v / f                   Full result / follow logs\n / / Ctrl+P              Search / commands and themes\n n / m                   Create or move a task on the Board\n q / Ctrl+D              Detach")).wrap(Wrap { trim: false }), inner),
+            " Tab                     Switch panel\n j/k or ↑/↓              Select or scroll\n h/l or ←/→              Columns or worker tabs\n Enter / o               Open selection / show links\n y                       Copy selected message or open detail\n i / Esc                 Compose / return\n Enter / Alt+Enter       Send / insert new line\n b / e / c / w           Board / IDE / Coordinator / Workers\n s                       Settings\n 1–4 / [ and ]           Worker tabs / previous and next worker\n v / f                   Full result / follow logs\n / / Ctrl+P              Search / commands and themes\n n / m                   Create or move a task on the Board\n q / Ctrl+D              Detach")).wrap(Wrap { trim: false }), inner),
         Dialog::EditAgent(agent) => edit_agent(frame, inner, agent, p),
         Dialog::Search(editor) | Dialog::NewTask(editor) => {
             let mut lines = editor_lines(editor, p);

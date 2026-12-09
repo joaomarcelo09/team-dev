@@ -89,8 +89,18 @@ pub(crate) fn clean(text: &str) -> String {
     text.chars().filter(|c| !c.is_control() && !matches!(*c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChatActivity {
+    TaskCreated,
+    Blocked,
+    Approval,
+    Question,
+    Error,
+}
+
 pub(crate) enum UiEvent {
     Notice(String),
+    Activity(ChatActivity, String),
     Message(Message),
     Workspace {
         coordinator: Option<Session>,
@@ -159,12 +169,12 @@ async fn network(
                         let result = crate::commands::queue_message(&client, &worker, &text).await;
                         let notice = match result {
                             Ok(message) => match crate::commands::wake_disconnected(&client, &worker).await {
-                                Ok(_) => format!("Message #{} queued for {}.", message.id, worker.display_name()),
-                                Err(error) => format!("Message #{} queued. Could not wake the worker: {error:#}", message.id),
+                                Ok(_) => UiEvent::Notice(format!("Message #{} queued for {}.", message.id, worker.display_name())),
+                                Err(error) => UiEvent::Activity(ChatActivity::Error, format!("Message #{} queued. Could not wake the worker: {error:#}", message.id)),
                             },
-                            Err(error) => format!("Could not send: {error:#}. Check history before retrying."),
+                            Err(error) => UiEvent::Activity(ChatActivity::Error, format!("Could not send: {error:#}. Check history before retrying.")),
                         };
-                        let _ = events.send(UiEvent::Notice(notice));
+                        let _ = events.send(notice);
                         continue;
                     }
                 };
@@ -173,7 +183,7 @@ async fn network(
                         activity.statuses.insert(turn.id, turn.status);
                     }
                     Ok(None) => { let _ = events.send(UiEvent::Notice("Answer accepted.".into())); }
-                    Err(error) => { let _ = events.send(UiEvent::Notice(format!("Could not send: {error:#}. If the connection failed, check history before retrying."))); }
+                    Err(error) => { let _ = events.send(UiEvent::Activity(ChatActivity::Error, format!("Could not send: {error:#}. If the connection failed, check history before retrying."))); }
                 }
             }
             _ = interval.tick() => {
@@ -283,7 +293,8 @@ async fn refresh(
         if let (Some(question), Some(turn)) = (&message.question, item.turn_id) {
             if question.status == QuestionStatus::Pending {
                 questions.insert(question.id.clone(), turn);
-                let _ = events.send(UiEvent::Notice(format!(
+                let activity = if question.kind == MessageKind::Permission { ChatActivity::Approval } else { ChatActivity::Question };
+                let _ = events.send(UiEvent::Activity(activity, format!(
                     "Question [{}]: {}\nOptions: {}\nAnswer with /answer {} <text>",
                     question.id,
                     question.prompt,
@@ -329,7 +340,7 @@ async fn refresh(
             } else {
                 "Workspace"
             };
-            let _ = events.send(UiEvent::Notice(format!(
+            let _ = events.send(UiEvent::Activity(ChatActivity::Error, format!(
                 "{source} turn {} {}.", turn.id, turn.status
             )));
         }
@@ -490,7 +501,7 @@ mod tests {
         let mut worker_messages = 0;
         while let Ok(event) = received.try_recv() {
             match event {
-                UiEvent::Notice(text) => notices.push(text),
+                UiEvent::Notice(text) | UiEvent::Activity(_, text) => notices.push(text),
                 UiEvent::Message(message) if message.body == "worker result" => worker_messages += 1,
                 _ => {}
             }
@@ -542,7 +553,7 @@ mod tests {
         let (events, mut received) = mpsc::unbounded_channel();
         let task = tokio::spawn(network(HubClient::new(socket.clone()), PathBuf::from("/workspace"), "s".into(), "c".into(), false, command_rx, events));
         loop {
-            if let Some(UiEvent::Notice(text)) = received.recv().await {
+            if let Some(UiEvent::Activity(ChatActivity::Approval, text)) = received.recv().await {
                 if text.starts_with("Question [q1]") { break; }
             }
         }
@@ -552,7 +563,7 @@ mod tests {
         drop(commands);
         let mut notices = Vec::new();
         while let Some(event) = received.recv().await {
-            if let UiEvent::Notice(text) = event { notices.push(text); }
+            if let UiEvent::Notice(text) | UiEvent::Activity(_, text) = event { notices.push(text); }
         }
         task.await.unwrap();
         let posts = server.await.unwrap();
@@ -572,7 +583,7 @@ mod tests {
         let task = tokio::spawn(network(HubClient::new(PathBuf::from("/nonexistent")), PathBuf::from("/workspace"), "s".into(), "c".into(), false, command_rx, events));
         let mut notices = Vec::new();
         while let Some(event) = received.recv().await {
-            if let UiEvent::Notice(text) = event { notices.push(text); }
+            if let UiEvent::Notice(text) | UiEvent::Activity(_, text) = event { notices.push(text); }
         }
         task.await.unwrap();
         assert!(notices.iter().any(|text| text.contains("Could not send:") && text.contains("question is not pending")));
