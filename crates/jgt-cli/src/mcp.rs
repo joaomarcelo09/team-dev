@@ -1003,7 +1003,8 @@ impl JgtMcp {
 
     #[tool(
         description = "Coordinator only. Create an implementation card in Backlog. Use parent for a \
-        subtask or review follow-up. Activate the plan with its card keys before queueing the cards."
+        subtask or review follow-up. Activate the plan with its card keys before queueing the cards. \
+        To include a new follow-up with an in-plan parent after activation, use run plan-add-follow-up."
     )]
     async fn task_create(
         &self,

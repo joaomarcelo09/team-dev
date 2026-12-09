@@ -533,6 +533,7 @@ pub struct ExecutionPlanRequest {
 pub enum ExecutionPlanAction {
     Show { run: Option<String> },
     Activate { run: String, tasks: Vec<String> },
+    AddFollowUp { run: String, task: String },
     Finish { run: String, summary: String },
 }
 

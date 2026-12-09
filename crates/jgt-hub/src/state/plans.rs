@@ -1,7 +1,7 @@
 use super::{Hub, HubError, HubResult, board::normalize_workspace};
 use crate::db::Board;
 use jgt_core::{
-    Actor, Session, Task, TaskStatus,
+    Actor, Session, Task, TaskEventKind, TaskStatus,
     api::{ExecutionPlan, ExecutionPlanAction, ExecutionPlanRequest},
     confined::{self, WriteMode},
     now_ms, parse_task_key,
@@ -251,6 +251,48 @@ impl Hub {
                             params![workspace, run, id],
                         )?;
                     }
+                    (run, None)
+                }
+                ExecutionPlanAction::AddFollowUp { run, task } => {
+                    if current.as_ref() != Some(&run) {
+                        return Err(HubError::Conflict("this is not the active execution plan".into()));
+                    }
+                    let number = parse_task_key(&task)
+                        .ok_or_else(|| HubError::BadRequest(format!("invalid task key {task}")))?;
+                    let follow_up = board.task_by_key(&workspace, number)?
+                        .ok_or(HubError::NotFound("follow-up task"))?;
+                    let members = plan_tasks(board, &workspace, &run)?;
+                    if members.iter().any(|member| member.id == follow_up.id) {
+                        return Ok(ExecutionPlan { run, tasks: members, summary: None });
+                    }
+                    let parent = members.iter()
+                        .find(|member| Some(member.id.as_str()) == follow_up.parent_id.as_deref())
+                        .ok_or_else(|| HubError::Conflict(format!(
+                            "{} must be linked to a parent in the active plan", follow_up.key,
+                        )))?;
+                    let previously_planned = board.c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM execution_plan_tasks WHERE workspace = ?1 AND task_id = ?2)",
+                        params![workspace, follow_up.id], |row| row.get::<_, bool>(0),
+                    )?;
+                    if follow_up.status != TaskStatus::Backlog
+                        || follow_up.archived
+                        || follow_up.current_worker.is_some()
+                        || follow_up.run_id.is_some()
+                        || previously_planned
+                    {
+                        return Err(HubError::Conflict(format!(
+                            "{} must be a new Backlog card with no prior plan or run", follow_up.key,
+                        )));
+                    }
+                    board.c.execute(
+                        "INSERT INTO execution_plan_tasks(workspace, run, task_id) VALUES (?1, ?2, ?3)",
+                        params![workspace, run, follow_up.id],
+                    )?;
+                    board.insert_event(
+                        &follow_up.id, TaskEventKind::Comment, &actor,
+                        &format!("Added to the active plan as a follow-up to {}", parent.key),
+                        &json!({"plan": run, "parent": parent.key}),
+                    )?;
                     (run, None)
                 }
                 ExecutionPlanAction::Finish { run, summary } => {

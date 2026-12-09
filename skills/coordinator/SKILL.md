@@ -75,6 +75,11 @@ explicitly asks for planning only, deliver the spec and finish the planning run 
    and start eligible work immediately. Use `jg-team-dev run plan-show` to recover the active
    scope after a restart. Keep all queueing, editing, pausing, cancelling and deletion within
    that scope.
+   If approved work needs a separate implementation correction or split after activation,
+   create a new Backlog card with its in-plan parent, and run
+   `jg-team-dev run plan-add-follow-up --run <planning-run> JGT-n` before editing or queueing
+   it. Keep the same outcome and record the additional card in the plan mapping. Use the
+   complete updated card list if you later reactivate the plan.
 4. Run each card through its own task run and the existing coder, reviewer, Git-coder and CI
    flow. Resolve routine choices from the spec and record assumptions. If an unresolved issue
    stops work on a card, move it to Blocked with the exact reason and continue other eligible
