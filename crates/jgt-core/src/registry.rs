@@ -43,7 +43,11 @@ pub fn independent_only(data_dir: &Path) -> io::Result<bool> {
 pub fn enable_independent_only(data_dir: &Path) -> io::Result<()> {
     let _lock = RegistryLock::acquire(data_dir)?;
     let mut teams = load_for_update(data_dir)?;
-    if teams.values().any(|mode| *mode == TeamType::Default) {
+    let old_len = teams.len();
+    let home = canonical(&crate::paths::home_dir());
+    teams.retain(|project, _| !home.starts_with(project));
+    let legacy_modes = teams.values().any(|mode| *mode == TeamType::Default);
+    if legacy_modes {
         let shadowed: Vec<_> = teams.iter().filter_map(|(path, mode)| {
             (*mode == TeamType::Default
                 && owner_for_path(&teams, path).is_some_and(|(owner, _)| owner != path))
@@ -53,6 +57,8 @@ pub fn enable_independent_only(data_dir: &Path) -> io::Result<()> {
             teams.remove(&path);
         }
         teams.values_mut().for_each(|mode| *mode = TeamType::Independent);
+    }
+    if legacy_modes || teams.len() != old_len {
         save(data_dir, &teams)?;
     }
     if !independent_only(data_dir)? {
@@ -173,19 +179,15 @@ fn owner_for_path<'a>(
     teams: &'a BTreeMap<PathBuf, TeamType>,
     path: &Path,
 ) -> Option<(&'a PathBuf, TeamType)> {
-    let independent = teams
+    let home = canonical(&crate::paths::home_dir());
+    let matches = teams
         .iter()
-        .filter(|(project, team_type)| {
-            path.starts_with(project) && **team_type == TeamType::Independent
-        })
+        .filter(|(project, _)| path.starts_with(project) && !home.starts_with(project));
+    let independent = matches.clone()
+        .filter(|(_, team_type)| **team_type == TeamType::Independent)
         .max_by_key(|(project, _)| project.components().count());
     independent
-        .or_else(|| {
-            teams
-                .iter()
-                .filter(|(project, _)| path.starts_with(project))
-                .max_by_key(|(project, _)| project.components().count())
-        })
+        .or_else(|| matches.max_by_key(|(project, _)| project.components().count()))
         .map(|(project, team_type)| (project, *team_type))
 }
 
@@ -194,12 +196,23 @@ fn fallback_project(path: &Path) -> PathBuf {
     canonical(Path::new(crate::team::project_folder(&path)))
 }
 
-fn unregistered_project<F>(path: &Path, team_type_for_project: &F) -> (PathBuf, TeamType)
+fn workspace_ancestors<'a>(path: &'a Path, home: &'a Path) -> impl Iterator<Item = &'a Path> {
+    path.ancestors().take_while(move |ancestor| !home.starts_with(ancestor))
+}
+
+fn require_workspace_root(project: &Path) -> io::Result<()> {
+    if canonical(&crate::paths::home_dir()).starts_with(project) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "a workspace cannot be the home directory or contain it"));
+    }
+    Ok(())
+}
+
+fn unregistered_project<F>(path: &Path, home: &Path, team_type_for_project: &F) -> (PathBuf, TeamType)
 where
     F: Fn(&Path) -> TeamType,
 {
     let project = fallback_project(path);
-    for ancestor in project.ancestors() {
+    for ancestor in workspace_ancestors(&project, home) {
         let ancestor = canonical(ancestor);
         if ancestor.join(".team/config.toml").is_file()
             && team_type_for_project(&ancestor) == TeamType::Independent
@@ -248,6 +261,7 @@ pub fn set_team_type(data_dir: &Path, project: &Path, team_type: TeamType) -> io
     let _lock = RegistryLock::acquire(data_dir)?;
     require_supported_type(data_dir, team_type)?;
     let project = canonical(project);
+    require_workspace_root(&project)?;
     let mut teams = load_for_update(data_dir)?;
     pause_update_after_load();
     teams.insert(project, team_type);
@@ -268,6 +282,7 @@ pub fn register_team_type(data_dir: &Path, project: &Path, team_type: TeamType) 
     let _lock = RegistryLock::acquire(data_dir)?;
     require_supported_type(data_dir, team_type)?;
     let project = canonical(project);
+    require_workspace_root(&project)?;
     let mut teams = load_for_update(data_dir)?;
     if let Some((_, existing)) = owner_for_path(&teams, &project) {
         return Ok(existing);
@@ -292,13 +307,15 @@ pub fn register_terminal_workspace(data_dir: &Path, folder: &Path) -> io::Result
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "workspace path must be valid UTF-8"));
     }
     let folder = fallback_project(&folder);
+    require_workspace_root(&folder)?;
     let _lock = RegistryLock::acquire(data_dir)?;
     let mut teams = load_for_update(data_dir)?;
     if let Some((owner, team_type)) = owner_for_path(&teams, &folder) {
         return Ok((owner.clone(), team_type));
     }
-    let (independent_project, independent_type) = unregistered_project(&folder, &crate::config::project_type);
-    let existing = folder.ancestors().find(|path| path.join(".team").is_dir());
+    let home = canonical(&crate::paths::home_dir());
+    let (independent_project, independent_type) = unregistered_project(&folder, &home, &crate::config::project_type);
+    let existing = workspace_ancestors(&folder, &home).find(|path| path.join(".team").is_dir());
     let (project, mut team_type) = if independent_type == TeamType::Independent {
         (independent_project, independent_type)
     } else if let Some(project) = existing {
@@ -333,7 +350,9 @@ where
     if let Some((_, team_type)) = owner_for_path(&teams, &path) {
         return Ok(team_type);
     }
-    let (project, mut team_type) = unregistered_project(&path, &team_type_for_project);
+    let home = canonical(&crate::paths::home_dir());
+    let (project, mut team_type) = unregistered_project(&path, &home, &team_type_for_project);
+    require_workspace_root(&project)?;
     if independent_only(data_dir)? {
         team_type = TeamType::Independent;
     }
@@ -360,12 +379,13 @@ where
     if let Some((_, team_type)) = owner_for_path(&teams, &path) {
         return Ok(team_type);
     }
-    let (project, team_type) = unregistered_project(&path, &team_type_for_project);
+    let home = canonical(&crate::paths::home_dir());
+    let (project, team_type) = unregistered_project(&path, &home, &team_type_for_project);
     if independent_only(data_dir)? && team_type == TeamType::Default {
         // Stay fail-closed without registering arbitrary folders just because they were queried.
         return Ok(TeamType::Independent);
     }
-    if team_type == TeamType::Independent {
+    if team_type == TeamType::Independent && !home.starts_with(&project) {
         pause_update_after_load();
         teams.insert(project, team_type);
         save(data_dir, &teams)?;
@@ -395,8 +415,9 @@ where
     }
     let project = match owner_for_path(&teams, &path) {
         Some((project, _)) => project.clone(),
-        None => unregistered_project(&path, &team_type_for_project).0,
+        None => unregistered_project(&path, &canonical(&crate::paths::home_dir()), &team_type_for_project).0,
     };
+    require_workspace_root(&project)?;
     pause_update_after_load();
     teams.insert(project.clone(), team_type);
     save(data_dir, &teams)?;
@@ -683,6 +704,39 @@ mod tests {
             register_team_type_for_path(&data, &fresh, |_| TeamType::Default).unwrap(),
             TeamType::Independent,
         );
+    }
+
+    #[test]
+    fn home_config_cannot_claim_projects_under_home() {
+        let temp = TempDir::new();
+        let home = temp.0.join("home");
+        let project = home.join("code/game");
+        fs::create_dir_all(&project).unwrap();
+        write_project_type(&home, TeamType::Independent);
+        assert_eq!(
+            unregistered_project(&project, &home, &crate::config::project_type),
+            (project.clone(), TeamType::Default)
+        );
+        write_project_type(&project, TeamType::Independent);
+        assert_eq!(
+            unregistered_project(&project.join("src"), &home, &crate::config::project_type),
+            (project, TeamType::Independent)
+        );
+    }
+
+    #[test]
+    fn independent_upgrade_drops_invalid_existing_home_owner() {
+        let temp = TempDir::new();
+        let home = canonical(&crate::paths::home_dir());
+        let project = home.join("test-game-registry");
+        save(&temp.0, &BTreeMap::from([
+            (home.clone(), TeamType::Independent),
+            (project.clone(), TeamType::Default),
+        ])).unwrap();
+        assert_eq!(owning_project(&temp.0, &project).unwrap(), Some(project.clone()));
+        enable_independent_only(&temp.0).unwrap();
+        assert_eq!(team_type(&temp.0, &home).unwrap(), None);
+        assert_eq!(team_type(&temp.0, &project).unwrap(), Some(TeamType::Independent));
     }
 
     fn assert_nested_launch_is_independent(
