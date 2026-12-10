@@ -123,6 +123,19 @@ fn is_rust_usage_counter(path: &str, key: &str, value: &str) -> bool {
         && receiver.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
+fn is_javascript_member_reference(path: &str, value: &str) -> bool {
+    if !matches!(path.rsplit_once('.').map(|(_, extension)| extension),
+        Some("js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts")) {
+        return false;
+    }
+    let identifier = |name: &str| {
+        let mut bytes = name.bytes();
+        bytes.next().is_some_and(|first| first.is_ascii_alphabetic() || b"_$".contains(&first))
+            && bytes.all(|byte| byte.is_ascii_alphanumeric() || b"_$".contains(&byte))
+    };
+    value.split_once('.').is_some_and(|(receiver, member)| identifier(receiver) && identifier(member))
+}
+
 fn secret_line(path: &str, line: &str) -> bool {
     let upper = line.to_ascii_uppercase();
     if upper.contains("-----BEGIN ") && upper.contains("PRIVATE KEY-----") {
@@ -142,10 +155,11 @@ fn secret_line(path: &str, line: &str) -> bool {
     {
         return false;
     }
-    let value = value
-        .trim()
-        .trim_end_matches([',', ';'])
-        .trim_matches(['\'', '"']);
+    let value = value.trim().trim_end_matches([',', ';']).trim_end();
+    if is_javascript_member_reference(path, value) {
+        return false;
+    }
+    let value = value.trim_matches(['\'', '"']);
     let lower = value.to_ascii_lowercase();
     if value.len() < 8
         || value.contains(char::is_whitespace)
@@ -1450,5 +1464,14 @@ mod tests {
             assert!(repo.run(1).is_err());
             assert_eq!(head_commit(&repo.path).unwrap(), repo.base);
         }
+    }
+
+    #[test]
+    fn secret_checks_distinguish_typescript_callbacks_from_literals() {
+        assert!(!secret_line("src/api/http.ts", "updateToken = handlers.updateToken"));
+        assert!(!secret_line("src/auth.tsx", "updateToken = handlers.updateToken;"));
+        assert!(secret_line("src/api/http.ts", "updateToken = 'handlers.updateToken'"));
+        assert!(secret_line("src/api/http.ts", "const TOKEN = \"aaaaaaaaaaaaaaaa\";"));
+        assert!(secret_line("settings.env", "TOKEN=handlers.updateToken"));
     }
 }
