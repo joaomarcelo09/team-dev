@@ -497,11 +497,12 @@ fn validate_provider_command(command: &ProviderCommand) -> Result<(), ProviderCo
     let (host_key, valid_endpoint) = match command.program {
         "gh" => (
             "GH_HOST",
-            (command.argv.len() == 2
+            ((command.argv.len() == 2
                 || (command.argv.len() == 3 && command.argv[2] == "--include"))
                 && command.argv[0] == "api"
                 && valid_github_endpoint(&command.argv[1])
-                && (command.argv.len() == 2 || command.argv[1].contains("?per_page=100&page=")),
+                && (command.argv.len() == 2 || command.argv[1].contains("?per_page=100&page=")))
+                || valid_github_conflict_command(&command.argv),
         ),
         "glab" => (
             "GITLAB_HOST",
@@ -523,6 +524,27 @@ fn validate_provider_command(command: &ProviderCommand) -> Result<(), ProviderCo
         return Err(ProviderCommandError::InvalidCommand);
     }
     Ok(())
+}
+
+const GITHUB_CONFLICT_QUERY: &str = concat!(
+    "query=query($owner:String!,$name:String!,$number:Int!){",
+    "repository(owner:$owner,name:$name){nameWithOwner pullRequest(number:$number){",
+    "number state mergeable headRefName headRefOid headRepository{nameWithOwner} ",
+    "baseRepository{nameWithOwner} baseRefName baseRef{target{oid}}}}}",
+);
+
+fn valid_github_conflict_command(argv: &[String]) -> bool {
+    let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let ["api", "graphql", "-f", GITHUB_CONFLICT_QUERY, "-f", owner, "-f", name, "-F", number] = args.as_slice() else {
+        return false;
+    };
+    let (Some(owner), Some(name), Some(number)) = (
+        owner.strip_prefix("owner="), name.strip_prefix("name="), number.strip_prefix("number="),
+    ) else {
+        return false;
+    };
+    validate_repository_path(&format!("{owner}/{name}"), HostingProvider::GitHub).is_ok()
+        && valid_positive_number(number)
 }
 
 fn valid_github_endpoint(endpoint: &str) -> bool {
@@ -1457,23 +1479,29 @@ impl MergeVerifier for CliMergeVerifier {
         let repository = self.trusted_repository(&expected.workspace)?
             .ok_or(MergeVerificationError::Unavailable)?;
         let command = match repository.provider {
-            HostingProvider::GitHub => GitHubAdapter::lookup_command(&repository, expected)?,
+            HostingProvider::GitHub => GitHubAdapter::conflict_command(&repository, expected)?,
             HostingProvider::GitLab => return Err(MergeVerificationError::Unavailable),
         };
         let response = self.runner.run(&command).map_err(pipeline_command_error)?;
         let value: serde_json::Value = serde_json::from_str(&response)
             .map_err(|_| MergeVerificationError::ProviderError)?;
-        let observed_head = required_object(&value, "head")?;
-        let observed_base = required_object(&value, "base")?;
-        Ok(required_u64(&value, "number")? == expected.number
-            && required_string(&value, "state")? == "open"
-            && value["mergeable"].as_bool() == Some(false)
-            && required_string(observed_head, "sha")? == head
-            && required_string(observed_head, "ref")? == expected.branch
-            && required_string(observed_base, "sha")? == base
-            && required_string(observed_base, "ref")? == base_branch
-            && [observed_head, observed_base].into_iter().all(|branch|
-                branch["repo"]["full_name"].as_str() == Some(repository.repository.as_str()))
+        if value.get("errors").is_some_and(|errors| errors.as_array().is_none_or(|errors| !errors.is_empty())) {
+            return Err(MergeVerificationError::ProviderError);
+        }
+        let observed_repository = required_object(required_object(&value, "data")?, "repository")?;
+        let pr = required_object(observed_repository, "pullRequest")?;
+        // The PR's recorded base OID can stay pinned after the default branch advances.
+        let live_base = required_object(required_object(pr, "baseRef")?, "target")?;
+        Ok(required_string(observed_repository, "nameWithOwner")? == repository.repository
+            && required_u64(pr, "number")? == expected.number
+            && required_string(pr, "state")? == "OPEN"
+            && required_string(pr, "mergeable")? == "CONFLICTING"
+            && required_string(pr, "headRefOid")? == head
+            && required_string(pr, "headRefName")? == expected.branch
+            && required_string(live_base, "oid")? == base
+            && required_string(pr, "baseRefName")? == base_branch
+            && required_string(required_object(pr, "headRepository")?, "nameWithOwner")? == repository.repository
+            && required_string(required_object(pr, "baseRepository")?, "nameWithOwner")? == repository.repository
             && self.trusted_repository(&expected.workspace)? == Some(repository))
     }
 
@@ -1569,6 +1597,23 @@ pub(crate) struct ProviderCommand {
 pub(crate) struct GitHubAdapter;
 
 impl GitHubAdapter {
+    fn conflict_command(
+        trusted: &TrustedRepository,
+        expected: &ExpectedPullRequest,
+    ) -> Result<ProviderCommand, MergeVerificationError> {
+        trusted.validate_expected(expected, HostingProvider::GitHub)?;
+        let (owner, name) = trusted.repository.split_once('/').ok_or(MergeVerificationError::Unavailable)?;
+        Ok(ProviderCommand {
+            program: "gh",
+            argv: vec![
+                "api".into(), "graphql".into(), "-f".into(), GITHUB_CONFLICT_QUERY.into(),
+                "-f".into(), format!("owner={owner}"), "-f".into(), format!("name={name}"),
+                "-F".into(), format!("number={}", expected.number),
+            ],
+            environment: vec![("GH_HOST".into(), trusted.hostname.clone())],
+        })
+    }
+
     pub(crate) fn lookup_command(
         trusted: &TrustedRepository,
         expected: &ExpectedPullRequest,
@@ -1848,6 +1893,77 @@ mod adapter_tests {
         path::PathBuf,
         sync::{Arc, Mutex},
     };
+
+    #[test]
+    fn github_conflict_requires_the_live_base_and_matching_pr_identity() {
+        use serde_json::json;
+
+        struct Runner(serde_json::Value);
+        impl ProviderCommandRunner for Runner {
+            fn run(&self, command: &ProviderCommand) -> Result<String, ProviderCommandError> {
+                validate_provider_command(command)?;
+                assert_eq!(&command.argv[5..], ["owner=acme", "-f", "name=project", "-F", "number=42"]);
+                Ok(self.0.to_string())
+            }
+        }
+
+        let repository = trusted(HostingProvider::GitHub, "acme/project");
+        let expected = expected_for(HostingProvider::GitHub, "acme/project");
+        let head = "a".repeat(40);
+        let old_base = "b".repeat(40);
+        let live_base = "c".repeat(40);
+        let response = json!({
+            "data": {
+                "repository": {
+                    "nameWithOwner": "acme/project",
+                    "pullRequest": {
+                        "number": 42,
+                        "state": "OPEN",
+                        "mergeable": "CONFLICTING",
+                        "headRefName": expected.branch,
+                        "headRefOid": head,
+                        "headRepository": {"nameWithOwner": "acme/project"},
+                        "baseRepository": {"nameWithOwner": "acme/project"},
+                        "baseRefName": "main",
+                        "baseRefOid": old_base,
+                        "baseRef": {"target": {"oid": live_base}}
+                    }
+                }
+            }
+        });
+        let verify = |value, base: &str| {
+            let resolver = StaticResolver {
+                workspace: expected.workspace.clone(),
+                repository: Ok(Some(repository.clone())),
+                requests: Mutex::new(vec![]),
+            };
+            CliMergeVerifier::new(Arc::new(resolver), Arc::new(Runner(value)))
+                .merge_conflict(&expected, &head, base, "main")
+        };
+        assert_eq!(verify(response.clone(), &live_base), Ok(true));
+        assert_eq!(verify(response.clone(), &old_base), Ok(false));
+        for (field, value) in [
+            ("headRefOid", json!("d".repeat(40))),
+            ("mergeable", json!("UNKNOWN")),
+            ("state", json!("CLOSED")),
+            ("headRepository", json!({"nameWithOwner": "other/project"})),
+            ("baseRefName", json!("other-branch")),
+        ] {
+            let mut changed = response.clone();
+            changed["data"]["repository"]["pullRequest"][field] = value;
+            assert_eq!(verify(changed, &live_base), Ok(false), "{field}");
+        }
+        let mut missing_base = response.clone();
+        missing_base["data"]["repository"]["pullRequest"]["baseRef"] = serde_json::Value::Null;
+        assert_eq!(verify(missing_base, &live_base), Err(MergeVerificationError::ProviderError));
+        let mut partial = response;
+        partial["errors"] = json!([{"message": "partial response"}]);
+        assert_eq!(verify(partial, &live_base), Err(MergeVerificationError::ProviderError));
+
+        let mut command = GitHubAdapter::conflict_command(&repository, &expected).unwrap();
+        command.argv[3] = "query={viewer{login}}".into();
+        assert_eq!(validate_provider_command(&command), Err(ProviderCommandError::InvalidCommand));
+    }
 
     #[test]
     fn gitlab_pipeline_checks_complete_evidence() {
