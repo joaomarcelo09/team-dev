@@ -75,6 +75,11 @@ of the returned full base commit ID in each repository. If a prerequisite has no
 follow the Board prerequisite flow. Report access failures from the Git-coder if the scoped fetch
 also fails.
 
+If a fresh worktree cannot be created because a Git LFS object is missing, start a task-linked
+fetch-only Git-coder with `--cwd "<registered repository root>"`. Give it the verified origin
+default commit and ask it to run `git lfs fetch origin <full-commit-id>` in that repository.
+After that succeeds, retry the normal task worktree launch.
+
 If the worktree has no snapshot yet, run `jg-team-dev snapshot --task JGT-n --begin`. With the
 task still in its first Working cycle and no active worker, run
 `jg-team-dev snapshot --task JGT-n --refresh-base <full-commit-id>`. For a multi-repository
@@ -83,8 +88,8 @@ be eligible for a fast-forward, with a clean index and no saved end snapshot. If
 work, add `--keep-draft` to preserve unstaged edits and untracked files. The command stops before
 the fast-forward when draft paths overlap incoming changes. It retains the original snapshot refs
 and starts a new epoch in the same task cycle. If interrupted after the fast-forward, repeat the
-same command with the same commit ID. After success, resume the same coder with the new base
-and prerequisite context.
+same command with the same commit ID. Before dispatching the coder, verify the worktree's
+actual `HEAD` equals the saved base and the commit named in its brief.
 
 ## Review-only tasks
 

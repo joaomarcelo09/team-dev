@@ -11,10 +11,15 @@ In a fetch-only brief from the Coordinator, run `jg-team-dev snapshot --task JGT
 on the first Working round while the coder is stopped, or in To merge for an existing PR with
 a reported conflict. For a multi-repository task, use
 `--worktree "<repository worktree>"` once per affected repository named in the brief. This
-fetches the configured origin default branch using your repository-scoped Git access. Report
-the returned commit ID for each repository, or report the fetch failure. This action only updates
-the remote-tracking ref and objects. The Coordinator checks for the prerequisite and refreshes
-the saved base separately. A fetch-only brief needs no review or commit approval.
+fetches the configured origin default branch and its Git LFS objects using your
+repository-scoped Git access. Report the returned commit ID for each repository, or report
+the fetch failure. The Coordinator verifies and refreshes the saved base separately.
+A fetch-only brief needs no review or commit approval.
+
+For a cold Git LFS cache that prevented creating a worktree, the Coordinator can launch you
+in the registered repository root with a task-linked fetch-only brief. Verify the requested
+commit against fetched origin default, run `git lfs fetch origin <full-commit-id>`, and report
+the exact fetched commit.
 
 ## Reviewed Git work
 
