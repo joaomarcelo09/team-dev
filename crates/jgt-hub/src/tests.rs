@@ -6089,6 +6089,63 @@ mod board {
     }
 
     #[test]
+    fn active_plan_reminder_resumes_workerless_working_card_at_wip_limit() {
+        let folder = temp_project("working-plan-reminder");
+        let t = team_in(folder.to_str().unwrap());
+        let working = t.create(t.coordinator(), "Start implementation", None).unwrap();
+        let queued = t.create(t.coordinator(), "Next implementation", None).unwrap();
+        jgt_core::registry::enable_independent_only(t.hub.data_dir()).unwrap();
+
+        let plans = folder.join(".team/runs");
+        let planning = plans.join("feature-stack");
+        std::fs::create_dir_all(&planning).unwrap();
+        std::fs::write(planning.join("events.jsonl"), concat!(
+            "{\"event\":\"run_started\",\"planning\":true}\n",
+            "{\"event\":\"run_finished\"}\n",
+        )).unwrap();
+        t.hub.execution_plan(ExecutionPlanRequest {
+            actor: t.coordinator(),
+            workspace: t.ws.clone(),
+            action: ExecutionPlanAction::Activate {
+                run: "feature-stack".into(),
+                tasks: vec![working.key.clone(), queued.key.clone()],
+            },
+        }).unwrap();
+        t.mv(&working, OnQueue).unwrap();
+        t.mv(&queued, OnQueue).unwrap();
+        t.mv(&working, Working).unwrap();
+
+        let run = plans.join("implementation");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("events.jsonl"), "{\"event\":\"run_started\"}\n").unwrap();
+        let mut link = PatchTaskRequest::new(t.coordinator());
+        link.run_id = Some("implementation".into());
+        t.hub.patch_task(&working.id, None, &link).unwrap();
+
+        let idle = || t.hub.set_state(&t.coord.id, &StateRequest {
+            status: SessionStatus::Idle, last_reply: None,
+        }).unwrap();
+        let worker_event = |kind| t.hub.add_task_event(&working.id, None, &TaskEventRequest {
+            actor: t.coordinator(), kind, body: String::new(),
+            meta: serde_json::json!({ "worker": "active-coder", "skill": "coder" }),
+        }).unwrap();
+        worker_event(TaskEventKind::WorkerStarted);
+        idle();
+        assert!(t.hub.take(&t.coord.id).unwrap().is_empty());
+
+        worker_event(TaskEventKind::WorkerFinished);
+        idle();
+        let reminder = t.hub.take(&t.coord.id).unwrap();
+        assert_eq!(reminder.len(), 1);
+        assert_eq!(reminder[0].meta["task_id"], working.id.as_str());
+        assert!(reminder[0].body.contains("in Working have no attached worker: JGT-1"));
+        assert!(!reminder[0].body.contains(&queued.key));
+        idle();
+        assert!(t.hub.take(&t.coord.id).unwrap().is_empty());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn empty_queue_gives_no_reminder() {
         let t = team();
         t.hub

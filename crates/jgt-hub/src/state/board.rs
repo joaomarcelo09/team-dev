@@ -2252,22 +2252,37 @@ impl Hub {
         }
         let tasks = self.tasks(workspace, false)?;
         let actor = Actor::Coordinator { session: session.id.clone() };
-        let on_queue: Vec<&Task> = tasks
-            .iter()
-            .filter(|t| (t.status == TaskStatus::OnQueue || t.dependency_paused) && t.blocked_by.is_empty())
-            .filter(|task| self.db.board(|b| self.require_plan_task(b, task, &actor)).is_ok())
-            .collect();
-        if on_queue.is_empty() {
-            return Ok(());
+        let in_scope = |task: &&Task| self.db.board(|b| self.require_plan_task(b, task, &actor)).is_ok();
+        let mut ready = Vec::new();
+        if self.plans_required()? && tasks.iter().all(|task| task.current_worker.is_none()) {
+            ready.extend(tasks.iter().filter(|task| {
+                task.status == TaskStatus::Working
+                    && task.run_id.is_some()
+                    && task.waiting.is_none()
+                    && task.blocked_by.is_empty()
+                    && !task.dependency_paused
+            }).filter(in_scope));
         }
-        let in_progress = tasks.iter().filter(|t| t.status.in_progress() && !t.dependency_paused).count();
-        let wip_limit = self.config().team.wip_limit(Path::new(workspace));
-        if in_progress >= usize::from(wip_limit) {
-            return Ok(());
+        let resume_working = !ready.is_empty();
+        if !resume_working {
+            let in_progress = tasks.iter().filter(|t| t.status.in_progress() && !t.dependency_paused).count();
+            let wip_limit = self.config().team.wip_limit(Path::new(workspace));
+            if in_progress < usize::from(wip_limit) {
+                ready.extend(tasks.iter()
+                    .filter(|t| (t.status == TaskStatus::OnQueue || t.dependency_paused) && t.blocked_by.is_empty())
+                    .filter(in_scope));
+            }
         }
-        let key_set = on_queue
+        let Some(first_task) = ready.first() else {
+            return Ok(());
+        };
+        let key_set = ready
             .iter()
-            .map(|t| t.key.as_str())
+            .map(|t| if resume_working {
+                format!("working:{}:{}", t.key, t.run_id.as_deref().unwrap_or_default())
+            } else {
+                t.key.clone()
+            })
             .collect::<Vec<_>>()
             .join(",");
         {
@@ -2282,27 +2297,18 @@ impl Hub {
                 return Ok(());
             }
         }
-        let first_task = on_queue[0];
-        let keys_str = if on_queue.len() > 5 {
-            let first5 = on_queue[..5]
-                .iter()
-                .map(|t| t.key.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{first5}, ...")
-        } else {
-            on_queue
-                .iter()
-                .map(|t| t.key.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let text = if on_queue.iter().any(|task| task.dependency_paused) {
+        let mut keys_str = ready.iter().take(5).map(|t| t.key.as_str()).collect::<Vec<_>>().join(", ");
+        if ready.len() > 5 {
+            keys_str.push_str(", ...");
+        }
+        let text = if resume_working {
+            format!("[jg-team-dev] Active plan cards in Working have no attached worker: {keys_str}. Check the linked runs and continue the next eligible step on the first card.")
+        } else if ready.iter().any(|task| task.dependency_paused) {
             format!("[jg-team-dev] Tasks ready to start or resume: {keys_str}. A paused Working task must reacquire a WIP slot before dispatch.")
         } else {
             format!(
                 "[jg-team-dev] {} task(s) are on the queue: {keys_str}. Take the next one (task_list status=on_queue).",
-                on_queue.len()
+                ready.len()
             )
         };
         let meta = json!({ "relay_from": null, "task_id": first_task.id });
