@@ -133,7 +133,9 @@ pub fn save(data: &Path, value: &CoderResume) -> io::Result<()> {
         let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
-        fs::rename(&temp, dir.join(&value.worker))
+        fs::rename(&temp, dir.join(&value.worker))?;
+        fs::File::open(&dir)?.sync_all()?;
+        fs::File::open(data)?.sync_all()
     })();
     if result.is_err() { let _ = fs::remove_file(temp); }
     result
