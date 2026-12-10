@@ -628,7 +628,12 @@ fn fetch_base(dir: &Path) -> Result<String> {
         "--no-write-fetch-head",
         "--refmap=", "origin", &refspec,
     ]).context("fetching the origin default branch with the Git-coder's credentials")?;
-    git(dir, None, &["rev-parse", "--verify", &format!("{upstream}^{{commit}}")])
+    let head = git(dir, None, &["rev-parse", "--verify", &format!("{upstream}^{{commit}}")])?;
+    if git(dir, None, &["config", "--get-regexp", r"^filter\.lfs\.(process|smudge)$"]).is_ok() {
+        git(dir, None, &["-c", "lfs.fetchrecentalways=false", "lfs", "fetch", "origin", &head])
+            .with_context(|| format!("fetching Git LFS objects for origin/{default} at {head}"))?;
+    }
+    Ok(head)
 }
 
 async fn fetch_task_base(board: &Board, task: &Task, task_dir: &Path, repo: &Path) -> Result<()> {
@@ -1045,6 +1050,42 @@ mod tests {
         assert!(!dir.join("prerequisite").exists());
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(remote).unwrap();
+    }
+
+    #[test]
+    fn base_fetch_hydrates_lfs_for_a_new_task_worktree() {
+        if !Command::new("git").args(["lfs", "version"]).output().is_ok_and(|out| out.status.success()) {
+            return;
+        }
+        let remote = repo("lfs-remote");
+        sh(&remote, &["lfs", "install", "--local"]);
+        sh(&remote, &["branch", "-m", "main"]);
+        std::fs::write(remote.join("file"), "base").unwrap();
+        commit(&remote, "base");
+
+        let dir = repo("lfs-local");
+        sh(&dir, &["lfs", "install", "--local"]);
+        sh(&dir, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        sh(&dir, &["fetch", "-q", "origin"]);
+        sh(&dir, &["checkout", "-qb", "main", "origin/main"]);
+        sh(&dir, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+        let old = head_commit(&dir).unwrap();
+
+        sh(&remote, &["lfs", "track", "*.bin"]);
+        let data = b"first-floor asset fixture";
+        std::fs::write(remote.join("icon.bin"), data).unwrap();
+        commit(&remote, "asset from another clone");
+        let tip = head_commit(&remote).unwrap();
+        assert!(git(&remote, None, &["show", "HEAD:icon.bin"]).unwrap().contains("oid sha256:"));
+        assert_eq!(fetch_base(&dir).unwrap(), tip);
+        assert_eq!(head_commit(&dir).unwrap(), old);
+        std::fs::remove_dir_all(&remote).unwrap();
+
+        let task = Task::new(dir.to_str().unwrap(), 7, "map feature", jgt_core::TaskStatus::Working);
+        let worktree = crate::worktree::ensure_task(&dir, "jgt-7", &task, "jgt/jgt-7").unwrap();
+        assert_eq!(head_commit(&worktree).unwrap(), tip);
+        assert_eq!(std::fs::read(worktree.join("icon.bin")).unwrap(), data);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

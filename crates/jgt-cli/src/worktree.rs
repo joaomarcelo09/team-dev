@@ -126,11 +126,8 @@ pub fn ensure_task(dir: &Path, name: &str, task: &jgt_core::Task, configured: &s
         let stored = jgt_core::task_branch::stored(&workspace, &repo, name, &task.id).map_err(anyhow::Error::msg)?;
         let branch = stored.as_deref().unwrap_or(configured);
         if !existed {
-            if stored.is_none() && git(&repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok() {
-                bail!("task branch already exists without a trusted identity");
-            }
             let base_commit = fetched_task_base(&repo);
-            ensure_at_branch(&repo, &path, branch, base_commit.as_deref().unwrap_or("HEAD"))?;
+            ensure_at_branch(&repo, &path, branch, base_commit.as_deref().unwrap_or("HEAD"), stored.is_some())?;
         } else {
             exclude_team_files(&repo)?;
         }
@@ -147,21 +144,42 @@ pub fn ensure_task(dir: &Path, name: &str, task: &jgt_core::Task, configured: &s
 /// The worktree of the repository `root` at `path`, on branch `jgt/<name>`.
 fn ensure_at(root: &Path, name: &str, path: &Path) -> Result<PathBuf> {
     let branch = format!("{BRANCH_PREFIX}{name}");
-    ensure_at_branch(root, path, &branch, "HEAD")
+    ensure_at_branch(root, path, &branch, "HEAD", true)
 }
 
-fn ensure_at_branch(root: &Path, path: &Path, branch: &str, start: &str) -> Result<PathBuf> {
+fn ensure_at_branch(root: &Path, path: &Path, branch: &str, start: &str, reuse_branch: bool) -> Result<PathBuf> {
     exclude_team_files(root)?;
     let path = path.to_path_buf();
     if path.join(".git").exists() {
         return Ok(path);
     }
     let path_str = path.to_string_lossy().into_owned();
-    let branch_exists = git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok();
-    if branch_exists {
-        git(root, &["worktree", "add", &path_str, branch])?;
+    let reference = format!("refs/heads/{branch}");
+    let branch_exists = git(root, &["rev-parse", "--verify", "--quiet", &reference]).is_ok();
+    let created_at = if branch_exists {
+        if !reuse_branch {
+            bail!("task branch already exists without a trusted identity");
+        }
+        None
     } else {
-        git(root, &["worktree", "add", "-b", branch, &path_str, start])?;
+        let commit = git(root, &["rev-parse", "--verify", &format!("{start}^{{commit}}")])?;
+        // Create the ref separately so only the caller that reserved it may undo it.
+        git(root, &["branch", "--", branch, &commit])?;
+        Some(commit)
+    };
+    if let Err(error) = git(root, &["worktree", "add", "--", &path_str, branch]) {
+        if let Some(commit) = created_at
+            && !path.join(".git").exists()
+            && git(root, &["worktree", "list", "--porcelain", "-z"]).is_ok_and(|list| {
+                !list.split('\0').any(|entry| entry.strip_prefix("branch ") == Some(reference.as_str()))
+            })
+        {
+            // A checkout error can leave the new ref behind. Compare the tip before removing it.
+            if let Err(cleanup) = git(root, &["update-ref", "-d", &reference, &commit]) {
+                return Err(error.context(format!("could not release the unused task branch: {cleanup}")));
+            }
+        }
+        return Err(error);
     }
     Ok(path)
 }
@@ -202,6 +220,31 @@ mod tests {
         git(&wt, &["checkout", "-qb", "wrong"]).unwrap();
         assert!(ensure_task(&dir, "jgt-7", &task, "changed/jgt-7").is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_task_checkout_can_retry_without_an_unbound_branch() {
+        let dir = repo("retry-checkout");
+        std::fs::write(dir.join(".gitattributes"), "asset.bin filter=fixture\n").unwrap();
+        std::fs::write(dir.join("asset.bin"), "fixture").unwrap();
+        git(&dir, &["add", ".gitattributes", "asset.bin"]).unwrap();
+        git(&dir, &["commit", "-qm", "asset"]).unwrap();
+        git(&dir, &["config", "filter.fixture.clean", "cat"]).unwrap();
+        git(&dir, &["config", "filter.fixture.smudge", "false"]).unwrap();
+        git(&dir, &["config", "filter.fixture.required", "true"]).unwrap();
+
+        let task = jgt_core::Task::new(dir.to_str().unwrap(), 7, "retry checkout", jgt_core::TaskStatus::Working);
+        let branch = "feature/jgt-7";
+        let error = ensure_task(&dir, "jgt-7", &task, branch).unwrap_err();
+        assert!(error.to_string().contains("smudge filter fixture failed"), "{error}");
+        assert!(!dir.join(".team/worktrees/jgt-7").exists());
+        assert!(git(&dir, &["rev-parse", "--verify", "refs/heads/feature/jgt-7"]).is_err());
+
+        git(&dir, &["config", "filter.fixture.smudge", "cat"]).unwrap();
+        let worktree = ensure_task(&dir, "jgt-7", &task, branch).unwrap();
+        assert_eq!(git(&worktree, &["branch", "--show-current"]).unwrap(), branch);
+        assert_eq!(std::fs::read_to_string(worktree.join("asset.bin")).unwrap(), "fixture");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
