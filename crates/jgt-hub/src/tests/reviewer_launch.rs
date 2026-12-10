@@ -500,8 +500,24 @@ fn hub_refuses_worker_dispatch_for_a_task_with_unfinished_prerequisites() {
 
 #[test]
 fn spec_builder_resumes_repeatedly_in_its_planning_run_without_a_task() {
+    use std::{os::unix::fs::PermissionsExt, thread, time::{Duration, Instant}};
+
     let fixture = Fixture::new();
-    let hub = fixture.open();
+    let runner = fixture.data.join("test-worker-runner");
+    // The trusted runner receives the one-time handoff. Its hashed storage filename
+    // cannot be used as the credential.
+    fs::write(&runner, concat!(
+        "#!/bin/sh\nset -eu\numask 077\n",
+        "printf '%s' \"$JGT_WORKER_LAUNCH\" > \"$JGT_DATA_DIR/worker-handoff.tmp\"\n",
+        "mv \"$JGT_DATA_DIR/worker-handoff.tmp\" \"$JGT_DATA_DIR/worker-handoff\"\n",
+    )).unwrap();
+    fs::set_permissions(&runner, fs::Permissions::from_mode(0o700)).unwrap();
+    let hub = Hub::with_data_dir_and_cli(
+        Db::open(&fixture.data.join("hub.db")).unwrap(),
+        Config::default(),
+        fixture.data.clone(),
+        Some(runner),
+    );
     let project = fixture.project.canonicalize().unwrap();
     let token = coordinator_token(&fixture.data, &project);
     let parent = hub.register(&register_req("planning-parent", &project, Some("coordinator"), Some(token.clone()))).unwrap();
@@ -512,11 +528,22 @@ fn spec_builder_resumes_repeatedly_in_its_planning_run_without_a_task() {
         review_round: None, model: None, effort: None,
     };
     let register = |resume| {
-        let grant = fs::read_dir(sandbox_token::dir(&fixture.data)).unwrap().flatten()
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .find(|name| sandbox_token::launch(&fixture.data, name).is_some_and(|l|
-                l.external_id.as_deref() == Some("planning-worker") && l.resume == resume && l.harness.is_none()))
-            .unwrap();
+        let path = fixture.data.join("worker-handoff");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let grant = loop {
+            match fs::read_to_string(&path) {
+                Ok(grant) => break grant,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("test runner did not receive a handoff: {error}"),
+            }
+        };
+        fs::remove_file(path).unwrap();
+        let launch = sandbox_token::launch(&fixture.data, &grant).unwrap();
+        assert_eq!(launch.external_id.as_deref(), Some("planning-worker"));
+        assert_eq!(launch.resume, resume);
+        assert!(launch.harness.is_none());
         let token = sandbox_token::worker_credential(&fixture.data, &grant, Harness::Codex).unwrap();
         let mut registration = register_req("planning-worker", &project, Some("spec-builder"), Some(token));
         registration.parent = Some(parent.id.clone());
