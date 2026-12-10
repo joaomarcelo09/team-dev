@@ -21,11 +21,12 @@ use jgt_core::{
 };
 use serde_json::Value;
 use std::{
-    io::{IsTerminal, Read},
+    io::{self, IsTerminal, Read},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
     time::{Duration, Instant},
 };
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 
 #[derive(clap::Args)]
 pub struct WorkerArgs {
@@ -1303,6 +1304,72 @@ fn forced_project() -> Option<PathBuf> {
         .filter(|project| !project.as_os_str().is_empty())
 }
 
+fn worker_resume_record(
+    args: &WorkerRunArgs,
+    settings: &SessionSettings,
+    task: Option<&Task>,
+    thread: String,
+    resumable: bool,
+) -> Result<jgt_core::coder_resume::CoderResume> {
+    let worktree = args.cwd.canonicalize()?;
+    let project = match task {
+        Some(task) => Path::new(&task.workspace).canonicalize()?,
+        None => worktree.clone(),
+    };
+    Ok(jgt_core::coder_resume::CoderResume {
+        worker: args.session_id.clone(),
+        role: args.skill.clone(),
+        coordinator: args.parent.clone(),
+        task: task.map(|task| task.id.clone()),
+        project,
+        worktree,
+        run: args.run_dir.canonicalize()?,
+        round: task.map_or(0, Task::snapshot_round),
+        thread,
+        model: settings.model.clone(),
+        effort: settings.effort.clone(),
+        resumable,
+    })
+}
+
+async fn spec_builder_stdout(
+    stdout: impl AsyncRead + Unpin,
+    data_dir: &Path,
+    mut record: jgt_core::coder_resume::CoderResume,
+) -> io::Result<Vec<u8>> {
+    let mut reader = BufReader::new(stdout);
+    let mut output = Vec::new();
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line).await? > 0 {
+        output.extend_from_slice(&line);
+        if let Some(thread) = jgt_core::harness::codex::started_worker_thread(&line) {
+            record.thread = thread;
+            match jgt_core::coder_resume::save(data_dir, &record) {
+                Ok(()) => break,
+                Err(error) => eprintln!("jg-team-dev: could not checkpoint Spec-builder continuation: {error:#}"),
+            }
+        }
+        line.clear();
+    }
+    reader.read_to_end(&mut output).await?;
+    Ok(output)
+}
+
+async fn wait_for_worker(
+    mut child: tokio::process::Child,
+    checkpoint: Option<jgt_core::coder_resume::CoderResume>,
+) -> io::Result<Output> {
+    let Some(record) = checkpoint else { return child.wait_with_output().await };
+    let stdout = child.stdout.take().expect("worker stdout is piped");
+    let mut stderr = child.stderr.take().expect("worker stderr is piped");
+    let data_dir = paths::data_dir();
+    let mut errors = Vec::new();
+    let (status, stdout, _) = tokio::try_join!(
+        child.wait(), spec_builder_stdout(stdout, &data_dir, record), stderr.read_to_end(&mut errors),
+    )?;
+    Ok(Output { status, stdout, stderr: errors })
+}
+
 /// `jg-team-dev worker-run` (detached): runs the worker and relays its result.
 pub async fn run(args: WorkerRunArgs) -> Result<()> {
     let config = Config::load();
@@ -1358,7 +1425,19 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
         args.session_id.clone(),
         settings.clone(),
     ));
-    let waited = child.wait_with_output();
+    // Record the first thread before its turn ends so a restart can resume the same plan.
+    let checkpoint = if registered.is_some() && args.skill == team::SPEC_BUILDER && args.resume_thread.is_none() {
+        match worker_resume_record(&args, &settings, None, String::new(), true) {
+            Ok(record) => Some(record),
+            Err(error) => {
+                eprintln!("jg-team-dev: could not prepare Spec-builder checkpoint: {error:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let waited = wait_for_worker(child, checkpoint);
     let out = match adapter.caps().run_timeout {
         Some(limit) => match tokio::time::timeout(limit, waited).await {
             Ok(out) => out,
@@ -1443,22 +1522,12 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
                 Some(id) => Some(client.get(&format!("/v1/tasks/{id}")).await?),
                 None => None,
             };
-            let project = match &task {
-                Some(task) => PathBuf::from(&task.workspace).canonicalize()?,
-                None => args.cwd.canonicalize()?,
-            };
             let resumable = match args.skill.as_str() {
                 team::SPEC_BUILDER => true,
                 "coder" => !coder_completed(&result, forced_project().is_some() || sandbox::is_independent(&args.cwd)),
                 _ => final_json(&result).and_then(|v| v["status"].as_str().map(str::to_owned)).as_deref() != Some("completed"),
             };
-            let record = jgt_core::coder_resume::CoderResume {
-                worker: args.session_id.clone(), role: args.skill.clone(), coordinator: args.parent.clone(),
-                task: task.as_ref().map(|task| task.id.clone()), project,
-                worktree: args.cwd.canonicalize()?, run: args.run_dir.canonicalize()?,
-                round: task.as_ref().map_or(0, Task::snapshot_round), thread: thread.to_string(),
-                model: settings.model.clone(), effort: settings.effort.clone(), resumable,
-            };
+            let record = worker_resume_record(&args, &settings, task.as_ref(), thread.to_string(), resumable)?;
             jgt_core::coder_resume::save(&paths::data_dir(), &record)?;
             Ok::<(), anyhow::Error>(())
         }.await;
@@ -1933,6 +2002,53 @@ mod tests {
             assert!(apply_continuation(plan.clone(), skill, Harness::ClaudeCode, Some("saved-thread")).is_err());
             assert!(apply_continuation(plan, skill, Harness::Codex, Some("bad/thread")).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn spec_builder_checkpoints_before_its_first_turn_finishes() {
+        use tokio::io::AsyncWriteExt;
+
+        let data_dir = std::env::temp_dir().join(format!("jgt-spec-checkpoint-{}", std::process::id()));
+        std::fs::create_dir(&data_dir).unwrap();
+        let project = data_dir.join("project");
+        let record = jgt_core::coder_resume::CoderResume {
+            worker: "worker".into(),
+            role: team::SPEC_BUILDER.into(),
+            coordinator: "coordinator".into(),
+            task: None,
+            worktree: project.clone(),
+            run: project.join(".team/runs/plan"),
+            project,
+            round: 0,
+            thread: String::new(),
+            model: "saved-model".into(),
+            effort: "medium".into(),
+            resumable: true,
+        };
+        let (stdout, mut writer) = tokio::io::duplex(1024);
+        let worker_data = data_dir.clone();
+        let initial = record.clone();
+        let reader = tokio::spawn(async move { spec_builder_stdout(stdout, &worker_data, initial).await });
+        let start = b"{\"type\":\"thread.started\",\"thread_id\":\"original-thread\"}\n";
+        writer.write_all(start).await.unwrap();
+        let saved = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match jgt_core::coder_resume::load(&data_dir, "worker") {
+                    Ok(saved) => break saved,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(error) => panic!("loading checkpoint: {error}"),
+                }
+            }
+        }).await.unwrap();
+        assert_eq!(saved, jgt_core::coder_resume::CoderResume { thread: "original-thread".into(), ..record });
+        assert!(!reader.is_finished());
+        let end = b"{\"type\":\"turn.completed\"}\n";
+        writer.write_all(end).await.unwrap();
+        writer.shutdown().await.unwrap();
+        assert_eq!(reader.await.unwrap().unwrap(), [start.as_slice(), end.as_slice()].concat());
+        std::fs::remove_dir_all(data_dir).unwrap();
     }
 
     #[derive(Default)]

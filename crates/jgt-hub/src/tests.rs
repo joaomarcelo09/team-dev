@@ -2787,8 +2787,16 @@ mod board {
             tasks: [&feature, &fix, &follow_on, &delete_me].into_iter().map(|t| t.key.clone()).collect(),
         };
         assert!(plan(activate.clone()).is_err());
+        let resumed = concat!(
+            "{\"event\":\"run_started\",\"planning\":true}\n",
+            "{\"event\":\"worker_started\",\"worker\":\"spec\"}\n",
+            "{\"event\":\"worker_started\",\"worker\":\"spec\"}\n",
+            "{\"event\":\"run_finished\"}\n",
+        );
+        std::fs::write(planning.join("events.jsonl"), resumed).unwrap();
+        assert!(plan(activate.clone()).is_err(), "the resumed planning turn is still running");
         std::fs::write(planning.join("events.jsonl"),
-            "{\"event\":\"run_started\",\"planning\":true}\n{\"event\":\"run_finished\"}\n").unwrap();
+            resumed.replace("{\"event\":\"run_finished\"}", "{\"event\":\"worker_finished\",\"worker\":\"spec\"}\n{\"event\":\"run_finished\"}")).unwrap();
         assert_eq!(plan(activate).unwrap().tasks.len(), 4);
         assert!(t.hub.require_planning_for_question(&t.coord).is_err());
         forbidden(t.mv(&outsider, OnQueue));

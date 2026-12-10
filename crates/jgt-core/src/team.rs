@@ -6,7 +6,7 @@ use crate::{
     model::{COORDINATOR, Session},
     paths,
 };
-use std::path::{Path, PathBuf};
+use std::{collections::BTreeMap, path::{Path, PathBuf}};
 
 /// Plugin name; its skills are invoked as `/jg-team-dev:<skill>`.
 pub const PLUGIN_NAME: &str = "jg-team-dev";
@@ -50,6 +50,45 @@ pub const SPEC_BUILDER: &str = "spec-builder";
 
 pub fn supports_worker_resume(role: &str) -> bool {
     matches!(role, "coder" | GIT_CODER | SPEC_BUILDER)
+}
+
+/// For each planning worker, whether its latest turn has finished. A resumed turn
+/// supersedes an earlier start with the same worker ID, including after a host restart.
+pub fn planning_worker_status(events: &[serde_json::Value]) -> BTreeMap<&str, bool> {
+    let mut workers = BTreeMap::new();
+    for event in events {
+        let Some(worker) = event["worker"].as_str() else { continue };
+        match event["event"].as_str() {
+            Some("worker_started") => {
+                workers.insert(worker, false);
+            }
+            Some("worker_finished") => {
+                if let Some(finished) = workers.get_mut(worker) {
+                    *finished = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    workers
+}
+
+#[cfg(test)]
+#[test]
+fn a_resumed_planning_turn_supersedes_an_interrupted_start() {
+    use serde_json::json;
+
+    let events = [
+        json!({"event": "worker_started", "worker": "spec"}),
+        json!({"event": "worker_started", "worker": "spec"}),
+        json!({"event": "worker_finished", "worker": "spec"}),
+        json!({"event": "worker_started", "worker": "spec"}),
+        json!({"event": "worker_finished", "worker": "spec"}),
+    ];
+    assert_eq!(planning_worker_status(&events[..2]), BTreeMap::from([("spec", false)]));
+    assert_eq!(planning_worker_status(&events[..3]), BTreeMap::from([("spec", true)]));
+    assert_eq!(planning_worker_status(&events[..4]), BTreeMap::from([("spec", false)]));
+    assert_eq!(planning_worker_status(&events), BTreeMap::from([("spec", true)]));
 }
 
 /// The worker skill allowed to change git state: it alone commits, pushes, opens and merges the

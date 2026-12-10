@@ -252,7 +252,8 @@ pub fn load_in(files: Files, dir: &Path) -> Option<Run> {
         cost_by_harness: Default::default(),
     };
     let mut started = false;
-    for event in text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+    let events: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    for event in &events {
         let str_of = |k: &str| event.get(k).and_then(Value::as_str).map(str::to_owned);
         match event.get("event").and_then(Value::as_str) {
             Some("run_started") => {
@@ -274,6 +275,11 @@ pub fn load_in(files: Files, dir: &Path) -> Option<Run> {
             Some("run_finished") => run.finished = true,
             _ => {}
         }
+    }
+    if run.planning {
+        let workers = jgt_core::team::planning_worker_status(&events);
+        run.workers = workers.keys().map(|worker| (*worker).to_owned()).collect();
+        run.workers_done = workers.values().filter(|&&finished| finished).count();
     }
     started.then_some(run)
 }

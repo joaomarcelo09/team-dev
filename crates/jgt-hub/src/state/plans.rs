@@ -212,10 +212,10 @@ impl Hub {
                         return Err(HubError::Conflict("finish the current execution plan before starting another".into()));
                     }
                     let events = run_events(&workspace, &run_path(&run)?)?;
-                    let worker_count = |kind| events.iter().filter(|event| event["event"] == kind).count();
+                    let workers = jgt_core::team::planning_worker_status(&events);
                     if !events.iter().any(|event| event["event"] == "run_started" && event["planning"] == true)
                         || !finished(&events)
-                        || worker_count("worker_finished") < worker_count("worker_started")
+                        || workers.values().any(|&finished| !finished)
                     {
                         return Err(HubError::Conflict("finish the Spec-builder's planning run first".into()));
                     }

@@ -314,6 +314,19 @@ pub fn resume_worker_plan(mut plan: crate::launch::LaunchPlan, thread: &str) -> 
     Ok(plan)
 }
 
+/// Read the thread ID from the Codex worker's start event.
+pub fn started_worker_thread(line: &[u8]) -> Option<String> {
+    let event: Value = serde_json::from_slice(line).ok()?;
+    thread_started_id(&event).map(str::to_owned)
+}
+
+fn thread_started_id(event: &Value) -> Option<&str> {
+    if event.get("type")?.as_str()? != "thread.started" {
+        return None;
+    }
+    event.get("thread_id")?.as_str()
+}
+
 impl HarnessAdapter for Codex {
     fn harness(&self) -> Harness {
         Harness::Codex
@@ -442,11 +455,7 @@ impl HarnessAdapter for Codex {
             cost_usd: None,
             tokens_in: sum("input_tokens"),
             tokens_out: sum("output_tokens"),
-            conversation: events
-                .iter()
-                .find(|e| kind(e) == "thread.started")
-                .and_then(|e| e.get("thread_id").and_then(Value::as_str))
-                .map(str::to_owned),
+            conversation: events.iter().find_map(thread_started_id).map(str::to_owned),
         }
     }
 
