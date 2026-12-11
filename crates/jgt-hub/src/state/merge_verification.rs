@@ -3726,12 +3726,18 @@ pub(super) fn verify_task_conflict(
     if !binding_matches_task(binding, task) {
         return Ok(false);
     }
+    verify_conflict_head(verifier, task, &binding.branch, head, base, base_branch)
+}
+
+pub(super) fn verify_conflict_head(
+    verifier: &dyn MergeVerifier, task: &Task, branch: &str, head: &str, base: &str, base_branch: &str,
+) -> Result<bool, MergeVerificationError> {
     let Some(number) = task.pr_url.as_deref().and_then(pr_number_from_url) else { return Ok(false); };
     let repository = verifier.trusted_repository(&task.workspace)?.ok_or(MergeVerificationError::Unavailable)?;
     let expected = ExpectedPullRequest {
         task_id: task.id.clone(), task_updated_at: task.updated_at, workspace: task.workspace.clone(),
         provider: repository.provider, hostname: repository.hostname, repository: repository.repository,
-        branch: binding.branch.clone(), number,
+        branch: branch.to_owned(), number,
     };
     verifier.merge_conflict(&expected, head, base, base_branch)
 }

@@ -7641,13 +7641,38 @@ mod board {
         assert!(t.events(&task).iter().any(|e| e.kind == TaskEventKind::ReviewResult));
         t.pass(&task, ReviewDecision::Approved, vec![]);
         assert!(conflict(t.mv(&task, Done)).contains("save the reviewed merge resolution"));
+
+        git(&["commit", "--allow-empty", "-qm", "default advanced before repair preparation"]);
+        let new_base = git(&["rev-parse", "HEAD"]);
+        git(&["update-ref", "refs/remotes/origin/main", &new_base]);
+        let refresh = format!("merge conflict: {new_base}");
+        assert!(conflict(t.mv_with_reason(&task, Working, &refresh)).contains("same open conflicting PR"));
+        let mut verifier = FakeMergeVerifier::new(&t.ws, Ok(Some("org/project".into())), Ok(None));
+        verifier.conflict_heads = Some((head.clone(), new_base.clone()));
+        t.hub.set_merge_verifier_for_test(std::sync::Arc::new(verifier));
+
+        let worktree = folder.join(".team/worktrees").join(task.key.to_lowercase());
+        let merge_head = git(&["-C", worktree.to_str().unwrap(), "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"]);
+        std::fs::write(&merge_head, format!("{base}\n")).unwrap();
+        assert!(conflict(t.mv_with_reason(&task, Working, &refresh)).contains("clean task worktree"));
+        std::fs::remove_file(merge_head).unwrap();
+
+        let refreshed = t.mv_with_reason(&task, Working, &refresh).unwrap().task;
+        assert_eq!(refreshed.pr_url, reopened.task.pr_url);
+        assert_eq!(refreshed.review_rounds, reopened.task.review_rounds);
+        assert!(refreshed.review_result.is_none());
+        let event = t.events(&task).into_iter().find(|event| event.meta["refreshed"] == true).unwrap();
+        assert_eq!(event.meta["merge_parent"].as_str(), Some(new_base.as_str()));
+        assert_eq!(event.meta["head"].as_str(), Some(head.as_str()));
+
+        t.pass(&task, ReviewDecision::Approved, vec![]);
         let prefix = jgt_core::commit_plan::epoch_prefix(&task.key, 2);
         let tree = git(&["rev-parse", &format!("{head}^{{tree}}")]);
         git(&["update-ref", &format!("{prefix}base"), &head]);
         for field in ["start", "end"] {
             git(&["update-ref", &format!("{prefix}rounds/000002-000001/{field}"), &tree]);
         }
-        git(&["update-ref", &format!("{prefix}rounds/000002-000001/merge-parent"), &base]);
+        git(&["update-ref", &format!("{prefix}rounds/000002-000001/merge-parent"), &new_base]);
         let routed = t.mv_full(&task, Done).unwrap();
         assert_eq!(routed.task.status, ToMerge);
         assert_eq!(routed.task.pr_url, reopened.task.pr_url);
