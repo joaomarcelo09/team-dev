@@ -123,15 +123,17 @@ fn is_rust_usage_counter(path: &str, key: &str, value: &str) -> bool {
         && receiver.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
-fn is_javascript_member_reference(path: &str, value: &str) -> bool {
-    if !matches!(path.rsplit_once('.').map(|(_, extension)| extension),
-        Some("js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts")) {
-        return false;
-    }
+fn is_source_member_reference(path: &str, value: &str) -> bool {
+    let allows_dollar = match path.rsplit_once('.').map(|(_, extension)| extension) {
+        Some("js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts") => true,
+        Some("cs") => false,
+        _ => return false,
+    };
+    let extra_identifier_byte = |byte| byte == b'_' || (allows_dollar && byte == b'$');
     let identifier = |name: &str| {
         let mut bytes = name.bytes();
-        bytes.next().is_some_and(|first| first.is_ascii_alphabetic() || b"_$".contains(&first))
-            && bytes.all(|byte| byte.is_ascii_alphanumeric() || b"_$".contains(&byte))
+        bytes.next().is_some_and(|first| first.is_ascii_alphabetic() || extra_identifier_byte(first))
+            && bytes.all(|byte| byte.is_ascii_alphanumeric() || extra_identifier_byte(byte))
     };
     value.split_once('.').is_some_and(|(receiver, member)| identifier(receiver) && identifier(member))
 }
@@ -156,7 +158,7 @@ fn secret_line(path: &str, line: &str) -> bool {
         return false;
     }
     let value = value.trim().trim_end_matches([',', ';']).trim_end();
-    if is_javascript_member_reference(path, value) {
+    if is_source_member_reference(path, value) {
         return false;
     }
     let value = value.trim_matches(['\'', '"']);
@@ -1473,5 +1475,13 @@ mod tests {
         assert!(secret_line("src/api/http.ts", "updateToken = 'handlers.updateToken'"));
         assert!(secret_line("src/api/http.ts", "const TOKEN = \"aaaaaaaaaaaaaaaa\";"));
         assert!(secret_line("settings.env", "TOKEN=handlers.updateToken"));
+    }
+
+    #[test]
+    fn secret_checks_distinguish_csharp_cancellation_from_literals() {
+        assert!(!secret_line("SessionsController.cs", "var token = lifetime.Token;"));
+        assert!(secret_line("SessionsController.cs", "var token = \"lifetime.Token\";"));
+        assert!(secret_line("SessionsController.cs", "string token = \"aaaaaaaaaaaaaaaa\";"));
+        assert!(secret_line("settings.env", "TOKEN=lifetime.Token"));
     }
 }

@@ -6,7 +6,7 @@
 use super::merge_verification::{
     MergeVerificationFailure, VerifiedTaskMerge, pr_number_from_url,
     single_repository_workspace, task_worktree_head, task_worktree_head_tree,
-    verify_task_conflict, verify_task_merge,
+    verify_conflict_head, verify_task_conflict, verify_task_merge,
 };
 use super::{Hub, HubError, HubResult};
 use crate::db::{Board, NewTask};
@@ -185,12 +185,35 @@ fn conflict_base(task: &Task, requested: &str) -> HubResult<String> {
     let reference = git(&["symbolic-ref", "refs/remotes/origin/HEAD"])?;
     let branch = reference.strip_prefix("refs/remotes/origin/")
         .ok_or_else(|| HubError::Conflict("origin HEAD does not name a default branch".into()))?;
+    let merge_head = git(&["rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"])?;
     if git(&["rev-parse", "--verify", &format!("{reference}^{{commit}}")])? != requested
+        || Path::new(&merge_head).exists()
         || !git(&["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])?.is_empty()
     {
         return Err(HubError::Conflict("merge repair needs the exact fetched default head and a clean task worktree".into()));
     }
     Ok(branch.to_owned())
+}
+
+fn current_conflict_repair(b: &Board, task: &Task) -> HubResult<Option<TaskEvent>> {
+    Ok(b.events(&task.id)?.into_iter().rev()
+        .find(|event| event.kind == TaskEventKind::Moved && event.meta["to"] == "working")
+        .filter(|event| event.body == "verified merge conflict"))
+}
+
+fn require_unrecorded_conflict_snapshot(task: &Task, head: &str) -> HubResult<()> {
+    use jgt_core::commit_plan::{epoch_base, epoch_rounds, epochs};
+    let [(path, _)] = task_worktrees(task)?.try_into()
+        .map_err(|_| HubError::Conflict("conflict refresh needs one task worktree".into()))?;
+    let invalid = |_| HubError::Conflict("could not verify the conflict snapshot state".into());
+    if let Some(epoch) = epochs(&path, &task.key).map_err(invalid)?.last().copied()
+        && epoch_base(&path, &task.key, epoch).map_err(invalid)? == head
+        && epoch_rounds(&path, &task.key, epoch).map_err(invalid)?.values()
+            .any(|round| round.source_round == 1 && round.merge_parent.is_some())
+    {
+        return Err(HubError::Conflict("finish the existing saved merge resolution before refreshing the base".into()));
+    }
+    Ok(())
 }
 
 fn verify_review_only_worktrees(task: &Task) -> HubResult<()> {
@@ -1440,10 +1463,19 @@ impl Hub {
             return self.move_review_only(&task, &actor, req, evidence.trim(), config.team.wip_limit(Path::new(&task.workspace)));
         }
         if team_type == TeamType::Independent && matches!(actor, Actor::Coordinator { .. })
-            && task.status == TaskStatus::ToMerge && req.to == TaskStatus::Working
+            && req.to == TaskStatus::Working
             && let Some(base) = req.reason.as_deref().and_then(|reason| reason.strip_prefix("merge conflict: "))
         {
-            return self.start_merge_conflict_repair(&task, &actor, req, base, config.team.wip_limit(Path::new(&task.workspace)));
+            match task.status {
+                TaskStatus::ToMerge => {
+                    let wip_limit = config.team.wip_limit(Path::new(&task.workspace));
+                    return self.start_merge_conflict_repair(&task, &actor, req, base, wip_limit);
+                }
+                TaskStatus::Working | TaskStatus::Review => {
+                    return self.refresh_merge_conflict_repair(&task, &actor, req, base);
+                }
+                _ => {}
+            }
         }
         // CI evidence is observed outside the database lock and rechecked in the transaction.
         let ci_fix_start = team_type == TeamType::Independent
@@ -2110,6 +2142,55 @@ impl Hub {
         self.publish(changes);
         Ok(MoveResponse { task: self.task(&task.id, None)?, coordinator: None, queued: false,
             git_steps: Vec::new(), branch: Some(branch) })
+    }
+
+    fn refresh_merge_conflict_repair(&self, task: &Task, actor: &Actor, req: &MoveTaskRequest, base: &str) -> HubResult<MoveResponse> {
+        let event = self.db.board(|b| current_conflict_repair(b, task))?
+            .ok_or_else(|| HubError::Conflict("conflict refresh requires an active verified merge repair".into()))?;
+        let (branch, head) = task_worktree_head(task)
+            .ok_or_else(|| HubError::Conflict("conflict refresh needs the original task branch and reviewed head".into()))?;
+        let number = task.pr_url.as_deref().and_then(pr_number_from_url)
+            .ok_or_else(|| HubError::Conflict("conflict refresh needs the same numbered PR".into()))?;
+        if task.snapshot_round() != 1 || task.current_worker.is_some() || task.waiting.is_some()
+            || event.meta["head"].as_str() != Some(&head) || event.meta["pr"] != json!(number)
+            || event.meta["merge_parent"].as_str() == Some(base)
+        {
+            return Err(HubError::Conflict("conflict refresh requires an idle first repair round at the original head and a different default base".into()));
+        }
+        require_unrecorded_conflict_snapshot(task, &head)?;
+        let base_branch = conflict_base(task, base)?;
+        let verifier = self.merge_verifier.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if !verify_conflict_head(verifier.as_ref(), task, &branch, &head, base, &base_branch).unwrap_or(false) {
+            return Err(HubError::Conflict("could not verify the same open conflicting PR at the new fetched default base".into()));
+        }
+
+        let mut changes = Changes::default();
+        self.db.board(|b| {
+            let mut current = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
+            let session = match actor { Actor::Coordinator { session } => session, _ => unreachable!() };
+            if current != *task || current_conflict_repair(b, &current)?.map(|e| e.id) != Some(event.id)
+                || !b.current_parent(Some(session.as_str()), Some(&task.workspace))?
+                || task_worktree_head(task) != Some((branch.clone(), head.clone()))
+                || conflict_base(task, base)? != base_branch
+            {
+                return Err(HubError::Conflict("task, Coordinator, or Git head changed before conflict refresh".into()));
+            }
+            self.require_plan_task(b, &current, actor)?;
+            ensure_task_can_run(&current)?;
+            require_unrecorded_conflict_snapshot(&current, &head)?;
+            let from = current.status;
+            // The previous review covered another parent. Refresh its cycle without counting a fix round.
+            self.apply_move(b, &mut current, from, actor, &mut changes)?;
+            b.save(&current)?;
+            b.place(&task.id, &task.workspace, TaskStatus::Working, req.position)?;
+            changes.log(b, &task.id, TaskEventKind::Moved, actor, "verified merge conflict", json!({
+                "from": from, "to": TaskStatus::Working,
+                "head": head, "merge_parent": base, "pr": number, "refreshed": true,
+            }))?;
+            Ok::<_, HubError>(())
+        })?;
+        self.publish(changes);
+        Ok(MoveResponse { task: self.task(&task.id, None)?, coordinator: None, queued: false, git_steps: Vec::new(), branch: Some(branch) })
     }
 
     fn move_review_only(&self, task: &Task, actor: &Actor, req: &MoveTaskRequest, evidence: &str, wip_limit: u8) -> HubResult<MoveResponse> {

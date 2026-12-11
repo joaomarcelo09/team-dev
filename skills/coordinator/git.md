@@ -125,6 +125,11 @@ Git-coder to prepare the merge on that worktree with the verified default commit
 configured independent Git identity scoped to the command. Use the merge-preparation command
 in the Git-coder skill. If preparation stops before starting the merge, fix the reported cause
 and dispatch a fresh Git-coder on the same Working card and run.
+If the fetched default advanced before a merge snapshot was saved, use the same move to
+Working with the new verified default commit. The refresh requires the original open PR head,
+a clean task worktree, and no in-progress merge or attached worker. Preserve any local
+resolution as evidence before ending its merge. Review and test the resolution for the newly
+verified parent before saving another boundary.
 Leave the operation in progress. Brief one coder to resolve the conflicts within the approved
 scope, then have a Git-coder stage the exact resolution in the task worktree. Move to Review and
 ask the reviewer to check the resolution against both the original task head and the pinned
