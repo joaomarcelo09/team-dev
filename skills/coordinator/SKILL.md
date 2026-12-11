@@ -90,7 +90,9 @@ explicitly asks for planning only, deliver the spec and finish the planning run 
    blocker is resolved later, reactivate the same plan with its recorded card list to continue
    eligible work. Use `task_move` to restore a Blocked card to the column named in its activity
    log, with the evidence that resolves its blocker. Start a fresh run for resumed work on the
-   same card and worktree.
+   same card and worktree. If coding is still needed, give one fresh coder the previous coder
+   result path, current commit or worktree state, and remaining scope. Keep the recorded review
+   round and fix boundary. A worker continuation is tied to its original run.
 
 For questions, explanations and requests to check existing behavior, answer from evidence.
 You may run a read-only check or execute tests yourself inside the sandbox. Record what was
@@ -153,9 +155,9 @@ The hub records worker questions and answers on the task.
 approved scope. In independent mode the coder writes test coverage but does not run tests locally;
 a completed result need not include a `tests` field. Move directly from Working to Review and start the
 reviewer. The Git-coder handles the pipeline after push.
-If implementation is incomplete or blocked, inspect the result and resume the same coder using
-`jg-team-dev worker coder --resume <coder-hub-id> --task-id JGT-n --task "…" --brief-file …`.
-Do not dispatch a second coder in the same round. Escalate decisions requiring the user.
+If implementation is incomplete and its run is still active, inspect the result and resume
+the same coder using `jg-team-dev worker coder --resume <coder-hub-id> --task-id JGT-n --task "…" --brief-file …`.
+If a blocker closed the run, follow the fresh-run recovery above. Escalate decisions requiring the user.
 The first round covers the complete task diff across all affected worktrees;
 later rounds cover only changes addressing the previous findings since the recorded task-branch
 commit. The Coordinator may explicitly request a limited review and approval in the brief; record
@@ -167,8 +169,9 @@ reviewer's actual decision and findings. When the third review requests changes,
 using the three-round procedure below. The hub records the rule and creates the linked Backlog
 issues during routing. An independent
 CI failure follows the direct CI-fix flow below; it does not start a reviewer or consume a reviewer
-round. Use exactly one coder for the full initial implementation round and one coder for each
-review-fix round. The reviewer brief lists the coder result and every affected worktree. Every
+round. Use one coder for the full initial implementation round and one coder for each
+review-fix round. When recovering from a closed run, continue the unfinished round with one
+replacement coder. The reviewer brief lists the coder result and every affected worktree. Every
 implementation round requires a reviewer.
 
 For a Git-coder's source blocker on an uncommitted boundary, follow the same-round handoff in
@@ -210,7 +213,8 @@ jg-team-dev worker coder --task "fix navbar color" --brief-file .team/briefs/nav
   with a brief covering the requested changes. A completed worker turn can still receive feedback
   in the same coding round.
 - When a coder returns `complexity_discovered`, investigate and give that same coder the missing
-  context in a continuation brief. Move the card to Blocked if resolving it would exceed the spec.
+  context in a continuation brief while the run is active. Move the card to Blocked if resolving
+  it would exceed the spec.
 - When the user talks to a worker directly you get a summary, marked
   `[jg-team-dev] The user talked directly to worker …`. Take it into account.
 - Announce each worker you start, and why, and each result as it comes in.
