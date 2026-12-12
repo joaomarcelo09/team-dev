@@ -20,7 +20,7 @@ bwrap \
   --unshare-all --unshare-user --disable-userns --assert-userns-disabled \
   --share-net --die-with-parent \
   --ro-bind /usr /usr \
-  --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 --symlink usr/sbin /sbin \
+  --symlink usr/bin /bin --symlink usr/lib /lib --ro-bind-try /lib64 /lib64 --symlink usr/sbin /sbin \
   --ro-bind /etc/resolv.conf /etc/resolv.conf \
   --ro-bind /etc/ssl /etc/ssl \
   --ro-bind-try /etc/ca-certificates /etc/ca-certificates \
@@ -333,7 +333,7 @@ mkdir -p "$project" "$home"
 touch "$project/marker"
 
 bwrap --unshare-all --share-net --die-with-parent \
-  --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
+  --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --ro-bind-try /lib64 /lib64 \
   --proc /proc --dev /dev --tmpfs /tmp --tmpfs "$home" \
   --bind "$project" "$project" --chdir "$project" \
   --clearenv --setenv HOME "$home" --setenv PATH /usr/bin:/bin \
