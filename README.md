@@ -33,6 +33,22 @@ you ⇄ jg-team-dev app ⇄ jg-team-dev-hub (SQLite, unix socket) ⇄ MCP + hook
 
 The messaging layer consists of a background hub daemon (`jg-team-dev-hub`), an MCP server, session hooks, and an iced desktop application (`jg-team-dev-desktop`). The system operates with its own unix socket, SQLite database, and configuration, and passes its hooks to sessions with `--settings` instead of modifying `~/.claude/settings.json`. These generated settings also turn commit and PR attribution off for every team session and set `worktree.bgIsolation` to `none`, so the Coordinator, a Claude background job, is not isolated into its own `.claude/worktrees` checkout (the team creates its own worktrees under `.team/worktrees`). Claude Code workers (every role except the Coordinator) also launch with `--disallowedTools` for the Board, inbox and chat-title MCP tools only the Coordinator uses (`task_list`, `task_update`, `task_move`, `task_create`, `task_log`, `chat_inbox`, `chat_wait`, `chat_set_title`), so their tool list stays small; they keep `chat_status`, `chat_send`, `chat_notify`, `chat_ask` and `task_get`.
 
+## Docker container mode
+
+Set `JGT_CONTAINER_MODE=1` on both the CLI and hub in a dedicated Docker container.
+Leave it unset on the host. The launch requires the Docker marker at `/.dockerenv`.
+The marker guards against accidental use. It cannot establish that a container is trustworthy.
+
+Use this mode only with trusted projects under one operator. The container is the trust
+boundary. Bubblewrap still creates a temporary home and mounts the selected project,
+session credentials and hub socket. It reuses the container's protected /proc read-only
+and leaves nested user namespaces available. Process information and same-user resources
+can be visible across teams. Keep the container's PID namespace private from the host,
+drop capabilities, and avoid sharing host credentials or the Docker socket.
+
+The default Independent launch still requires a private /proc and disables nested user
+namespaces. A failed probe never switches modes automatically.
+
 ## Features
 
 - **Terminal chat**: run `jg-team-dev` in a terminal to chat in the current workspace, or use
