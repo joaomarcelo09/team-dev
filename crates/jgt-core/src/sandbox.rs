@@ -786,7 +786,7 @@ pub fn wrap(launch: &SandboxLaunch, spec: &SandboxSpec) -> Result<SandboxCommand
     sandbox.command.clear();
     sandbox.allowed_env = launch_env(launch, spec);
 
-    let mut args = build_args(&sandbox);
+    let mut args = launch_args(&sandbox)?;
     if let Some(cwd) = &launch.cwd {
         replace_chdir(&mut args, cwd)?;
     }
@@ -1004,14 +1004,49 @@ fn replace_chdir(args: &mut [OsString], cwd: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Builds the `bwrap` arguments without reading the filesystem or process environment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Isolation {
+    Independent,
+    Docker,
+}
+
+impl Isolation {
+    fn current() -> Result<Self, String> {
+        let mode = std::env::var_os("JGT_CONTAINER_MODE");
+        Self::select(mode.as_deref(), Path::new("/.dockerenv").is_file())
+    }
+
+    fn select(mode: Option<&OsStr>, docker: bool) -> Result<Self, String> {
+        match mode {
+            None => Ok(Self::Independent),
+            Some(value) if value == "1" && docker => Ok(Self::Docker),
+            Some(value) if value == "1" => Err("JGT_CONTAINER_MODE=1 requires Docker (/.dockerenv)".into()),
+            _ => Err("unset JGT_CONTAINER_MODE for Independent mode or set it to 1 inside Docker".into()),
+        }
+    }
+
+    fn namespaces(self) -> &'static [&'static str] {
+        match self {
+            Self::Independent => &BWRAP_NAMESPACE_ARGS,
+            // Docker protects /proc/sys. Bubblewrap cannot change the nested
+            // user namespace limit here. Trust the outer container boundary.
+            Self::Docker => &["--unshare-all", "--unshare-user"],
+        }
+    }
+}
+
+/// Resolve the runtime policy for both direct commands and agent launches.
+pub fn launch_args(spec: &SandboxSpec) -> Result<Vec<OsString>, String> {
+    Ok(build_args_for(spec, Isolation::current()?))
+}
+
+/// Build the default Independent sandbox without consulting process state.
 pub fn build_args(spec: &SandboxSpec) -> Vec<OsString> {
-    let mut args = Vec::new();
-    args.extend(
-        BWRAP_NAMESPACE_ARGS
-            .into_iter()
-            .map(OsString::from),
-    );
+    build_args_for(spec, Isolation::Independent)
+}
+
+fn build_args_for(spec: &SandboxSpec, isolation: Isolation) -> Vec<OsString> {
+    let mut args: Vec<_> = isolation.namespaces().iter().map(OsString::from).collect();
     args.extend(["--share-net", "--die-with-parent"].into_iter().map(OsString::from));
 
     push_mount(&mut args, "--ro-bind", "/usr", "/usr");
@@ -1050,12 +1085,11 @@ pub fn build_args(spec: &SandboxSpec) -> Vec<OsString> {
     push_mount(&mut args, "--ro-bind", "/etc/passwd", "/etc/passwd");
     push_mount(&mut args, "--ro-bind", "/etc/group", "/etc/group");
 
-    args.extend([
-        "--proc".into(),
-        "/proc".into(),
-        "--dev".into(),
-        "/dev".into(),
-    ]);
+    match isolation {
+        Isolation::Independent => args.extend(["--proc".into(), "/proc".into()]),
+        Isolation::Docker => push_mount(&mut args, "--ro-bind", "/proc", "/proc"),
+    }
+    args.extend(["--dev".into(), "/dev".into()]);
     args.extend(["--tmpfs".into(), "/tmp".into()]);
     args.extend(["--tmpfs".into(), spec.home.as_os_str().to_os_string()]);
 
@@ -1124,15 +1158,18 @@ pub fn build_args(spec: &SandboxSpec) -> Vec<OsString> {
     args
 }
 
-/// Checks that bubblewrap can create the sandbox and disable nested user namespaces.
+/// Probe the selected policy. A failed Independent launch never retries in Docker mode.
 pub fn check() -> Result<(), String> {
-    check_with_bwrap(OsStr::new("bwrap"))
+    check_with_bwrap(OsStr::new("bwrap"), Isolation::current()?)
 }
 
-fn check_with_bwrap(bwrap: &OsStr) -> Result<(), String> {
-    let output = Command::new(bwrap)
-        .args(BWRAP_NAMESPACE_ARGS)
-        .args(["--ro-bind", "/", "/", "true"])
+fn check_with_bwrap(bwrap: &OsStr, isolation: Isolation) -> Result<(), String> {
+    let mut command = Command::new(bwrap);
+    command.args(isolation.namespaces()).args(["--ro-bind", "/", "/"]);
+    if isolation == Isolation::Docker {
+        command.args(["--ro-bind", "/proc", "/proc"]);
+    }
+    let output = command.arg("true")
         .output()
         .map_err(|error| {
             let reason = if error.kind() == std::io::ErrorKind::NotFound {
@@ -1154,6 +1191,9 @@ fn check_with_bwrap(bwrap: &OsStr) -> Result<(), String> {
     } else {
         detail.to_string()
     };
+    if isolation == Isolation::Docker {
+        return Err(format!("bubblewrap Docker namespace check failed: {reason}"));
+    }
     Err(format!(
         "bubblewrap cannot enforce the required sandbox namespace restriction: {reason}. {BWRAP_INSTALL_HINT}"
     ))
@@ -1466,6 +1506,34 @@ mod tests {
     }
 
     #[test]
+    fn docker_requires_explicit_opt_in_and_container_marker() {
+        let enabled = Some(OsStr::new("1"));
+        assert_eq!(Isolation::select(None, true).unwrap(), Isolation::Independent);
+        assert_eq!(Isolation::select(None, false).unwrap(), Isolation::Independent);
+        assert_eq!(Isolation::select(enabled, true).unwrap(), Isolation::Docker);
+        assert!(Isolation::select(enabled, false).is_err());
+        assert!(Isolation::select(Some(OsStr::new("yes")), true).is_err());
+    }
+
+    #[test]
+    fn docker_keeps_project_and_credential_mounts_and_uses_read_only_proc() {
+        let spec = SandboxSpec {
+            project: "/workspace/font/demo".into(),
+            project_read_only: true,
+            session_credential: Some("/tmp/credential".into()),
+            ..SandboxSpec::default()
+        };
+        let args = build_args_for(&spec, Isolation::Docker);
+        assert!(args.windows(3).any(|w| w == ["--ro-bind", "/proc", "/proc"]));
+        assert!(args.windows(3).any(|w| w == ["--ro-bind", "/workspace/font/demo", "/workspace/font/demo"]));
+        assert!(args.windows(3).any(|w| w == ["--ro-bind", "/tmp/credential", crate::sandbox_token::MOUNT]));
+        for omitted in ["--disable-userns", "--assert-userns-disabled", "--proc"] {
+            assert!(!args.iter().any(|arg| arg == omitted));
+            assert!(build_args(&spec).iter().any(|arg| arg == omitted));
+        }
+    }
+
+    #[test]
     fn check_fails_closed_when_bubblewrap_cannot_disable_nested_user_namespaces() {
         let temp = TempDir::new();
         let unsupported = temp.0.join("unsupported-bwrap");
@@ -1494,7 +1562,7 @@ exit 4
 "#,
         );
 
-        let error = check_with_bwrap(unsupported.as_os_str()).unwrap_err();
+        let error = check_with_bwrap(unsupported.as_os_str(), Isolation::Independent).unwrap_err();
 
         assert!(error.contains("unrecognized option --assert-userns-disabled"), "{error}");
         assert!(error.contains("--disable-userns"), "{error}");
@@ -1505,7 +1573,7 @@ exit 4
             "#!/bin/sh\necho 'nested user namespace restriction failed' >&2\nexit 1\n",
         );
 
-        let error = check_with_bwrap(unavailable.as_os_str()).unwrap_err();
+        let error = check_with_bwrap(unavailable.as_os_str(), Isolation::Independent).unwrap_err();
 
         assert!(error.contains("nested user namespace restriction failed"), "{error}");
     }

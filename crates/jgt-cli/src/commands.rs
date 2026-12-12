@@ -47,7 +47,7 @@ pub fn sandbox(project: Option<PathBuf>, command: Vec<OsString>) -> Result<()> {
     core_sandbox::validate_mounts(&spec).map_err(anyhow::Error::msg)?;
     core_sandbox::check().map_err(anyhow::Error::msg)?;
     let mut bwrap = Command::new("bwrap");
-    bwrap.args(core_sandbox::build_args(&spec));
+    bwrap.args(core_sandbox::launch_args(&spec).map_err(anyhow::Error::msg)?);
     Err(bwrap.exec()).context("executing bwrap")
 }
 
