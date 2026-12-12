@@ -476,7 +476,9 @@ pub fn board<'a>(app: &'a App, workspace: &str, theme: &Theme) -> Element<'a, Ms
             .padding([3, 10]),
         jgt_core::board::EXPORT_PATH,
     ));
-    let board = column![bar, columns].height(Fill);
+    let summary = jgt_core::insights::Insights::from_tasks(workspace, tasks.tasks());
+    let stats = container(text(summary.summary()).size(style::fs(12))).padding([4, 16]);
+    let board = column![bar, stats, columns].height(Fill);
     // A release outside every card and column, or leaving the Board, drops nothing.
     if app.drag.is_some() {
         mouse_area(board)
@@ -1353,6 +1355,8 @@ mod tests {
             test_result: None,
             review_result: None,
             review_history: Vec::new(),
+            review_categories: Vec::new(),
+            execution: Default::default(),
             pr_url: None,
             pipeline_status: jgt_core::PipelineStatus::Unknown,
             repository_prs: Default::default(),

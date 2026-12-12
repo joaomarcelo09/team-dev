@@ -1,8 +1,8 @@
 # jg-team-dev
 
 A desktop and terminal chat with a **Coordinator**: a Claude Code or Codex session that runs a team
-of worker sessions (spec-builder, coder, reviewer, git-coder). Each worker starts with a
-clean context and one skill, reports progress in its own chat box, and exits when its task is done.
+of worker sessions (spec-builder, coder, reviewer, git-coder). Each fresh worker starts with a
+clean context and a role skill, reports progress in its own chat box, and exits when its task is done.
 
 ## In short
 
@@ -80,8 +80,7 @@ The messaging layer consists of a background hub daemon (`jg-team-dev-hub`), an 
   `jg-team-dev`.
 
 - **Workers and skills**: the Coordinator runs `jg-team-dev worker <skill> --task … --brief-file …`
-  (coder, reviewer, git-coder; there are no separate verifier or tester workers: the coder
-  runs the build and tests, and the reviewer is the only gate). It returns at once; a detached process runs
+  (coder, reviewer, git-coder). The coder writes tests and CI runs them after push. It returns at once; a detached process runs
   `claude -p "/jg-team-dev:<skill> <brief>"` (or Antigravity / OpenCode / Codex as configured) and relays
   the result JSON to the Coordinator through the hub, waking it if needed. Workers get their own
   chats under their Coordinator; messaging a finished worker resumes it for one reply, and the
@@ -143,15 +142,11 @@ The messaging layer consists of a background hub daemon (`jg-team-dev-hub`), an 
   result and comment goes to the task's activity log with who made it. The hub enforces Board scope,
   worker task IDs and the review and Git gates. The Coordinator creates tasks in Backlog and
   queues the cards in the active plan. At most `wip_limit` tasks
-  are in progress. The flow is: Coordinator writes the brief, plan and acceptance criteria into the task Details →
-  coder implements and tests (stays in Working until tests are green) → a reviewer pass checks only critical things
-  across the full diff. A clean review routes to To merge and supplies the authorized Git steps
-  plus the task branch. If changes are
-  requested, the card stays in Review for the user; when the user moves it back to Working (or asks for a fix), a
-  fresh coder fixes the findings, runs tests, and another full review runs. Each review-fix or supported CI-fix round
-  gets a separate numbered commit from the git-coder after applicable gates pass; no CI retry automation is implied.
-  Medium and low findings no longer exist. You may move any task anywhere;
-  a move that skips a gate is logged as "moved by you".
+  are in progress. The Coordinator saves the scope and acceptance criteria in Details. A fresh
+  coder implements the change and adds coverage. The first review checks the complete task diff.
+  A clean review routes the task to To merge and supplies the authorized Git steps and branch.
+  Each review fix or CI repair gets a separate commit. The hub records manual overrides in
+  the activity log.
   `jg-team-dev task` (`list`, `show`, `create`, `edit`, `details`, `move`, `result`, `comment`,
   `delete`, `log`, `export`) drives it from a terminal or a session.
 
@@ -172,8 +167,7 @@ The messaging layer consists of a background hub daemon (`jg-team-dev-hub`), an 
   results; the hub never starts agents). With no Coordinator running, the task's log says so and
   the app offers "Start team". The Coordinator works the task with the MCP tools `task_list`,
   `task_get`, `task_update`, `task_move`, `task_create` and `task_log`, following the "Board"
-  section of its skill: it moves the card before announcing each step and follows the one-review-pass
-  rule. Workers only read (`task_get`). `jg-team-dev run start --task-id JGT-n` names the run after
+  section of its skill. It moves the card before announcing each step. Workers only read (`task_get`). `jg-team-dev run start --task-id JGT-n` names the run after
   the key and links it to the task; `jg-team-dev worker … --task-id JGT-n` works in
   `.team/worktrees/jgt-n` (branch `jgt/jgt-n`) in the task's run, and the card shows the worker
   on it. The reviewer checks only critical findings (severity `blocking` or `high`, category `behavior`,
@@ -188,16 +182,12 @@ The messaging layer consists of a background hub daemon (`jg-team-dev-hub`), an 
   Board as Markdown with the Board's Export button or `jg-team-dev task export [--out FILE] [--all]`
   (default `docs/board.md`).
 
-- **Team efficiency and review gate**: the coder runs the build and tests itself and reports them
-  (`tests` field); while tests fail (or work is incomplete), the task stays in Working and the
-  Coordinator starts a fresh coder to make them green, recording no test result. Once tests are green,
-  the Coordinator records it as the task's test result (`pass`) and moves the card to Review. The
-  **reviewer** is the only gate: it does not re-run tests, it checks only critical things (`behavior`,
-  `security`, `secret`, `patterns` when documented). One review pass per task, reviewing the full
-  worktree diff (`git diff`, all coders). If the reviewer requests changes, the card stays in Review
-  waiting for the user. For a simple task (docs, small low-risk change, tests green) the Coordinator
-  may skip the reviewer: the hub then lets the card go from Testing past Review only with a green test
-  and a move reason `review skipped: <why>`, which the card log shows.
+- **Autonomous review and recovery**. Independent teams leave test execution to CI. On a
+  rejection, the Coordinator records the commit boundary and sends a fresh coder all findings.
+  The next review checks that repair against the boundary. A second rejection calls for a
+  different repair approach. A third rejection cannot authorize delivery. The Coordinator
+  blocks that card and continues unrelated work. A failed provider check uses a separate
+  CI repair round with its own snapshot. A verified merge still needs the approved review.
   A finished worker's result reaches the Coordinator as a short digest (at most 10 lines: status,
   finding counts, notes) with the path of the full result in the run, which also shows in the
   worker's chat. A worker stopped by the usage limit sets *Waiting: usage limit* on its task with the
@@ -205,6 +195,13 @@ The messaging layer consists of a background hub daemon (`jg-team-dev-hub`), an 
   it and wakes the Coordinator, which resumes the task with a fresh worker from the saved resume
   brief. `jg-team-dev worker … --model <m> --effort <e>` raises one worker for a hard task without
   changing the config.
+
+- **Workspace insights and learning**. The desktop and terminal Boards show completed and
+  blocked cards, first-pass approvals, CI repairs, reported cost coverage and active review
+  topics. Run `jg-team-dev task insights` for JSON with evidence keys and mean delivery time.
+  Add `--by-agent` for completion counts, elapsed seconds and costs by role, harness and model.
+  Settings show each worker adapter's MCP, permission routing and cost-reporting capabilities.
+  See [how project guidance works](docs/autonomous-delivery.md).
 
 - **IDE tab**: built-in read-only viewer in the desktop app sidebar (and from the task modal) for
   inspecting workspace files and git worktree changes across `main` and active tasks, featuring
@@ -268,6 +265,15 @@ email = "you@example.com"
 Set `[git].auto_merge_pr` from terminal or desktop Settings. The team keeps the configured value
 on upgrade. With the setting off, the git-coder opens the PR and closes the run for manual merge.
 With it on, the git-coder checks the reviewed head and required checks before merging.
+The pipeline wait blocks when no checks register. To require specific CI jobs, add a host
+configuration section for the canonical workspace path. The optional fallback names an
+alternative complete suite. Any failed or pending check still prevents a pass.
+
+```toml
+[verification."/home/me/my-app"]
+required = ["build", "unit tests"]
+fallback = ["integration suite"]
+```
 
 `branch_pattern` names the task branch. Use `{key}` for the lowercase task key, `{slug}`
 for a slug of up to 40 characters, and `{title}` for the title with spaces replaced by hyphens.

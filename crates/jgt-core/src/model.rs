@@ -701,6 +701,11 @@ pub struct Task {
     /// Up to the three most recent completed reviews in the current task cycle.
     #[serde(default)]
     pub review_history: Vec<ReviewResult>,
+    /// Distinct finding categories across this cycle, including repaired findings.
+    #[serde(default)]
+    pub review_categories: Vec<FindingCategory>,
+    #[serde(default)]
+    pub execution: crate::insights::Execution,
     /// Untrusted PR link shown on the card; it does not verify merge state.
     #[serde(default)]
     pub pr_url: Option<String>,
@@ -787,6 +792,8 @@ impl Task {
             test_result: None,
             review_result: None,
             review_history: Vec::new(),
+            review_categories: Vec::new(),
+            execution: Default::default(),
             pr_url: None,
             pipeline_status: PipelineStatus::Unknown,
             repository_prs: Default::default(),

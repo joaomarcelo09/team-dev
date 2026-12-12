@@ -48,7 +48,7 @@ fn cli() -> PathBuf {
     static CLI: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     CLI.get_or_init(|| {
         let test = std::env::current_exe().unwrap();
-        let profile = test.parent().unwrap().parent().unwrap();
+        let profile = test.ancestors().find(|p| p.ends_with("debug") || p.ends_with("release")).unwrap();
         let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
         command.args(["build", "-p", "jgt-cli", "--bin", "jg-team-dev"]);
         if profile.file_name().is_some_and(|name| name == "release") {

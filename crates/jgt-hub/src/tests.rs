@@ -1545,6 +1545,8 @@ fn coordinator_initial_turn_completes_without_mirrored_reply() {
     hub.set_state(&session.id, &StateRequest { status: SessionStatus::Idle, last_reply: Some("finished".into()) }).unwrap();
     hub.set_state(&session.id, &StateRequest { status: SessionStatus::Active, last_reply: None }).unwrap();
     assert_eq!(hub.db.conversation_turn(&conversation.id, initial.id).unwrap().unwrap().status, "completed");
+    assert!(!hub.db.claim_turn(&conversation.id, next.id).unwrap());
+    hub.set_state(&session.id, &StateRequest { status: SessionStatus::Idle, last_reply: None }).unwrap();
     assert!(hub.db.claim_turn(&conversation.id, next.id).unwrap());
 }
 
@@ -1828,6 +1830,9 @@ fn reconnect_needs_a_disconnected_session_and_keeps_messages_queued() {
     assert!(ticket.session.listen, "background sessions keep listening");
 
     hub.send_from_user(&s.id, "hi").unwrap();
+    assert!(matches!(hub.prepare_reconnect(&s.id, &req), Err(HubError::Conflict(_))));
+    assert_eq!(register(&hub, Harness::ClaudeCode, "s1", None).id, s.id);
+    hub.end(&s.id, &EndRequest { reason: "exit".into(), gone: false }).unwrap();
     let ticket = hub.prepare_reconnect(&s.id, &req).unwrap();
     assert!(ticket.prompt.unwrap().contains("1 message"));
     // Delivery happens only when the restarted agent takes them.
@@ -2472,6 +2477,7 @@ fn completed_review_rounds_upgrade_counts_only_retained_results() {
             ('t1', '/w', 1, 'failed tests', 'working', 0, 5, NULL, 1, 1),
             ('t2', '/w', 2, 'reviewed', 'review', 0, 5, ?1, 1, 1)",
             [r#"{"decision":"approved","round":6,"worker":"r","findings":[],"at":1}"#]).unwrap();
+        conn.execute_batch(crate::db::LAUNCH_SCHEMA).unwrap();
         conn.pragma_update(None, "user_version", 16).unwrap();
     }
     for _ in 0..2 {
@@ -3386,6 +3392,31 @@ mod board {
             let t = self.queued(title);
             self.mv(&t, Working).unwrap()
         }
+    }
+
+    #[test]
+    fn board_insights_keep_repaired_categories_and_count_only_reported_cost() {
+        let t = team();
+        for _ in 0..3 {
+            let task = t.working("fix");
+            t.pass(&task, ReviewDecision::Changes, vec![critical()]);
+            t.user_move(&task, Working);
+            t.pass(&task, ReviewDecision::Approved, vec![]);
+            t.user_move(&task, Done);
+            for meta in [serde_json::json!({"ok":true,"cost_usd":0.25}), serde_json::json!({"ok":false})] {
+                t.hub.db.board(|b| b.insert_event(&task.id, TaskEventKind::WorkerFinished,
+                    &jgt_core::Actor::Hub, "fixture", &meta)).unwrap();
+            }
+        }
+        let tasks = t.hub.tasks(&t.ws, false).unwrap();
+        let insights = jgt_core::insights::Insights::from_tasks(&t.ws, &tasks);
+        assert_eq!((insights.reviewed, insights.first_pass, insights.reviews), (3, 0, 6));
+        assert_eq!(insights.execution.runs, 6);
+        assert_eq!(insights.execution.successes, 3);
+        assert_eq!(insights.execution.reported, 3);
+        assert_eq!(insights.execution.usd, 0.75);
+        assert!(insights.guidance("coder", "").contains("authorization"));
+        assert!(tasks.iter().all(|task| task.review_history.is_empty()));
     }
 
     #[test]
@@ -5442,6 +5473,10 @@ mod board {
                 assert!(fixed.test_result.is_none());
             } else {
                 assert!(conflict(t.mv(&task, Working)).contains("no automatic fix round"));
+                assert!(t.mv(&task, Done).is_err());
+                let stopped = t.mv_with_reason(&task, Blocked, "review limit reached").unwrap();
+                assert_eq!(stopped.task.status, Blocked);
+                assert!(stopped.git_steps.is_empty());
             }
         }
         drop(t);
@@ -5478,7 +5513,7 @@ mod board {
     }
 
     #[test]
-    fn three_completed_reviews_pass_with_findings_in_both_modes() {
+    fn three_rejections_never_authorize_delivery() {
         for mode in [TeamType::Default, TeamType::Independent] {
             let dir = temp_project(&format!("three-review-rule-{}", mode.as_str()));
             let path = dir.join("hub.db");
@@ -5500,39 +5535,9 @@ mod board {
             let reopened_db = hub_with(Db::open(&path).unwrap(), Config::default());
             assert_eq!(reopened_db.task(&task.id, None).unwrap().completed_review_rounds, 3);
             drop(reopened_db);
-            t.hub.db.board(|b| b.c.execute_batch(
-                "CREATE TRIGGER reject_follow_up BEFORE INSERT ON tasks WHEN (SELECT COUNT(*) FROM tasks WHERE parent_id = NEW.parent_id) > 0 BEGIN SELECT RAISE(ABORT, 'follow-up failed'); END;"
-            )).unwrap();
-            assert!(t.mv(&task, Done).is_err());
+            assert!(conflict(t.mv(&task, Done)).contains("reviewer requested changes"));
             assert_eq!(t.get(&task).status, Review);
             assert_eq!(t.hub.tasks(ws, false).unwrap().len(), 1);
-            t.hub.db.board(|b| b.c.execute_batch("DROP TRIGGER reject_follow_up")).unwrap();
-            let moved = t.mv(&task, Done).unwrap();
-            assert!(moved.status.is_past_review());
-            assert_eq!(moved.review_result.as_ref().unwrap().decision, ReviewDecision::Changes);
-            let issues: Vec<_> = t.hub.tasks(ws, false).unwrap().into_iter()
-                .filter(|issue| issue.parent_id.as_deref() == Some(&task.id)).collect();
-            assert_eq!(issues.len(), 2);
-            for (problem, category, severity) in [("a problem", "security", "true"), ("another problem", "behavior", "high")] {
-                let issue = issues.iter().find(|issue| issue.description.contains(problem)).unwrap();
-                assert_eq!(issue.status, Backlog);
-                for detail in ["src/lib.rs:1", "fix it", category, "critical", severity] {
-                    assert!(issue.description.contains(detail), "missing {detail}");
-                }
-            }
-            let events = t.events(&task);
-            let event = events.iter().rev().find(|e| e.kind == TaskEventKind::Moved).unwrap();
-            assert_eq!(event.meta["review_pass_rule"], "three_completed_reviews");
-            assert_eq!(event.meta["original_review_decision"], "changes");
-            assert_eq!(event.meta["completed_review_rounds"], 3);
-            assert!(t.mv(&moved, moved.status).is_err());
-            assert_eq!(t.hub.tasks(ws, false).unwrap().iter().filter(|i| i.parent_id.as_deref() == Some(&task.id)).count(), 2);
-            let reopened = t.user_move(&moved, OnQueue);
-            assert_eq!(reopened.completed_review_rounds, 0);
-            t.mv(&reopened, Working).unwrap();
-            let first = t.pass(&task, ReviewDecision::Changes, vec![high()]);
-            assert_eq!(first.completed_review_rounds, 1);
-            assert!(conflict(t.mv(&task, Done)).contains("reviewer requested changes"));
             drop(t);
             std::fs::remove_dir_all(dir).unwrap();
         }
@@ -7866,6 +7871,17 @@ mod board {
         }
         *verifier.pipeline_state.lock().unwrap() = Some(CheckState::Passed);
         assert!(matches!(team.hub.task_pipeline_observation(&task.id, None).0, PipelineOutcome::Passed));
+        // Changing the host file alone must invalidate a previously sufficient suite.
+        let mut policy = team.hub.config();
+        let path = team.hub.data_dir().join("config.toml");
+        policy.verification.insert(team.ws.clone(), jgt_core::pipeline::Verification {
+            required: vec!["integration".into()], fallback: vec![],
+        });
+        std::fs::write(&path, toml::to_string(&policy).unwrap()).unwrap();
+        assert_eq!(team.hub.task_pipeline_observation(&task.id, None).0, PipelineOutcome::Pending);
+        policy.verification.get_mut(&team.ws).unwrap().fallback.push("build".into());
+        std::fs::write(&path, toml::to_string(&policy).unwrap()).unwrap();
+        assert_eq!(team.hub.task_pipeline_observation(&task.id, None).0, PipelineOutcome::Passed);
         let worker = session(&team.hub, "pipeline-git-worker", "git-coder", &team.ws, Some(&team.coord.id));
         let event = TaskEventRequest {
             actor: team.coordinator(), kind: TaskEventKind::WorkerStarted, body: "started".into(),

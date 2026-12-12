@@ -10,6 +10,7 @@ pub mod config;
 pub mod confined;
 pub mod git_credentials;
 pub mod harness;
+pub mod insights;
 pub mod launch;
 pub mod model;
 pub mod paths;

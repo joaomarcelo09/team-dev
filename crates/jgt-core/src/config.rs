@@ -19,6 +19,9 @@ pub struct Config {
     pub team: Team,
     pub git: Git,
     pub independent_git_author: GitAuthor,
+    /// Exact workspace paths and provider check names. Loaded on the host only.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub verification: BTreeMap<String, crate::pipeline::Verification>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

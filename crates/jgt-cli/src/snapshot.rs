@@ -1638,7 +1638,7 @@ mod tests {
         for requirement in [
             "jg-team-dev task pipeline JGT-n --wait",
             "Immediately before an authorized merge, repeat the gate",
-            "accept only `passed` or `no_checks` for merge",
+            "accept only `passed` for merge",
             "return the `checks`, `head` and the generated `report_path`",
             "For `pending` or `timeout`, stop and report waiting",
             "For `blocked`, stop immediately",

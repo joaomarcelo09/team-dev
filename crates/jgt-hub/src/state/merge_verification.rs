@@ -9,7 +9,7 @@ use jgt_core::{
     config::Git,
     pipeline::{
         CheckState, PipelineCheck, PipelineEvidence, PipelineIdentity, PipelineObservation,
-        PipelineOutcome, aggregate,
+        PipelineOutcome,
     },
     repository_identity::{RepositoryIdentityStore, RepositoryProvider},
 };
@@ -3796,7 +3796,11 @@ impl Hub {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let result = observe_bound_pipeline_diagnostic(verifier.as_ref(), &task, &binding, || {
+        let read_policy = || self.delivery_settings()
+            .map(|settings| settings.verification.get(&task.workspace).cloned().unwrap_or_default())
+            .map_err(|_| "host verification settings are unavailable");
+        let policy = read_policy()?;
+        let result = observe_pipeline_with_policy(verifier.as_ref(), &task, &binding, &policy, || {
             self.db
                 .board(|b| -> rusqlite::Result<_> {
                     Ok((b.task(&task.id)?, b.task_merge_binding(&task.id)?))
@@ -3810,6 +3814,9 @@ impl Hub {
             != jgt_core::config::TeamType::Independent
         {
             return Err("team mode changed during pipeline observation");
+        }
+        if read_policy()? != policy {
+            return Err("verification policy changed during pipeline observation");
         }
         Ok(result)
     }
@@ -3869,6 +3876,7 @@ pub(super) fn task_worktree_head_tree(task: &Task) -> Option<String> {
     Some(tree)
 }
 
+#[cfg(test)]
 fn observe_bound_pipeline(
     verifier: &dyn MergeVerifier,
     task: &Task,
@@ -3878,10 +3886,21 @@ fn observe_bound_pipeline(
     observe_bound_pipeline_diagnostic(verifier, task, binding, current).ok()
 }
 
+#[cfg(test)]
 fn observe_bound_pipeline_diagnostic(
     verifier: &dyn MergeVerifier,
     task: &Task,
     binding: &TaskMergeBinding,
+    current: impl FnOnce() -> Option<(Option<Task>, Option<TaskMergeBinding>)>,
+) -> Result<(PipelineOutcome, Option<String>), &'static str> {
+    observe_pipeline_with_policy(verifier, task, binding, &Default::default(), current)
+}
+
+fn observe_pipeline_with_policy(
+    verifier: &dyn MergeVerifier,
+    task: &Task,
+    binding: &TaskMergeBinding,
+    policy: &jgt_core::pipeline::Verification,
     current: impl FnOnce() -> Option<(Option<Task>, Option<TaskMergeBinding>)>,
 ) -> Result<(PipelineOutcome, Option<String>), &'static str> {
     single_repository_workspace(task).map_err(|_| "task repository mapping is ambiguous")?;
@@ -3944,7 +3963,7 @@ fn observe_bound_pipeline_diagnostic(
             return Err("provider pipeline evidence is stale, incomplete, or mismatched; check the PR and head");
         }
     }
-    let outcome = aggregate(&identity, observation);
+    let outcome = jgt_core::pipeline::aggregate_with_policy(&identity, observation, policy);
     let observed_head = (!matches!(outcome, PipelineOutcome::Unavailable | PipelineOutcome::Timeout))
         .then_some(identity.head);
     Ok((outcome, observed_head))

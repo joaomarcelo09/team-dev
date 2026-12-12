@@ -164,10 +164,10 @@ commit. The Coordinator may explicitly request a limited review and approval in 
 the scope and limitations in the decision, including what was and was not reviewed. If the
 reviewer requests changes before round three, independent teams record the reviewed commit boundary,
 move the card to Working and start one fresh fix coder. The fix round gets a fix-only review.
-The Board can pass the review gate after three completed reviews. Record the
-reviewer's actual decision and findings. When the third review requests changes, move the card
-using the three-round procedure below. The hub records the rule and creates the linked Backlog
-issues during routing. An independent
+On the second rejection, change the repair strategy for the final attempt. Give the fresh coder
+the prior failed approach, the unresolved criteria and a request for a targeted regression case.
+Record every reviewer decision accurately. Three rejected reviews exhaust the automatic repair
+budget. Block only that card, release its WIP slot and keep unrelated work moving. An independent
 CI failure follows the direct CI-fix flow below; it does not start a reviewer or consume a reviewer
 round. Use one coder for the full initial implementation round and one coder for each
 review-fix round. When recovering from a closed run, continue the unfinished round with one
@@ -307,13 +307,10 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
      - **Changes requested before round three**: for independent teams, record and verify the
        commit boundary, move to Working, then dispatch one coder for all findings using the approved
        criteria and defaults.
-     - **Round three**: if the reviewer requests changes, record
-       `decision: "changes"` with every finding and save the end snapshot. Once the Board shows
-       three completed reviews, call `task_move done` and follow its returned Git steps.
-       The hub applies the three-round rule while routing, keeps the original review decision,
-       and creates a linked Backlog issue for each remaining finding. Report the rule and the
-       resulting issues. An `approved` result with critical findings is invalid at every round.
-       If the Done move is refused, report the specific routing error.
+     - **Round three**: if changes are requested, record the decision, findings and end snapshot.
+       After the reviewer exits, use `task_move blocked` with a concise reason naming the
+       unresolved criteria. Preserve the worktree. Do not request Done, dispatch delivery or
+       reset the counter. Continue unrelated eligible cards without waiting for user input.
   6. **Fix rounds.** After the card returns to Working for review findings, start exactly one fresh coder
      with all findings to fix together, followed by a review of those fixes. Before fixes begin, fetch
      `task_get` with `boundary_round` set to the previous review round. Check its task id, current

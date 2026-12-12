@@ -606,7 +606,11 @@ fn findings(report: &serde_json::Value, p: Colors) -> Vec<Line<'static>> {
 }
 
 fn board(frame: &mut Frame, area: Rect, app: &App, p: Colors) {
-    let block = p.block("TEAM BOARD", !app.sidebar_focus);
+    let title = match app.tasks.as_deref().and_then(|tasks| tasks.first().map(|t| (tasks, t))) {
+        Some((tasks, task)) => format!("TEAM BOARD · {}", jgt_core::insights::Insights::from_tasks(&task.workspace, tasks).summary()),
+        None => "TEAM BOARD".to_string(),
+    };
+    let block = p.block(title, !app.sidebar_focus);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if app.tasks.is_none() {
@@ -1040,6 +1044,9 @@ fn edit_agent(frame: &mut Frame, area: Rect, agent: &AgentEditor, p: Colors) {
         })
         .collect();
     lines.push(Line::default());
+    if agent.role != jgt_core::COORDINATOR && let Ok(harness) = agent.fields[1].value().trim().parse() {
+        lines.push(Line::from(p.muted(jgt_core::harness::capability_summary(harness))));
+    }
     if let Some(error) = &agent.error {
         lines.push(Line::from(p.label(clean(error), p.danger)));
     }

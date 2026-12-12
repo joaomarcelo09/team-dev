@@ -999,11 +999,15 @@ mod tests {
             let completed = db.turn_for_legacy_message(&unmirrored.id, 9).unwrap().unwrap();
             let next = db.turn_for_legacy_message(&unmirrored.id, 10).unwrap().unwrap();
             assert_eq!(completed.status, "completed");
+            assert!(!db.claim_turn(&unmirrored.id, next.id).unwrap(), "active native session owns the workspace");
+            db.set_status("unmirrored", jgt_core::SessionStatus::Idle, None).unwrap();
             assert!(db.claim_turn(&unmirrored.id, next.id).unwrap());
             if version == 28 {
                 let reply = db.insert_message("active", jgt_core::Direction::FromAgent, MessageKind::Reply, "done", &serde_json::Value::Null, jgt_core::Delivery::Delivered).unwrap();
                 let history = db.desktop_messages("active", &desktop.id, None, 100).unwrap();
                 assert_eq!(history.iter().find(|m| m.message.id == reply.id).unwrap().turn_id, Some(initial.id));
+                assert!(!db.claim_turn(&desktop.id, queued.id).unwrap(), "active native session owns the workspace");
+                db.set_status("active", jgt_core::SessionStatus::Idle, None).unwrap();
                 assert!(db.claim_turn(&desktop.id, queued.id).unwrap());
             }
             drop(db);
@@ -1037,6 +1041,8 @@ mod tests {
         drop(db);
         let db = Db::open(&path).unwrap();
         assert_eq!(db.conversation_turn(&desktop.id, initial.id).unwrap().unwrap().status, "completed");
+        assert!(!db.claim_turn(&desktop.id, queued_turn.id).unwrap(), "active native session owns the workspace");
+        db.set_status("s", jgt_core::SessionStatus::Idle, None).unwrap();
         assert!(db.claim_turn(&desktop.id, queued_turn.id).unwrap());
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();

@@ -1885,7 +1885,7 @@ exit 4
                 .map(|(_, value)| value.to_string_lossy().into_owned())
         };
         let path = value("PATH").unwrap();
-        assert!(path.starts_with("/usr/bin:/bin"), "{path}");
+        assert_eq!(path, format!("{}:/usr/bin:/bin", tools.display()));
         assert!(path.contains(&tools.to_string_lossy().into_owned()), "{path}");
         for name in [ROLE_ENV, PARENT_ENV, TASK_ENV, SESSION_ENV, "JGT_SOCKET"] {
             assert!(value(name).is_some(), "{name} is not allowed");

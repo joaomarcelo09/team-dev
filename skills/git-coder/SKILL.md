@@ -214,15 +214,15 @@ the hub binds the existing worktree branch before dispatch; keep that branch for
 
 Run `jg-team-dev task pipeline JGT-n --wait` for the task and its recorded PR. The hub verifies
 the bound task branch, PR and worktree HEAD against provider evidence; it polls pending checks
-with a bounded timeout. The wait also gives the provider time to register checks before returning
-`no_checks`. Record `git -C <worktree> rev-parse --verify HEAD^{commit}` before and
+with a bounded timeout. When no checks register during the grace period, the wait
+returns `blocked`. An immediate observation of `no_checks` never authorizes a merge. Record `git -C <worktree> rev-parse --verify HEAD^{commit}` before and
 after the command. If either read fails or the heads differ, discard the result and stop blocked.
 After every push or provider rerun, obtain a new observation for the current head. Never reuse an
 earlier result. Immediately before an authorized merge, repeat the gate; any head change or
 uncertain identity blocks merge. Provider branch protections and required checks still apply;
 never bypass them. Merge authorization is separate from a passing gate.
 
-Parse the command's JSON and accept only `passed` or `no_checks` for merge, with the returned
+Parse the command's JSON and accept only `passed` for merge, with the returned
 `head` matching the branch HEAD. For `failed`, stop and return the `checks`, `head` and the
 generated `report_path` to the Coordinator. The report contains safe check metadata and states
 when a log excerpt is unavailable; do not describe it as a raw log excerpt. For

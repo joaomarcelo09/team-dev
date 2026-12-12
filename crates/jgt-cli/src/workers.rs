@@ -320,7 +320,7 @@ pub async fn start(args: WorkerArgs) -> Result<()> {
             && (planning || args.run.is_none()) && args.model.is_none() && args.effort.is_none(),
             "resumed workers keep their original folder, run, model and effort");
     }
-    let brief = read_brief(&args)?;
+    let mut brief = read_brief(&args)?;
     if let Some(e) = args
         .effort
         .as_deref()
@@ -333,6 +333,22 @@ pub async fn start(args: WorkerArgs) -> Result<()> {
     }
     let client = HubClient::default();
     let parent = coordinator(&client, args.parent.clone()).await?;
+    if matches!(args.skill.as_str(), "coder" | "reviewer") && args.resume.is_none()
+        && let Some(folder) = parent.cwd.as_deref()
+    {
+        let workspace = jgt_core::team::project_folder(folder);
+        let path = format!("/v1/tasks?workspace={}&session={}", encode_query(workspace), encode_query(&parent.id));
+        let tasks = match client.get::<jgt_core::api::TasksResponse>(&path).await {
+            Ok(board) => board.tasks,
+            Err(_) => {
+                eprintln!("jg-team-dev: project history unavailable, using task guidance only");
+                Vec::new()
+            }
+        };
+        let insights = jgt_core::insights::Insights::from_tasks(workspace, &tasks);
+        let guidance = insights.guidance(&args.skill, &format!("{}\n{}", args.task, brief));
+        brief.push_str(&guidance);
+    }
     match start_route(jgt_core::sandbox_token::from_env()) {
         StartRoute::Sandbox { token } => {
             // The hub starts worker-run on the host and reads the run files prepared here; give it

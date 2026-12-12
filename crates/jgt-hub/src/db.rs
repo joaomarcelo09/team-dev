@@ -3,7 +3,7 @@
 
 mod launches;
 pub(crate) mod conversations;
-use launches::LAUNCH_SCHEMA;
+pub(crate) use launches::LAUNCH_SCHEMA;
 pub(crate) use conversations::insert_worker_conversation_message;
 
 use anyhow::Result;
@@ -319,6 +319,7 @@ const SESSION_COLUMNS: &str = r#"
     (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id AND m.direction = 'to_agent'
         AND m.delivery = 'queued') AS queued,
     (SELECT m.body FROM messages m WHERE m.session_id = s.id AND m.kind != 'event'
+        AND CASE WHEN json_valid(m.meta) THEN json_type(m.meta, '$.worker_question') IS NULL ELSE 0 END
         ORDER BY m.id DESC LIMIT 1) AS last_message,
     (SELECT m.created_at FROM messages m WHERE m.session_id = s.id ORDER BY m.id DESC LIMIT 1) AS last_message_at,
     s.role, s.parent_id, s.cost_usd, s.run_secs, s.model, s.effort, s.tokens_in, s.tokens_out,
@@ -348,7 +349,15 @@ const TASK_COLUMNS: &str = r#"
         FROM task_dependencies d JOIN tasks p ON p.id = d.prerequisite_id WHERE d.task_id = t.id),
     (SELECT json_group_array('JGT-' || p.number ORDER BY p.number)
         FROM task_dependencies d JOIN tasks p ON p.id = d.prerequisite_id WHERE d.task_id = t.id AND p.status != 'done'),
-    EXISTS(SELECT 1 FROM task_dependency_pauses WHERE task_id = t.id)
+    EXISTS(SELECT 1 FROM task_dependency_pauses WHERE task_id = t.id),
+    (SELECT json_group_array(DISTINCT f.value ->> 'category' ORDER BY f.value ->> 'category')
+     FROM task_review_history h, json_each(CASE WHEN json_valid(h.result) THEN h.result END, '$.findings') f
+     WHERE h.task_id = t.id AND h.cycle = COALESCE((SELECT cycle FROM task_review_cycles WHERE task_id=t.id),1)
+       AND f.type='object' AND f.value ->> 'category' IN ('security','secret','behavior','patterns','performance','docs')),
+    (SELECT json_object('runs',count(*),'successes',count(*) FILTER (WHERE meta ->> 'ok' = 1),
+        'reported',count(*) FILTER (WHERE json_type(meta,'$.cost_usd') IN ('integer','real')),
+        'usd',total(CASE WHEN json_type(meta,'$.cost_usd') IN ('integer','real') THEN meta ->> 'cost_usd' END))
+     FROM task_events WHERE task_id=t.id AND kind='worker_finished' AND json_valid(meta))
 "#;
 
 const TASK_EVENT_COLUMNS: &str = "id, task_id, kind, actor, body, meta, created_at";
@@ -476,6 +485,8 @@ fn task_from_row(row: &Row) -> rusqlite::Result<Task> {
         depends_on: json(28, row.get(28)?)?.unwrap_or_default(),
         blocked_by: json(29, row.get(29)?)?.unwrap_or_default(),
         dependency_paused: row.get(30)?,
+        review_categories: json(31, row.get(31)?)?.unwrap_or_default(),
+        execution: json(32, row.get(32)?)?.unwrap_or_default(),
     })
 }
 

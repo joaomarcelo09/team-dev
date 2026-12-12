@@ -31,6 +31,12 @@ pub enum TaskCommand {
         #[arg(long)]
         all: bool,
     },
+    /// Print project performance and active learning evidence as JSON.
+    Insights {
+        /// Include per-role, harness and model outcomes from the visible tasks' activity logs.
+        #[arg(long)]
+        by_agent: bool,
+    },
     /// Show a task.
     Show { task: String },
     /// Register the current Git worker's pull request for the task.
@@ -319,7 +325,12 @@ where
         if registration_wait.is_none()
             && !matches!(result, TaskPipelineResponse::Pending { .. } | TaskPipelineResponse::Unavailable)
         {
-            return Ok(result);
+            return Ok(match result {
+                TaskPipelineResponse::NoChecks { .. } => TaskPipelineResponse::Blocked {
+                    reason: "No checks ran for the reviewed head. Delivery requires passing provider checks.".into(),
+                },
+                other => other,
+            });
         }
         let remaining = timeout.saturating_sub(now().saturating_sub(start));
         let delay = registration_wait.map_or(interval, |wait| interval.min(wait));
@@ -440,6 +451,20 @@ pub async fn command(args: TaskArgs) -> Result<()> {
                 }
                 println!("{}", serde_json::to_string(&result)?);
             }
+        }
+        TaskCommand::Insights { by_agent } => {
+            let r: TasksResponse = cx.client.get(&cx.list_path(false)).await?;
+            let insights = jgt_core::insights::Insights::from_tasks(&cx.workspace, &r.tasks);
+            let mut report = serde_json::to_value(&insights)?;
+            if by_agent {
+                let mut agents = jgt_core::insights::AgentReport::default();
+                for task in r.tasks.iter().filter(|task| task.execution.runs > 0) {
+                    let log: TaskEventsResponse = cx.client.get(&cx.path(&task.id, "/events")).await?;
+                    agents.record(&log.events);
+                }
+                report["agents"] = serde_json::to_value(agents.rows())?;
+            }
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         TaskCommand::List { all } => {
             let r: TasksResponse = cx.client.get(&cx.list_path(all)).await?;
@@ -829,19 +854,19 @@ mod tests {
         let failure = Failed { checks: vec!["build".into()], head: Some("a".into()) };
         assert_eq!(run(vec![pending("a"), failure.clone()], 10).await, (failure, 2));
         let no_checks = NoChecks { head: Some("a".into()) };
-        assert_eq!(run(vec![no_checks.clone(); 6], 20).await, (no_checks.clone(), 6));
+        assert!(matches!(run(vec![no_checks.clone(); 6], 20).await, (Blocked { .. }, 6)));
         let fresh_checks = Passed { head: Some("a".into()) };
         assert_eq!(run(vec![no_checks.clone(), pending("a"), fresh_checks.clone()], 20).await, (fresh_checks, 3));
         let changed_head = NoChecks { head: Some("b".into()) };
         let mut changed_observations = vec![no_checks.clone(); 5];
         changed_observations.extend(vec![changed_head.clone(); 6]);
-        assert_eq!(run(changed_observations, 25).await, (changed_head, 11));
+        assert!(matches!(run(changed_observations, 25).await, (Blocked { .. }, 11)));
         assert_eq!(run(vec![no_checks.clone(); 2], 4).await, (Timeout { head: Some("a".into()) }, 2));
         assert_eq!(run(vec![pending("a"), pending("b")], 4).await, (Timeout { head: Some("b".into()) }, 2));
         assert_eq!(run(vec![Unavailable, Unavailable, Unavailable], 10).await, (Unavailable, 3));
         let mut recovered = vec![Unavailable];
         recovered.extend(vec![no_checks.clone(); 6]);
-        assert_eq!(run(recovered, 20).await, (no_checks, 7));
+        assert!(matches!(run(recovered, 20).await, (Blocked { .. }, 7)));
         let failure = Failed { checks: vec!["build".into()], head: Some("a".into()) };
         assert_eq!(run(vec![Unavailable, failure.clone()], 10).await, (failure, 2));
         let passed = Passed { head: Some("b".into()) };

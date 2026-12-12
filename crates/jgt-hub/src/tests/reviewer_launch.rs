@@ -25,26 +25,44 @@ impl Fixture {
     }
 
     fn open(&self) -> SharedHub {
+        use std::os::unix::fs::PermissionsExt;
+        let runner = self.data.join("test-worker-runner");
+        // The trusted runner receives the one-time handoff. Its hashed storage filename
+        // cannot be used as the credential.
+        fs::write(&runner, concat!(
+            "#!/bin/sh\nset -eu\numask 077\n",
+            "printf '%s' \"$JGT_WORKER_LAUNCH\" > \"$JGT_DATA_DIR/worker-handoff.tmp\"\n",
+            "mv \"$JGT_DATA_DIR/worker-handoff.tmp\" \"$JGT_DATA_DIR/worker-handoff\"\n",
+        )).unwrap();
+        fs::set_permissions(&runner, fs::Permissions::from_mode(0o700)).unwrap();
+
         Hub::with_data_dir_and_cli(
             Db::open(&self.data.join("hub.db")).unwrap(),
             Config::default(),
             self.data.clone(),
-            Some(PathBuf::from("/bin/true")),
+            Some(runner),
         )
     }
 
     // Stand in for the host worker runner in this isolated fixture. No value is returned
     // to the coordinator, written into the project, or included in assertion output.
+    fn handoff(&self, external: &str, resume: bool) -> String {
+        let path = self.data.join("worker-handoff");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let grant = fs::read_to_string(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        let launch = sandbox_token::launch(&self.data, &grant).unwrap();
+        assert_eq!(launch.external_id.as_deref(), Some(external));
+        assert_eq!(launch.resume, resume);
+        assert!(launch.harness.is_none());
+        grant
+    }
+
     fn register_credential(&self, external: &str) -> String {
-        let grant = fs::read_dir(sandbox_token::dir(&self.data))
-            .unwrap()
-            .flatten()
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .find(|name| {
-                sandbox_token::launch(&self.data, name)
-                    .is_some_and(|l| l.external_id.as_deref() == Some(external))
-            })
-            .unwrap();
+        let grant = self.handoff(external, false);
         let token =
             sandbox_token::worker_credential(&self.data, &grant, Harness::ClaudeCode).unwrap();
         assert!(sandbox_token::worker_credential(&self.data, &grant, Harness::ClaudeCode).is_err());
@@ -202,7 +220,7 @@ async fn worker_question_is_task_bound_and_only_its_coordinator_can_answer() {
     let restarted = fixture.open();
     assert_eq!(restarted.worker_question_for(&worker, &question.id).unwrap().id, question.id);
     drop(restarted);
-    let queued = hub.take(&parent.id).unwrap();
+    let queued = hub.messages(&parent.id, None, 100).unwrap();
     assert!(queued.iter().any(|m| m.body.contains(&question.id) && m.body.contains("Which behavior")));
     let answer_url = format!("/v1/worker-questions/{}/answer", question.id);
     let answer = AnswerRequest { answer: "Use the existing behavior.".into() };
@@ -271,7 +289,7 @@ async fn relay_requires_launch_proof_before_registration_and_for_board_workers()
     hub.db.board(|b| b.reserve_worker(&board_launch, None, None)).unwrap();
     let board = RelayRequest { from_session: Some("board-worker".into()), text: "board result".into() };
     assert!(requester(&socket, &board_token).post::<_, jgt_core::Message>(&path, &board).await.is_ok());
-    assert!(hub.take(&parent.id).unwrap().iter().any(|m| m.body == "board result"));
+    assert!(hub.messages(&parent.id, None, 100).unwrap().iter().any(|m| m.body == "board result"));
     assert!(requester(&socket, &token).post::<_, jgt_core::Message>(&path, &board).await.is_err());
     server.abort();
 }
@@ -345,8 +363,7 @@ fn sandbox_coder_continuation_reuses_identity_and_rejects_duplicate_launches() {
     assert!(plan.plan.args.windows(2).any(|args| args == ["--resume-thread", "original-thread"]));
     hub.start_worker(&request).unwrap();
     assert!(hub.start_worker(&request).is_err());
-    let grant = fs::read_dir(sandbox_token::dir(&fixture.data)).unwrap().flatten().filter_map(|e| e.file_name().into_string().ok())
-        .find(|name| sandbox_token::launch(&fixture.data, name).is_some_and(|l| l.external_id.as_deref() == Some("resume-worker") && l.resume && l.harness.is_none())).unwrap();
+    let grant = fixture.handoff("resume-worker", true);
     let token = sandbox_token::worker_credential(&fixture.data, &grant, Harness::Codex).unwrap();
     registration.token = Some(token);
     let resumed = hub.register(&registration).unwrap();
@@ -395,8 +412,7 @@ fn sandbox_git_coder_continuation_reuses_identity_and_rejects_duplicate_launches
     assert!(hub.worker_start_plan(&wrong).is_err());
     hub.start_worker(&request).unwrap();
     assert!(hub.start_worker(&request).is_err());
-    let grant = fs::read_dir(sandbox_token::dir(&fixture.data)).unwrap().flatten().filter_map(|e| e.file_name().into_string().ok())
-        .find(|name| sandbox_token::launch(&fixture.data, name).is_some_and(|l| l.external_id.as_deref() == Some("resume-worker") && l.resume && l.harness.is_none())).unwrap();
+    let grant = fixture.handoff("resume-worker", true);
     let token = sandbox_token::worker_credential(&fixture.data, &grant, Harness::Codex).unwrap();
     registration.token = Some(token);
     let resumed = hub.register(&registration).unwrap();
@@ -459,11 +475,7 @@ fn completed_git_handoff_resumes_only_the_latest_worker_while_awaiting_merge() {
         assert!(plan.plan.args.windows(2).any(|args| args == ["--resume-thread", "handoff-thread"]));
         hub.start_worker(&req).unwrap();
         assert!(hub.start_worker(&req).is_err(), "an unused continuation reservation excludes duplicates");
-        let unused = fs::read_dir(sandbox_token::dir(&fixture.data)).unwrap().flatten()
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .find(|name| sandbox_token::launch(&fixture.data, name).is_some_and(|l|
-                l.external_id.as_deref() == Some("handoff-worker") && l.resume && l.harness.is_none()))
-            .unwrap();
+        let unused = fixture.handoff("handoff-worker", true);
         registration.token = Some(sandbox_token::worker_credential(&fixture.data, &unused, Harness::Codex).unwrap());
         assert_eq!(hub.register(&registration).unwrap().id, worker.id);
         hub.end(&worker.id, &EndRequest { reason: "finished".into(), gone: false }).unwrap();
@@ -500,24 +512,8 @@ fn hub_refuses_worker_dispatch_for_a_task_with_unfinished_prerequisites() {
 
 #[test]
 fn spec_builder_resumes_repeatedly_in_its_planning_run_without_a_task() {
-    use std::{os::unix::fs::PermissionsExt, thread, time::{Duration, Instant}};
-
     let fixture = Fixture::new();
-    let runner = fixture.data.join("test-worker-runner");
-    // The trusted runner receives the one-time handoff. Its hashed storage filename
-    // cannot be used as the credential.
-    fs::write(&runner, concat!(
-        "#!/bin/sh\nset -eu\numask 077\n",
-        "printf '%s' \"$JGT_WORKER_LAUNCH\" > \"$JGT_DATA_DIR/worker-handoff.tmp\"\n",
-        "mv \"$JGT_DATA_DIR/worker-handoff.tmp\" \"$JGT_DATA_DIR/worker-handoff\"\n",
-    )).unwrap();
-    fs::set_permissions(&runner, fs::Permissions::from_mode(0o700)).unwrap();
-    let hub = Hub::with_data_dir_and_cli(
-        Db::open(&fixture.data.join("hub.db")).unwrap(),
-        Config::default(),
-        fixture.data.clone(),
-        Some(runner),
-    );
+    let hub = fixture.open();
     let project = fixture.project.canonicalize().unwrap();
     let token = coordinator_token(&fixture.data, &project);
     let parent = hub.register(&register_req("planning-parent", &project, Some("coordinator"), Some(token.clone()))).unwrap();
@@ -528,22 +524,7 @@ fn spec_builder_resumes_repeatedly_in_its_planning_run_without_a_task() {
         review_round: None, model: None, effort: None,
     };
     let register = |resume| {
-        let path = fixture.data.join("worker-handoff");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let grant = loop {
-            match fs::read_to_string(&path) {
-                Ok(grant) => break grant,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound && Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => panic!("test runner did not receive a handoff: {error}"),
-            }
-        };
-        fs::remove_file(path).unwrap();
-        let launch = sandbox_token::launch(&fixture.data, &grant).unwrap();
-        assert_eq!(launch.external_id.as_deref(), Some("planning-worker"));
-        assert_eq!(launch.resume, resume);
-        assert!(launch.harness.is_none());
+        let grant = fixture.handoff("planning-worker", resume);
         let token = sandbox_token::worker_credential(&fixture.data, &grant, Harness::Codex).unwrap();
         let mut registration = register_req("planning-worker", &project, Some("spec-builder"), Some(token));
         registration.parent = Some(parent.id.clone());

@@ -446,3 +446,13 @@ mod tests {
         );
     }
 }
+
+
+/// Advertised adapter capabilities. The sandbox and role policy still apply.
+pub fn capability_summary(harness: Harness) -> String {
+    let Some(adapter) = adapter(harness) else { return "No worker adapter".into() };
+    let caps = adapter.caps();
+    let flag = |yes| if yes { "yes" } else { "no" };
+    format!("MCP {} · Permission routing {} · Cost reports {}",
+        flag(caps.mcp), flag(caps.permission_routing), flag(caps.reports_cost))
+}

@@ -21,7 +21,7 @@ description: jg-team-dev reviewer worker. The only gate for every task. Checks b
      large or clever functions, and style that ignores the neighbouring code.
 - Not checked: performance, docs, naming, optional refactors, missing tests, medium or low issues. Ignore anything else (no notes, no follow-ups).
 - Every finding is critical: severity `blocking` or `high`, with `critical: true` and one of the four categories above (never null).
-- Decision: `approved` with `"findings": []` when none of the four is found in the reviewed scope; `changes_requested` otherwise. Report all findings honestly, including in round three; the Coordinator applies the three-round rule.
+- Decision: `approved` with `"findings": []` when none of the four is found in the reviewed scope; `changes_requested` otherwise. Report all findings honestly, including in round three; a third rejection blocks delivery of this card.
 - If your brief names a board task (`JGT-n`), read it with `task_get` (no key needed when started with `--task-id`); never move cards: the Coordinator does.
 - Never edit code: findings go back to the Coordinator.
 

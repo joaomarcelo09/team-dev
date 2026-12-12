@@ -97,12 +97,37 @@ pub enum PipelineOutcome {
 
 impl PipelineOutcome {
     pub fn permits_merge(&self) -> bool {
-        matches!(self, Self::Passed | Self::NoChecks)
+        matches!(self, Self::Passed)
+    }
+}
+
+/// A fallback suite can substitute for an absent primary suite. A red or pending
+/// provider result always takes precedence over either suite.
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Verification {
+    pub required: Vec<String>,
+    pub fallback: Vec<String>,
+}
+
+impl Verification {
+    fn satisfied(&self, checks: &[PipelineCheck]) -> bool {
+        let present = |names: &[String]| !names.is_empty() && names.iter().all(|name|
+            !name.trim().is_empty() && checks.iter().any(|check| &check.name == name));
+        (self.required.is_empty() && self.fallback.is_empty()) || present(&self.required) || present(&self.fallback)
     }
 }
 
 /// Aggregate only complete, fresh evidence for the requested PR and exact head.
 pub fn aggregate(expected: &PipelineIdentity, observation: PipelineObservation) -> PipelineOutcome {
+    aggregate_with_policy(expected, observation, &Verification::default())
+}
+
+pub fn aggregate_with_policy(
+    expected: &PipelineIdentity,
+    observation: PipelineObservation,
+    policy: &Verification,
+) -> PipelineOutcome {
     if !expected.valid() {
         return PipelineOutcome::Unavailable;
     }
@@ -141,6 +166,9 @@ pub fn aggregate(expected: &PipelineIdentity, observation: PipelineObservation) 
         .iter()
         .any(|check| check.state == CheckState::Pending)
     {
+        return PipelineOutcome::Pending;
+    }
+    if !policy.satisfied(&evidence.checks) {
         return PipelineOutcome::Pending;
     }
     PipelineOutcome::Passed
@@ -224,9 +252,24 @@ mod tests {
     }
 
     #[test]
+    fn configured_checks_must_cover_one_complete_suite() {
+        let policy = Verification { required: vec!["test".into(), "lint".into()], fallback: vec!["integration".into()] };
+        let evaluate = |names: &[&str], state| {
+            let mut e = evidence(&vec![state; names.len()]);
+            for (c, name) in e.checks.iter_mut().zip(names) { c.name = name.to_string(); }
+            aggregate_with_policy(&identity(), PipelineObservation::Checks(e), &policy)
+        };
+        assert_eq!(evaluate(&["lint"], CheckState::Passed), PipelineOutcome::Pending);
+        assert!(evaluate(&["lint", "test"], CheckState::Passed).permits_merge());
+        assert!(evaluate(&["integration"], CheckState::Passed).permits_merge());
+        assert!(!evaluate(&["integration"], CheckState::Failed).permits_merge());
+        assert!(!evaluate(&[], CheckState::Passed).permits_merge());
+    }
+
+    #[test]
     fn distinguishes_no_checks_unavailable_and_timeout() {
         let expected = identity();
-        assert!(aggregate(&expected, PipelineObservation::Checks(evidence(&[]))).permits_merge());
+        assert!(!aggregate(&expected, PipelineObservation::Checks(evidence(&[]))).permits_merge());
         let mut incomplete = evidence(&[]);
         incomplete.complete = false;
         assert_eq!(

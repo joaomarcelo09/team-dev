@@ -1100,9 +1100,9 @@ impl Hub {
         let Some(review) = &task.review_result else {
             return Err(format!("{} needs a review of this pass (K6)", to.label()));
         };
-        if review.decision == ReviewDecision::Changes && task.completed_review_rounds < 3 {
+        if review.decision == ReviewDecision::Changes {
             return Err(
-                "the reviewer requested changes: the card stays in Review until the user decides"
+                "the reviewer requested changes: repair and review again or block this card"
                     .into(),
             );
         }
@@ -1690,7 +1690,11 @@ impl Hub {
                 ));
             }
             let entered_from_review = from.is_git_stage() && Self::entered_past_review_from(&b.events(&task.id)?) == Some(TaskStatus::Review);
-            let git_authorized = policy_available && (((from == TaskStatus::Review || independent_ci_fix_return || entered_from_review) && Self::review_passed(&task, to, team_type).is_ok())
+            // Returning from a CI repair enters To merge from Working. A verified
+            // merge must still have an approved review and a matching bound tree.
+            let review_route = from == TaskStatus::Review || independent_ci_fix_return
+                || independent_verified_done_route || entered_from_review;
+            let git_authorized = policy_available && ((review_route && Self::review_passed(&task, to, team_type).is_ok())
                 || (actor != Actor::User && from == TaskStatus::Testing && Self::review_skip_allowed(&task, to, reason).is_ok())
                 || (from.is_git_stage() && task.test_result.as_ref().is_some_and(|r| r.status == TestStatus::Pass)
                     && Self::review_skip_recorded(&b.events(&task.id)?)));
@@ -1856,15 +1860,6 @@ impl Hub {
             }
             if let Some(why) = &gate_skipped {
                 meta["gate_skipped"] = json!(why);
-            }
-            if from == TaskStatus::Review && to.is_past_review()
-                && task.completed_review_rounds >= 3
-                && task.review_result.as_ref().is_some_and(|r| r.decision == ReviewDecision::Changes)
-                && gate_skipped.is_none()
-            {
-                meta["review_pass_rule"] = json!("three_completed_reviews");
-                meta["original_review_decision"] = json!(ReviewDecision::Changes);
-                meta["completed_review_rounds"] = json!(task.completed_review_rounds);
             }
             // The review is skipped by the move itself (Testing past Review), whatever an earlier
             // review left on the card; a later move past Review inherits it from the entering move.
@@ -2514,64 +2509,49 @@ impl Hub {
         if review.findings.is_empty() {
             return Ok(Vec::new());
         }
-        let three_round_rule = task.completed_review_rounds >= 3 && review.decision == ReviewDecision::Changes;
-        let groups: Vec<_> = if three_round_rule {
-            review.findings.chunks(1).collect()
-        } else {
-            vec![review.findings.as_slice()]
-        };
-        let mut follow_ups = Vec::new();
-        for findings in groups {
-            let mut description = format!(
-                "Findings left by review round {} of {} \"{}\":\n\n{}\n",
-                review.round,
-                task.key,
-                task.title,
-                render_findings(findings)
-            );
-            if three_round_rule {
-                description.push_str(&format!(
-                    "\nPassed under the three-completed-review rule; the original reviewer decision was changes.\n\nComplete findings:\n```json\n{}\n```\n",
-                    serde_json::to_string_pretty(findings).map_err(|e| HubError::BadRequest(e.to_string()))?
-                ));
-            }
-            let priority = follow_up_priority(findings);
-            let follow = b.insert_task(&NewTask {
-                workspace: &task.workspace,
-                title: &format!("Follow-up: {}", task.title),
-                description: &description,
-                priority,
-                status: TaskStatus::Backlog,
-                parent_id: Some(&task.id),
-            })?;
-            let meta = json!({ "status": TaskStatus::Backlog, "parent_id": task.id });
-            changes.log(b, &follow.id, TaskEventKind::Created, &Actor::Hub, "", meta)?;
-            let body = format!("follow-up of {}", task.key);
-            changes.log(
-                b,
-                &follow.id,
-                TaskEventKind::FollowUp,
-                &Actor::Hub,
-                &body,
-                json!({ "task": task.id }),
-            )?;
-            let body = format!(
-                "{} findings moved to {} (priority {})",
-                findings.len(),
-                follow.key,
-                priority
-            );
-            changes.log(
-                b,
-                &task.id,
-                TaskEventKind::FollowUp,
-                &Actor::Hub,
-                &body,
-                json!({ "follow_up": follow.id }),
-            )?;
-            follow_ups.push(follow);
-        }
-        Ok(follow_ups)
+        let findings = review.findings.as_slice();
+        let description = format!(
+            "Findings left by review round {} of {} \"{}\":\n\n{}\n",
+            review.round,
+            task.key,
+            task.title,
+            render_findings(findings)
+        );
+        let priority = follow_up_priority(findings);
+        let follow = b.insert_task(&NewTask {
+            workspace: &task.workspace,
+            title: &format!("Follow-up: {}", task.title),
+            description: &description,
+            priority,
+            status: TaskStatus::Backlog,
+            parent_id: Some(&task.id),
+        })?;
+        let meta = json!({ "status": TaskStatus::Backlog, "parent_id": task.id });
+        changes.log(b, &follow.id, TaskEventKind::Created, &Actor::Hub, "", meta)?;
+        let body = format!("follow-up of {}", task.key);
+        changes.log(
+            b,
+            &follow.id,
+            TaskEventKind::FollowUp,
+            &Actor::Hub,
+            &body,
+            json!({ "task": task.id }),
+        )?;
+        let body = format!(
+            "{} findings moved to {} (priority {})",
+            findings.len(),
+            follow.key,
+            priority
+        );
+        changes.log(
+            b,
+            &task.id,
+            TaskEventKind::FollowUp,
+            &Actor::Hub,
+            &body,
+            json!({ "follow_up": follow.id }),
+        )?;
+        Ok(vec![follow])
     }
 
     /// Checks that `worker` is a session with one of `roles`, started by the acting Coordinator.

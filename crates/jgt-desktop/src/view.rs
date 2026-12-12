@@ -705,6 +705,9 @@ pub(crate) fn agents_section(app: &App) -> Element<'_, Msg> {
         .align_y(Alignment::Start);
 
         section = section.push(r);
+        if !is_coordinator {
+            section = section.push(muted(jgt_core::harness::capability_summary(agent.harness)).size(style::fs(11)));
+        }
 
         if is_coordinator {
             let note = if is_locked {

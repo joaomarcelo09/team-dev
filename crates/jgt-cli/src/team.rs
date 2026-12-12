@@ -2203,41 +2203,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
-    async fn a_host_reset_still_starts_the_replacement_itself() {
+    #[test]
+    fn a_host_reset_plans_a_fresh_scheduler_with_the_handover() {
         let dir = temp("host-reset");
-        let project = dir.join("project");
-        let files = dir.join("files");
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::create_dir_all(&files).unwrap();
-        let marker = dir.join("claude-ran");
-        let claude = dir.join("claude");
-        std::fs::write(
-            &claude,
-            format!("#!/bin/sh\necho \"$@\" > '{}'\n", marker.display()),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut config = Config::default();
-        config.commands.claude = Some(claude.to_string_lossy().into_owned());
-
         let mut old = dummy_session("c1", 0);
-        old.cwd = Some(project.to_string_lossy().into_owned());
+        old.cwd = Some(dir.to_string_lossy().into_owned());
         old.sandbox_project = None;
-        let (folder, output) = start_host_replacement(&old, None, &files, &config).await.unwrap();
-        assert_eq!(folder, project);
-        assert_eq!(output.trim(), "");
-        let args =
-            std::fs::read_to_string(&marker).expect("the host path starts the replacement itself");
-        assert!(
-            args.contains("-jg-team-dev:coordinator") || args.contains("/jg-team-dev:coordinator"),
-            "{args}"
-        );
-        assert!(
-            !args.contains("bwrap"),
-            "a default team is still not wrapped: {args}"
-        );
+        let folder = reset_folder(&old).unwrap();
+        let note = handover_note(None);
+        let plan = launch::start_coordinator_plan(&folder, &dir, &Config::default(), Some(&note), false).unwrap();
+        assert_eq!(plan.cwd.as_ref(), Some(&dir));
+        assert_eq!(plan.args[0], "workspace-scheduler");
+        assert!(plan.args.windows(2).any(|a| a[0] == "--prompt" && a[1] == note));
+        assert!(!plan.args.iter().any(|a| a == "--external-id" || a == "--sandboxed"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

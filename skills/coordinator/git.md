@@ -235,7 +235,7 @@ and other blockers that a source edit cannot resolve.
      readback. Keep the card in To merge until the hub confirms the matching PR is merged.
      - With **Auto-merge PR ON**, include the current policy and explicitly authorize the
        merge step in the same Git-coder delivery brief. Tell it to merge the registered PR
-       after the reviewed head passes fresh provider checks or the pipeline confirms no checks.
+       only after the reviewed head passes fresh provider checks. No checks means delivery is blocked.
        The Board's immediate `git_steps` covers the pre-merge steps. The Git-coder rechecks the
        policy and matching pipeline immediately before merging. Resume the same worker on
        bounded waits while its run is open.

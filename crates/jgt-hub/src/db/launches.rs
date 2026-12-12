@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS worker_conversation_origins (
 CREATE INDEX IF NOT EXISTS worker_conversation_external ON worker_conversation_origins(worker_external_id);
 ";
 
-pub(super) const LAUNCH_SCHEMA: &str = "
+pub(crate) const LAUNCH_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS sandbox_launches (
     id TEXT PRIMARY KEY,
     external_id TEXT NOT NULL,

@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -49,7 +49,7 @@ pub struct Hub {
     /// data dir; tests point it at a temp folder so they never touch the user's state.
     data_dir: std::path::PathBuf,
     config_path: PathBuf,
-    config_seen: AtomicBool,
+    config_seen: Mutex<bool>,
     first_run_settings: bool,
     /// The `jg-team-dev` CLI that starts workers asked for from a sandbox. `None` finds it next to
     /// the hub (else on PATH); tests pass a fake so no real worker starts.
@@ -338,7 +338,7 @@ impl Hub {
             config: RwLock::new(config),
             data_dir,
             config_path,
-            config_seen: AtomicBool::new(!first_run_settings),
+            config_seen: Mutex::new(!first_run_settings),
             first_run_settings,
             worker_cli,
             merge_verifier: RwLock::new(merge_verifier),
@@ -374,7 +374,7 @@ impl Hub {
     pub(crate) fn reload_config_checked(&self) -> HubResult<Config> {
         let config = Config::try_load_from(&self.config_path).map_err(|_| host_settings_policy_error())?;
         mark_settings_initialized(&self.data_dir).map_err(|_| host_settings_policy_error())?;
-        self.config_seen.store(true, Ordering::Relaxed);
+        *self.config_seen.lock().map_err(|_| host_settings_policy_error())? = true;
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = config.clone();
         Ok(config)
     }
@@ -392,38 +392,27 @@ impl Hub {
         else {
             return Ok(None);
         };
-        let config = match Config::try_load_from(&self.config_path) {
-            Ok(config) => {
-                if mark_settings_initialized(&self.data_dir).is_err() {
-                    self.config_seen.store(true, Ordering::Relaxed);
-                    return Err(host_settings_policy_error());
-                }
-                self.config_seen.store(true, Ordering::Relaxed);
-                config
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound
-                && !self.config_seen.load(Ordering::Relaxed)
-                && self.first_run_settings
-                && matches!(settings_marker_exists(&self.data_dir), Ok(false)) => {
-                match Config::try_create_default_if_missing(&self.config_path) {
-                    Ok(config) if mark_settings_initialized(&self.data_dir).is_ok() => {
-                        self.config_seen.store(true, Ordering::Relaxed);
-                        config
-                    }
-                    _ => {
-                        self.config_seen.store(true, Ordering::Relaxed);
-                        let _ = mark_settings_initialized(&self.data_dir);
-                        return Err(host_settings_policy_error());
-                    }
-                }
-            }
-            Err(_) => {
-                self.config_seen.store(true, Ordering::Relaxed);
-                let _ = mark_settings_initialized(&self.data_dir);
-                return Err(host_settings_policy_error());
-            }
-        };
+        let config = self.delivery_settings()?;
         Ok(Some(SandboxGitPolicyResponse { team_type, git: config.git.for_team(team_type), author: if team_type == jgt_core::config::TeamType::Independent { config.independent_git_author } else { Default::default() } }))
+    }
+
+    fn delivery_settings(&self) -> HubResult<Config> {
+        // Serialize the first read, creation and marker write. A second reader
+        // must not combine a pre-creation NotFound with a post-creation marker.
+        let mut seen = self.config_seen.lock().map_err(|_| host_settings_policy_error())?;
+        let result = match Config::try_load_from(&self.config_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                && !*seen && self.first_run_settings
+                && matches!(settings_marker_exists(&self.data_dir), Ok(false)) =>
+            {
+                Config::try_create_default_if_missing(&self.config_path)
+            }
+            other => other,
+        };
+        *seen = true;
+        mark_settings_initialized(&self.data_dir).map_err(|_| host_settings_policy_error())?;
+        let config = result.map_err(|_| host_settings_policy_error())?;
+        Ok(config)
     }
 
     /// The host-side data folder: team registry and sandbox tokens.

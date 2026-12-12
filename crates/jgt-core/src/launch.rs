@@ -1046,12 +1046,14 @@ mod tests {
             assert_eq!(reconnect_project_in(&data_dir, &session).unwrap(), None);
         }
 
-        // That unwrapped plan is the old one: `--bg` on the host, never a bwrap command.
+        // A host Coordinator resumes via the scheduler without sandbox flags.
         let mut config = Config::default();
         config.commands.claude = Some("/bin/sh".into());
         let session = reconnecting_session(Some(unregistered.to_str().unwrap()));
         let plan = plan_for_team(&session, ReconnectMode::Background, None, &config, false, None).unwrap();
-        assert!(plan.args.iter().any(|arg| arg == "--bg"));
+        assert_eq!(plan.args[0], "workspace-scheduler");
+        assert!(plan.args.windows(2).any(|args| args == ["--external-id", "ext1"]));
+        assert!(!plan.args.iter().any(|arg| arg == "--sandboxed"));
         assert!(crate::sandbox::wrap_plan_in(&plan, &config, &unregistered, &data_dir).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
