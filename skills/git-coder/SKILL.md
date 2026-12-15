@@ -170,10 +170,28 @@ the hub binds the existing worktree branch before dispatch; keep that branch for
    (including a GitHub `/pull/new/` shortcut), use an authorized open-PR step to locate or open
    it and register it on the Board before querying the pipeline. If open-PR is not authorized,
    report the missing link and await that step.
-3. **Open PR.** Look up an existing PR for the task branch first. If one exists, use its URL
-   after the checks below. For a new PR, follow these instructions. Write a title in the format `type(scope): description`, choosing a type and scope
-   that represent the complete task. Write a body explaining the problem and resulting behavior,
-   meaningful changes, validation and material limitations. Supply both explicitly: run
+3. **Open PR.** Look up an existing PR for the task branch first. Reuse a matching PR's URL
+   after the checks below without editing its body or recreating it. For a new PR, follow these
+   instructions. Write a title in the format `type(scope): description`, choosing a type and scope
+   that represent the complete task. Use the Board task, the Coordinator's delivery brief, the
+   complete reviewed diff from the task base to the reviewed head and reported evidence.
+   Use exactly these four Markdown headings in order. Prefer short paragraphs for the first
+   two sections and concise bullets for the last two.
+
+   - `## Task` — Give the actual Board key and title, the problem and the intended outcome.
+   - `## Why this approach` — Explain how the approach solves the problem using supported
+     rationale and relevant constraints or tradeoffs.
+   - `## Changes` — Describe concrete final behavior across all reviewed rounds, including
+     review and CI fixes. Omit superseded changes, file-only summaries and commit-by-commit narration.
+   - `## Validation` — Name the checks actually run and their results. Distinguish direct
+     observations from reported results. State relevant gaps and limitations, including failed,
+     skipped or unavailable checks. Never claim planned or unverified checks passed.
+
+   State missing context as a limitation without blocking delivery solely for missing prose.
+   Never invent motivations, alternatives or results, or use placeholders. Exclude secrets,
+   sensitive logs, private paths, prompts, worker metadata and other private internal details.
+
+   Supply both title and body explicitly with
    `gh pr create --base <default> --head "<branch>" --title "<title>" --body-file "<body-file>"`
    from the worktree; do not use `--fill`.
    Verify the provider PR URL, task branch and reviewed head, then register and read it back with
