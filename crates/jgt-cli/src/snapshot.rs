@@ -1620,13 +1620,65 @@ mod tests {
                 "<type>(<scope>): round <number> - <description>",
                 "Write a title in the format `type(scope): description`",
                 "represent the complete task",
-                "the problem and resulting behavior, meaningful changes, validation and material limitations",
+                "Reuse a matching PR's URL after the checks below without editing its body or recreating it",
+                "Verify the provider PR URL, task branch and reviewed head, then register and read it back",
                 "--title \"<title>\" --body-file \"<body-file>\"",
                 "do not use `--fill`",
             ] {
                 assert!(normalized.contains(requirement), "{path}: missing {requirement}");
             }
             assert!(!guide.contains("--head \"<branch>\" --fill"));
+        }
+    }
+
+    #[test]
+    fn git_coder_requires_evidence_in_new_pr_sections() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for path in ["skills/git-coder/SKILL.md", "skills/git-coder/git-coder/SKILL.md"] {
+            let guide = std::fs::read_to_string(root.join(path)).unwrap();
+            let (_, open) = guide.split_once("3. **Open PR.**").unwrap();
+            let (open, _) = open.split_once("4. **Merge PR.**").unwrap();
+            let normalized = open.split_whitespace().collect::<Vec<_>>().join(" ");
+            let headings: Vec<_> = normalized.split('`').filter(|s| s.starts_with("## ")).collect();
+            assert_eq!(headings, ["## Task", "## Why this approach", "## Changes", "## Validation"]);
+            for requirement in [
+                "Board task, the Coordinator's delivery brief",
+                "complete reviewed diff from the task base to the reviewed head and reported evidence",
+                "Use exactly these four Markdown headings in order",
+                "`## Task` — Give the actual Board key and title, the problem and the intended outcome",
+                "`## Why this approach` — Explain how the approach solves the problem using supported rationale and relevant constraints or tradeoffs",
+                "`## Changes` — Describe concrete final behavior across all reviewed rounds, including review and CI fixes",
+                "Omit superseded changes, file-only summaries and commit-by-commit narration",
+                "`## Validation` — Name the checks actually run and their results",
+                "Distinguish direct observations from reported results",
+                "State relevant gaps and limitations, including failed, skipped or unavailable checks",
+                "Never claim planned or unverified checks passed",
+                "State missing context as a limitation without blocking delivery solely for missing prose",
+                "Never invent motivations, alternatives or results, or use placeholders",
+                "Exclude secrets, sensitive logs, private paths, prompts, worker metadata and other private internal details",
+            ] {
+                assert!(normalized.contains(requirement), "{path}: missing {requirement}");
+            }
+        }
+    }
+
+    #[test]
+    fn git_coder_delivery_brief_supplies_sanitized_pr_evidence() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let guide = std::fs::read_to_string(root.join("skills/coordinator/git.md")).unwrap();
+        let (_, routing) = guide.split_once("## Git routing and completion").unwrap();
+        let normalized = routing.split_whitespace().collect::<Vec<_>>().join(" ");
+        for requirement in [
+            "When open-PR is authorized, include concise, sanitized evidence in the Git-coder delivery brief",
+            "actual Board key and title, problem, intended outcome",
+            "supported rationale and relevant constraints or tradeoffs",
+            "final behavior across all reviewed rounds from the task base, including review and CI fixes",
+            "actual checks and results, separating direct observations from reported results",
+            "Identify missing rationale, validation gaps and limitations",
+            "Exclude secrets, sensitive logs, private paths, prompts and worker metadata",
+            "without referring the Git-coder to private plans or worker-result files",
+        ] {
+            assert!(normalized.contains(requirement), "missing {requirement}");
         }
     }
 

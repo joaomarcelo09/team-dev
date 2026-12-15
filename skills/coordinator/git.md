@@ -233,6 +233,14 @@ and other blockers that a source edit cannot resolve.
   7. **Git routing and completion.** Review routes to To merge. Dispatch one Git-coder for the
      returned commit, push and open-PR steps. The worker registers the PR and verifies the Board
      readback. Keep the card in To merge until the hub confirms the matching PR is merged.
+     - When open-PR is authorized, include concise, sanitized evidence in the Git-coder
+       delivery brief. Give the actual Board key and title, problem, intended outcome,
+       supported rationale and relevant constraints or tradeoffs. Summarize the final behavior
+       across all reviewed rounds from the task base, including review and CI fixes. Give
+       actual checks and results, separating direct observations from reported results.
+       Identify missing rationale, validation gaps and limitations. Exclude secrets, sensitive
+       logs, private paths, prompts and worker metadata. Pass the evidence directly without
+       referring the Git-coder to private plans or worker-result files.
      - With **Auto-merge PR ON**, include the current policy and explicitly authorize the
        merge step in the same Git-coder delivery brief. Tell it to merge the registered PR
        only after the reviewed head passes fresh provider checks. No checks means delivery is blocked.
