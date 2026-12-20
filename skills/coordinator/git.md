@@ -233,6 +233,84 @@ and other blockers that a source edit cannot resolve.
   7. **Git routing and completion.** Review routes to To merge. Dispatch one Git-coder for the
      returned commit, push and open-PR steps. The worker registers the PR and verifies the Board
      readback. Keep the card in To merge until the hub confirms the matching PR is merged.
+     - In every delivery brief distinguish an absent URL, validated shortcut and numbered pin.
+       Give the Git-coder the trusted host, repository, target, bound branch, worktree,
+       saved epoch and ordered boundaries. For a pinned update supply the verified earlier
+       published commit, saved chain and prior delivery evidence. Require these checks
+       from the Git-coder within the separately authorized steps.
+
+     - **PR discovery before publication.** Verify the task, authorized worktree, bound branch,
+       trusted origin host and repository, configured target branch and current Board URL.
+       Require local HEAD to equal the verified reviewed commit H. Compare full commit IDs only,
+       never prefixes, subjects, timestamps, trees or merge commit IDs.
+       Block on missing context or changed local HEAD.
+
+       - Only an absent Board URL or exactly `https://github.com/<owner>/<repo>/pull/new/<branch>`
+         for the trusted repository and bound branch permits unpinned discovery. A numbered URL
+         pins that PR. Verify it directly by number and never drop, replace or switch the pin.
+         Block on any other shortcut, malformed URL, failed lookup or conflicting recorded evidence.
+         Require the pin to match both the numbered response and complete listing.
+       - Even with a pin, use authenticated read-only queries to the trusted repository for every
+         page of open, merged and closed-unmerged PRs on the exact head branch. On GitHub use
+         paginated repository pulls with `state=all` and URL-encoded `head=owner:branch`.
+         Never filter by base, use an implicit branch or open-only list, cap results or select
+         the first or newest match. Only a successful complete query can establish absence.
+       - Check each provider host, number, canonical URL, base repository and ref, source
+         repository and ref, full head SHA and state against merge evidence. GitHub closed alone
+         does not prove merged. Complete missing fields with numbered reads. Deduplicate identical
+         observations by PR number. Block on contradictions, incomplete pagination or unresolved
+         identity, SHA or state. Verify source independently of the filter. Exclude proven unrelated
+         forks even with identical branch text. Never push to them or use them for reuse or Done.
+         A pinned fork or ambiguous source blocks.
+       - Query origin directly for the exact `refs/heads/<branch>` with `git ls-remote --refs origin
+         "refs/heads/<branch>"`. Only successful empty output proves absence. Local tracking refs
+         cannot establish remote state. A lookup failure always blocks. A remote SHA other than H
+         blocks even a fast-forward except for the verified pinned update below.
+
+       **Selection after all pages.** Exact means both repositories match origin, the base is
+       the configured target, the head is the bound branch and the head SHA is H.
+
+       - Block before mutation on multiple active PRs, conflicting exact candidates or any active
+         origin branch PR against another target, even on a later page after an exact match.
+         An unpinned open PR at another SHA blocks even if its head is an ancestor of H.
+         Block on a merged origin branch PR at H with a different target.
+         Block if any active or exact candidate differs from the pin.
+         Block on a pin with wrong identity, a merged pin at another SHA or an unavailable pin.
+       - A pinned or exact-H closed-unmerged PR blocks pending explicit disposition. Never reopen
+         or replace it automatically. Unpinned confirmed merged or closed-unmerged records at
+         other SHAs are inactive history. Ignore them for selection regardless of count. They
+         never authorize reuse, registration, merge, cleanup or Done.
+       - Unpinned with no relevant PR or only inactive history (including multiple merged PRs
+         at other SHAs), follow these rules.
+         - If the remote is absent, make the authorized plain task-branch push, then refresh
+           discovery for authorized fresh creation.
+         - If the remote already equals H, skip the push and refresh discovery for authorized
+           fresh creation.
+         In both cases, create only if the live remote equals H and no candidate or uncertain create remains.
+       - For one exact open PR on any page, pinned or unpinned, require the live remote at H or block.
+         Reuse its verified numbered URL without editing the body or creating a duplicate.
+       - For one exact merged PR, verify the numbered record and reviewed boundary and report
+         the already-merged identity. Never push, recreate a missing branch, open, reopen or merge
+         again. Block for reconciliation unless task association and authorized registration
+         with readback are verified. Only trusted hub acceptance permits Done.
+       - Only for a pinned open PR awaiting an authorized reviewed CI fix, review fix or approved
+         conflict repair, allow a plain fast-forward if the numbered PR and live remote both
+         equal P, this task's independently verified published commit from its saved chain and
+         prior delivery evidence, and H is its verified authorized descendant. All other identity
+         and conflict checks still apply. Ancestry alone, unknown history, missing remote,
+         divergence or provider disagreement blocks. Recheck immediately before push and require
+         the same numbered PR and live remote at H afterward. Obtain fresh applicable CI for H.
+
+       **Publication races.** Immediately before push, create, registration or merge and after
+       publication, refresh the Board pin, trusted context, local HEAD, exact remote ref and
+       complete discovery. Reuse a newly appeared unique exact open PR under the same checks.
+       Stop on unexpected changes, conflicts or push rejection. Reads are not atomic. Keep
+       ordinary push and provider guards. After a timeout, ambiguous create or duplicate response,
+       repeat full discovery and numbered verification. Never blindly retry creation. If success
+       remains possible without a unique verified result, report the uncertainty and block until
+       resolved, including on later retries. After creation or reuse, recheck the numbered identity
+       before authorized registration and readback.
+
      - When open-PR is authorized, include concise, sanitized evidence in the Git-coder
        delivery brief. Give the actual Board key and title, problem, intended outcome,
        supported rationale and relevant constraints or tradeoffs. Summarize the final behavior
@@ -306,6 +384,25 @@ and other blockers that a source edit cannot resolve.
        procedures (for example, a rejected push, missing provider login or branch name collision), the card may sit
        further along than the repository. Record the completed steps, move the card to Blocked
        with the exact reason, and continue the other eligible cards in the plan. Never retry with force.
+     - **Blocked branch reuse recovery.** Unrelated merged history alone is no collision.
+       When authorized, verify it was the sole blocker from the activity log, blocked worker
+       result, completed Git steps, previous column, saved review outcome and boundary,
+       Board URL, branch and worktree binding. Never infer approval from round count.
+       Exhausted review with outstanding changes is ineligible.
+       Ensure the worker has corrected instructions via approved distribution or an explicit
+       consistent recovery brief. Opening a PR does not update installed workers.
+       Reactivate the original plan with its recorded cards if needed. Record the resolution
+       evidence and use `task_move` to restore only the activity-log previous column (normally
+       To merge). Start a fresh run on the same card and worktree. Preserve completed review,
+       round count, commit receipts and fix boundary. Do not reset review, replace the card
+       or rerun coding for this issue.
+       Dispatch a fresh Git-coder with the original approved evidence and only remaining
+       authorized steps. Require `jg-team-dev snapshot --task JGT-n --worktree "<worktree>" --verify-commits`,
+       matching saved epoch, ordered boundaries, bound branch and exact local HEAD. Reuse
+       verified commits without recommitting, amending, rebasing or renaming the branch.
+       Repeat full discovery above including Board URL and live remote, selection, registration
+       and readback. Preserve manual handoff or separate merge authorization and fresh CI gates.
+       Stop and report any failed check precisely.
      - A verified CI failure, merge conflict, or source blocker on an uncommitted boundary can
        route a card back to Working.
      - Git columns do not count toward the WIP limit (the work is finished; only git steps await OK).

@@ -144,13 +144,85 @@ The executor checks `.team` is ignored using
 `check-ignore -q --no-index -- .team/.jgt-ignore-probe`. Files already tracked under `.team` in the
 base remain unchanged; any planned addition or modification is blocked. Do not remove previously
 tracked files. Do not use `git write-tree` on the ordinary index to verify worktree contents.
-Before pushing, verify the complete chain with
+Before push, open PR or merge, verify the complete chain with
 `jg-team-dev snapshot --task JGT-n --worktree "<worktree>" --verify-commits` and match its output
-to the brief and review boundaries. A failed verification blocks further Git steps.
+to the saved epoch and ordered review boundaries in the brief. A failed verification blocks further Git steps.
 
 For push, open PR and merge PR, use the worktree's current branch (`git -C <worktree> branch --show-current`);
 if it differs from the branch in the brief, stop with `blocked` and say so. For independent teams,
 the hub binds the existing worktree branch before dispatch; keep that branch for every Git step.
+
+**PR discovery before publication.** Verify the task, authorized worktree, bound branch,
+trusted origin host and repository, configured target branch and current Board URL.
+Require local HEAD to equal the verified reviewed commit H. Compare full commit IDs only,
+never prefixes, subjects, timestamps, trees or merge commit IDs.
+Block on missing context or changed local HEAD.
+
+- Only an absent Board URL or exactly `https://github.com/<owner>/<repo>/pull/new/<branch>`
+  for the trusted repository and bound branch permits unpinned discovery. A numbered URL
+  pins that PR. Verify it directly by number and never drop, replace or switch the pin.
+  Block on any other shortcut, malformed URL, failed lookup or conflicting recorded evidence.
+  Require the pin to match both the numbered response and complete listing.
+- Even with a pin, use authenticated read-only queries to the trusted repository for every
+  page of open, merged and closed-unmerged PRs on the exact head branch. On GitHub use
+  paginated repository pulls with `state=all` and URL-encoded `head=owner:branch`.
+  Never filter by base, use an implicit branch or open-only list, cap results or select
+  the first or newest match. Only a successful complete query can establish absence.
+- Check each provider host, number, canonical URL, base repository and ref, source
+  repository and ref, full head SHA and state against merge evidence. GitHub closed alone
+  does not prove merged. Complete missing fields with numbered reads. Deduplicate identical
+  observations by PR number. Block on contradictions, incomplete pagination or unresolved
+  identity, SHA or state. Verify source independently of the filter. Exclude proven unrelated
+  forks even with identical branch text. Never push to them or use them for reuse or Done.
+  A pinned fork or ambiguous source blocks.
+- Query origin directly for the exact `refs/heads/<branch>` with `git ls-remote --refs origin
+  "refs/heads/<branch>"`. Only successful empty output proves absence. Local tracking refs
+  cannot establish remote state. A lookup failure always blocks. A remote SHA other than H
+  blocks even a fast-forward except for the verified pinned update below.
+
+**Selection after all pages.** Exact means both repositories match origin, the base is
+the configured target, the head is the bound branch and the head SHA is H.
+
+- Block before mutation on multiple active PRs, conflicting exact candidates or any active
+  origin branch PR against another target, even on a later page after an exact match.
+  An unpinned open PR at another SHA blocks even if its head is an ancestor of H.
+  Block on a merged origin branch PR at H with a different target.
+  Block if any active or exact candidate differs from the pin.
+  Block on a pin with wrong identity, a merged pin at another SHA or an unavailable pin.
+- A pinned or exact-H closed-unmerged PR blocks pending explicit disposition. Never reopen
+  or replace it automatically. Unpinned confirmed merged or closed-unmerged records at
+  other SHAs are inactive history. Ignore them for selection regardless of count. They
+  never authorize reuse, registration, merge, cleanup or Done.
+- Unpinned with no relevant PR or only inactive history (including multiple merged PRs
+  at other SHAs), follow these rules.
+  - If the remote is absent, make the authorized plain task-branch push, then refresh
+    discovery for authorized fresh creation.
+  - If the remote already equals H, skip the push and refresh discovery for authorized
+    fresh creation.
+  In both cases, create only if the live remote equals H and no candidate or uncertain create remains.
+- For one exact open PR on any page, pinned or unpinned, require the live remote at H or block.
+  Reuse its verified numbered URL without editing the body or creating a duplicate.
+- For one exact merged PR, verify the numbered record and reviewed boundary and report
+  the already-merged identity. Never push, recreate a missing branch, open, reopen or merge
+  again. Block for reconciliation unless task association and authorized registration
+  with readback are verified. Only trusted hub acceptance permits Done.
+- Only for a pinned open PR awaiting an authorized reviewed CI fix, review fix or approved
+  conflict repair, allow a plain fast-forward if the numbered PR and live remote both
+  equal P, this task's independently verified published commit from its saved chain and
+  prior delivery evidence, and H is its verified authorized descendant. All other identity
+  and conflict checks still apply. Ancestry alone, unknown history, missing remote,
+  divergence or provider disagreement blocks. Recheck immediately before push and require
+  the same numbered PR and live remote at H afterward. Obtain fresh applicable CI for H.
+
+**Publication races.** Immediately before push, create, registration or merge and after
+publication, refresh the Board pin, trusted context, local HEAD, exact remote ref and
+complete discovery. Reuse a newly appeared unique exact open PR under the same checks.
+Stop on unexpected changes, conflicts or push rejection. Reads are not atomic. Keep
+ordinary push and provider guards. After a timeout, ambiguous create or duplicate response,
+repeat full discovery and numbered verification. Never blindly retry creation. If success
+remains possible without a unique verified result, report the uncertainty and block until
+resolved, including on later retries. After creation or reuse, recheck the numbered identity
+before authorized registration and readback.
 
 1. **Commit.** Use `jg-team-dev commit-boundary` as above for the saved plan, on the task's
    bound branch. Match the returned head, tree, epoch and ordered commits to the brief. It accepts
@@ -162,15 +234,17 @@ the hub binds the existing worktree branch before dispatch; keep that branch for
    affected path and a safe description of the source change needed. The Coordinator sends the
    change to a coder within the same review round. Use `commitBlocker: false` for setup,
    permissions, stale plans, published-history findings and other non-source blockers.
-2. **Push.** `git -C <worktree> push -u origin "<branch>"`: a plain push of the task branch only.
+2. **Push.** Apply discovery and selection above first. Only when a push is required and
+   authorized, use `git -C <worktree> push -u origin "<branch>"`: a plain push of the task branch only.
    If it is rejected, stop with `blocked` and report the output; never retry with force.
-   For a task with a recorded matching PR, verify that it is open for the updated reviewed head.
+   Verify publication at H and refresh discovery. For an open pinned PR, verify the same number.
+   If already merged at H, follow the exact merged route above and skip the open-PR pipeline.
    With Auto-merge PR OFF and no explicit merge approval, use the manual handoff below. When
    authorized to merge, run the pipeline gate for the new head. If no numbered PR is recorded
-   (including a GitHub `/pull/new/` shortcut), use an authorized open-PR step to locate or open
+   (including the validated GitHub shortcut), use an authorized open-PR step to locate or open
    it and register it on the Board before querying the pipeline. If open-PR is not authorized,
    report the missing link and await that step.
-3. **Open PR.** Look up an existing PR for the task branch first. Reuse a matching PR's URL
+3. **Open PR.** Apply the selection and race checks above. Reuse a matching PR's URL
    after the checks below without editing its body or recreating it. For a new PR, follow these
    instructions. Write a title in the format `type(scope): description`, choosing a type and scope
    that represent the complete task. Use the Board task, the Coordinator's delivery brief, the
@@ -192,16 +266,19 @@ the hub binds the existing worktree branch before dispatch; keep that branch for
    sensitive logs, private paths, prompts, worker metadata and other private internal details.
 
    Supply both title and body explicitly with
-   `gh pr create --base <default> --head "<branch>" --title "<title>" --body-file "<body-file>"`
-   from the worktree; do not use `--fill`.
+   `gh pr create --base <target> --head "<branch>" --title "<title>" --body-file "<body-file>"`
+   from the worktree against the configured target; do not use `--fill`.
+   For creation and reuse, repeat full discovery and numbered verification before registration.
    Verify the provider PR URL, task branch and reviewed head, then register and read it back with
    `jg-team-dev task register-pr JGT-n "<PR URL>"`. If registration fails or the readback differs,
    stop with `blocked` and report the error. The Board URL is display metadata and does not by
-   itself authorize merge. With Auto-merge PR OFF and no explicit merge approval, finish with
+   itself authorize merge. For an exact merged PR, report it for trusted completion and stop.
+   For an open PR with Auto-merge PR OFF and no explicit merge approval, finish with
    `status: completed`, `awaitingManualMerge: true` and the verified open URL in `pullRequest`. Report any pipeline status
    already observed, or use `not_run`. The run closes for manual merge. With merge authorization,
    run the pipeline gate and continue in this session.
 4. **Merge PR.** Only for a pull request that is open:
+   - Repeat discovery and selection for the registered number. Require the exact open PR at H.
    - Verify the PR was registered and read back for this task, branch and reviewed head. A
      merge requires its own current ON policy switch or explicit user approval in the brief.
    - For independent teams, run the independent pipeline gate again immediately before merge.
@@ -251,7 +328,8 @@ The Coordinator sends a verified failed result directly to a coder; it is not a 
 Stop with status `blocked`, changing nothing further, when:
 
 - there is no git remote (push, open PR, merge PR),
-- `gh` is missing or `gh auth status` fails (open PR, merge PR),
+- `gh` is missing or `gh auth status` fails (GitHub push, open PR, merge PR),
+- discovery, publication or numbered verification remains uncertain or conflicts with the brief,
 - a check fails or the pull request cannot be merged (conflicts, a required review),
 - when renaming, the target branch already exists or equals the repository's default branch,
 - for push, open PR or merge PR, the worktree's current branch unexpectedly differs from the brief, or

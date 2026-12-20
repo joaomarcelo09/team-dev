@@ -1606,6 +1606,83 @@ mod tests {
         assert!(normalized.contains("Do not use `git write-tree` on the ordinary index"));
     }
 
+    fn assert_delivery_section(start: &str, end: Option<&str>, requirements: &[&str]) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for (path, heading, next) in [
+            ("skills/git-coder/SKILL.md", "## The steps", "1. **Commit.**"),
+            ("skills/git-coder/git-coder/SKILL.md", "## The steps", "1. **Commit.**"),
+            ("skills/coordinator/git.md", "## Git routing and completion", "When open-PR is authorized"),
+        ] {
+            let guide = std::fs::read_to_string(root.join(path)).unwrap();
+            let (_, routing) = guide.split_once(heading).unwrap();
+            let (policy, _) = routing.split_once(next).unwrap();
+            let (_, section) = policy.split_once(start).unwrap();
+            let section = end.map_or(section, |marker| section.split_once(marker).unwrap().0);
+            let normalized = section.split_whitespace().collect::<Vec<_>>().join(" ");
+            for &requirement in requirements {
+                assert!(normalized.contains(requirement), "{path}: missing {requirement}");
+            }
+        }
+    }
+
+    #[test]
+    fn delivery_requires_pinned_identity_and_complete_provider_evidence() {
+        assert_delivery_section("**PR discovery before publication.**", Some("**Selection after all pages.**"), &[
+            "Require local HEAD to equal the verified reviewed commit H. Compare full commit IDs only",
+            "Block on missing context or changed local HEAD.",
+            "Only an absent Board URL or exactly `https://github.com/<owner>/<repo>/pull/new/<branch>` for the trusted repository and bound branch permits unpinned discovery.",
+            "A numbered URL pins that PR. Verify it directly by number and never drop, replace or switch the pin.",
+            "Block on any other shortcut, malformed URL, failed lookup or conflicting recorded evidence.",
+            "Require the pin to match both the numbered response and complete listing.",
+            "Even with a pin, use authenticated read-only queries to the trusted repository for every page of open, merged and closed-unmerged PRs on the exact head branch.",
+            "Never filter by base, use an implicit branch or open-only list, cap results or select the first or newest match.",
+            "Only a successful complete query can establish absence.",
+            "Check each provider host, number, canonical URL, base repository and ref, source repository and ref, full head SHA and state against merge evidence.",
+            "GitHub closed alone does not prove merged. Complete missing fields with numbered reads.",
+            "Deduplicate identical observations by PR number. Block on contradictions, incomplete pagination or unresolved identity, SHA or state.",
+            "Verify source independently of the filter. Exclude proven unrelated forks even with identical branch text.",
+            "Never push to them or use them for reuse or Done. A pinned fork or ambiguous source blocks.",
+            r#"Query origin directly for the exact `refs/heads/<branch>` with `git ls-remote --refs origin "refs/heads/<branch>"`."#,
+            "Only successful empty output proves absence. Local tracking refs cannot establish remote state.",
+            "A lookup failure always blocks. A remote SHA other than H blocks even a fast-forward except for the verified pinned update below.",
+        ]);
+    }
+
+    #[test]
+    fn delivery_distinguishes_reused_branch_history_from_current_prs() {
+        assert_delivery_section("**Selection after all pages.**", Some("**Publication races.**"), &[
+            "Exact means both repositories match origin, the base is the configured target, the head is the bound branch and the head SHA is H.",
+            "Block before mutation on multiple active PRs, conflicting exact candidates or any active origin branch PR against another target, even on a later page after an exact match.",
+            "An unpinned open PR at another SHA blocks even if its head is an ancestor of H.",
+            "Block if any active or exact candidate differs from the pin.",
+            "Block on a pin with wrong identity, a merged pin at another SHA or an unavailable pin.",
+            "A pinned or exact-H closed-unmerged PR blocks pending explicit disposition. Never reopen or replace it automatically.",
+            "Unpinned confirmed merged or closed-unmerged records at other SHAs are inactive history. Ignore them for selection regardless of count. They never authorize reuse, registration, merge, cleanup or Done.",
+            "Unpinned with no relevant PR or only inactive history (including multiple merged PRs at other SHAs), follow these rules.",
+            "If the remote is absent, make the authorized plain task-branch push, then refresh discovery for authorized fresh creation.",
+            "If the remote already equals H, skip the push and refresh discovery for authorized fresh creation.",
+            "In both cases, create only if the live remote equals H and no candidate or uncertain create remains.",
+            "For one exact open PR on any page, pinned or unpinned, require the live remote at H or block. Reuse its verified numbered URL without editing the body or creating a duplicate.",
+            "For one exact merged PR, verify the numbered record and reviewed boundary and report the already-merged identity. Never push, recreate a missing branch, open, reopen or merge again.",
+            "Block for reconciliation unless task association and authorized registration with readback are verified. Only trusted hub acceptance permits Done.",
+            "Only for a pinned open PR awaiting an authorized reviewed CI fix, review fix or approved conflict repair, allow a plain fast-forward if the numbered PR and live remote both equal P, this task's independently verified published commit from its saved chain and prior delivery evidence, and H is its verified authorized descendant.",
+            "Ancestry alone, unknown history, missing remote, divergence or provider disagreement blocks.",
+            "Recheck immediately before push and require the same numbered PR and live remote at H afterward. Obtain fresh applicable CI for H.",
+        ]);
+    }
+
+    #[test]
+    fn delivery_reconciles_races_before_registration_or_retry() {
+        assert_delivery_section("**Publication races.**", None, &[
+            "Immediately before push, create, registration or merge and after publication, refresh the Board pin, trusted context, local HEAD, exact remote ref and complete discovery.",
+            "Reuse a newly appeared unique exact open PR under the same checks.",
+            "Stop on unexpected changes, conflicts or push rejection.",
+            "After a timeout, ambiguous create or duplicate response, repeat full discovery and numbered verification. Never blindly retry creation.",
+            "If success remains possible without a unique verified result, report the uncertainty and block until resolved, including on later retries.",
+            "After creation or reuse, recheck the numbered identity before authorized registration and readback.",
+        ]);
+    }
+
     #[test]
     fn git_coder_requires_scoped_subjects_and_explicit_pr_content() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
