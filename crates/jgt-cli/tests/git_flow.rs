@@ -105,6 +105,10 @@ fn absent_policy_is_not_authorization() {
 fn independent_route_and_git_coder_reach_the_merge_decisions() {
     let coordinator = include_str!("../../../skills/coordinator/git.md");
     let routing = coordinator.split("## Git routing and completion").nth(1).unwrap();
+    let brief = routing.split_once("**PR discovery before publication.**").unwrap().0;
+    let brief = brief.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(brief.contains("In every delivery brief distinguish an absent URL, validated shortcut and numbered pin."));
+    assert!(brief.contains("For a pinned update supply the verified earlier published commit, saved chain and prior delivery evidence."));
     assert!(routing.contains("Review routes to To merge"));
     assert!(routing.contains("the task stays in To merge"));
     let shared = routing.split("**PR handoff and completion.**").nth(1).unwrap()
@@ -120,13 +124,48 @@ fn independent_route_and_git_coder_reach_the_merge_decisions() {
         include_str!("../../../skills/git-coder/SKILL.md"),
         include_str!("../../../skills/git-coder/git-coder/SKILL.md"),
     ] {
+        let push = guide.split_once("2. **Push.**").unwrap().1
+            .split_once("3. **Open PR.**").unwrap().0;
+        let push = push.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(push.contains("Apply discovery and selection above first."));
+        assert!(push.contains(r#"Only when a push is required and authorized, use `git -C <worktree> push -u origin "<branch>"`"#));
+        assert!(push.contains("If it is rejected, stop with `blocked` and report the output; never retry with force."));
         let open_pr = guide.split("3. **Open PR.**").nth(1).unwrap()
             .split("4. **Merge PR.**").next().unwrap();
         let open_pr = open_pr.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(open_pr.contains("Apply the selection and race checks above."));
+        assert!(open_pr.contains("For creation and reuse, repeat full discovery and numbered verification before registration."));
+        assert!(open_pr.contains("For an exact merged PR, report it for trusted completion and stop."));
+        assert!(open_pr.contains("awaitingManualMerge: true"));
         assert!(open_pr.contains("task register-pr"));
         assert!(open_pr.contains("readback"));
         assert!(open_pr.contains("does not by itself authorize merge"));
         assert!(guide.contains("provider's merged PR head"));
+    }
+}
+
+#[test]
+fn historical_branch_recovery_preserves_the_approved_delivery() {
+    let coordinator = include_str!("../../../skills/coordinator/git.md");
+    let (_, routing) = coordinator.split_once("## Git routing and completion").unwrap();
+    let (_, recovery) = routing.split_once("**Blocked branch reuse recovery.**").unwrap();
+    let (recovery, _) = recovery.split_once("- A verified CI failure").unwrap();
+    let normalized = recovery.split_whitespace().collect::<Vec<_>>().join(" ");
+    for requirement in [
+        "Unrelated merged history alone is no collision.",
+        "When authorized, verify it was the sole blocker from the activity log, blocked worker result, completed Git steps, previous column, saved review outcome and boundary, Board URL, branch and worktree binding.",
+        "Never infer approval from round count. Exhausted review with outstanding changes is ineligible.",
+        "Ensure the worker has corrected instructions via approved distribution or an explicit consistent recovery brief.",
+        "Reactivate the original plan with its recorded cards if needed.",
+        "use `task_move` to restore only the activity-log previous column (normally To merge).",
+        "Start a fresh run on the same card and worktree. Preserve completed review, round count, commit receipts and fix boundary.",
+        "Dispatch a fresh Git-coder with the original approved evidence and only remaining authorized steps.",
+        r#"Require `jg-team-dev snapshot --task JGT-n --worktree "<worktree>" --verify-commits`, matching saved epoch, ordered boundaries, bound branch and exact local HEAD."#,
+        "Reuse verified commits without recommitting, amending, rebasing or renaming the branch.",
+        "Repeat full discovery above including Board URL and live remote, selection, registration and readback.",
+        "Preserve manual handoff or separate merge authorization and fresh CI gates.",
+    ] {
+        assert!(normalized.contains(requirement), "missing {requirement}");
     }
 }
 
