@@ -198,9 +198,11 @@ def incomplete_material():
     tree = {"name": ("100644", "a" * 40)}
     rejected(lambda: changes(Binary(), [{}, tree, {}, tree], {}))
     rejected(lambda: changes(Binary(), [tree, tree, tree, tree], tree))
-    for name in (".ssh", "id_ed25519", "gcloud", ".kube", ".docker", "application_default_credentials.json"):
+    for name in (".ssh", "id_ed25519", "gcloud", ".kube", ".docker", "application_default_credentials.json",
+                 ".config/helm/registry/config.json", "helm/repositories.yaml", "signing.jwk", "jwks.json"):
+        prefix, _, component = name.rpartition("/")
         try:
-            safe_name(name)
+            safe_name(component, prefix + "/")
         except IncompleteMaterial:
             continue
         raise AssertionError("sensitive path accepted")
@@ -210,8 +212,14 @@ def incomplete_material():
             return marker if value == "a" * 40 else b"ordinary"
 
     key_header = b"-----BEGIN OPENSSH"
+    registry = {"auths": {"registry.invalid": {"auth": "placeholder"}}}
+    keys = [{"kty": kind, parameter: "placeholder"} for kind, parameter in
+            (("RSA", "d"), ("RSA", "p"), ("EC", "d"), ("OKP", "d"), ("oct", "k"))]
     for marker in (key_header + b" PRIVATE KEY-----", b"api_key=" + b"placeholder",
-                   b"Bearer " + b"placeholder", b"password: " + b"placeholder"):
+                   b"Bearer " + b"placeholder", b"password: " + b"placeholder",
+                   json.dumps(registry).encode(), br'{"\u0061uths": {}}',
+                   br'{"\u006bty":"EC","d":"placeholder"}',
+                   *(json.dumps({"keys": [key]}).encode() for key in keys)):
         for position in range(5):
             versions = [{"name": ("100644", letter * 40)} for letter in "bcdef"]
             versions[position] = tree
@@ -223,6 +231,22 @@ def incomplete_material():
                 assert not str(error)
                 continue
             raise AssertionError("sensitive material accepted")
+
+
+def packed_receipt(root, receipt, saved, request, responses, result):
+    packed = root / ".git/packed-refs"
+    header = b"# pack-refs with: peeled fully-peeled sorted "
+    record = saved.strip() + b" " + str(receipt.relative_to(root / ".git")).encode() + b"\n"
+    packed.write_bytes(header + b"\n" + record)
+    assert inspect(request, responses.__getitem__) == result
+    for separator in ("\v", "\f", "\r", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
+        packed.write_bytes(header + separator.encode() + record)
+        rejected(lambda: inspect(request, responses.__getitem__))
+    for data in (record.rstrip(), record + record, b"^" + saved + record, record + b"^" + saved,
+                 record + b"# hidden\n", record + saved.strip() + b" refs/tags/../bad\n",
+                 record + saved.strip() + b" refs/heads/main\n"):
+        rejected(lambda: packed_references(data))
+    packed.unlink()
 
 
 def regression(root, sibling):
@@ -266,6 +290,7 @@ def regression(root, sibling):
     saved_receipt = receipt.read_bytes()
     receipt.unlink()
     rejected(lambda: inspect(request, responses.__getitem__))
+    packed_receipt(root, receipt, saved_receipt, request, responses, result)
     receipt.write_bytes(saved_receipt)
     for file, data in [
         (root / ".team/runs/jgt-1/events.jsonl", b"{}"),

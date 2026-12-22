@@ -26,6 +26,12 @@ def require(condition):
         raise ValueError("inspection refused")
 
 
+def records(data):
+    for line in data.decode().removesuffix("\n").split("\n"):
+        require(all(ch.isprintable() or ch == "\t" for ch in line))
+        yield line
+
+
 def oid(value):
     require(re.fullmatch("[0-9a-f]{40}", value) and value != "0" * 40)
     return value
@@ -166,8 +172,8 @@ class Workspace:
             return data
 
     def line(self, path):
-        value = self.read(path, 4096).decode().removesuffix("\n")
-        require("\n" not in value and value.strip() == value)
+        value, = records(self.read(path, 4096))
+        require(value.isprintable() and value.strip() == value)
         return value
 
     def files(self, path):
@@ -186,8 +192,7 @@ def config(ws, repo):
     raw = ws.read(".git/config")
     section = None
     urls = []
-    for line in raw.decode().split("\n"):
-        require(all(ch.isprintable() or ch == "\t" for ch in line))
+    for line in records(raw):
         line = line.strip()
         if not line or line.startswith(("#", ";")):
             continue
@@ -221,19 +226,39 @@ def config(ws, repo):
     return raw
 
 
+def packed_references(data):
+    require(data.endswith(b"\n"))
+    refs = {}
+    previous = ""
+    can_peel = False
+    for number, line in enumerate(records(data)):
+        if number == 0 and line.startswith("#"):
+            require(re.fullmatch(r"# pack-refs with: peeled(?: fully-peeled)? sorted ?", line))
+            continue
+        if line.startswith("^"):
+            require(can_peel)
+            oid(line[1:])
+            can_peel = False
+            continue
+        value, name = line.split(" ")
+        require(name.startswith("refs/") and not name.startswith("refs/replace/"))
+        branch(name[5:])
+        require(previous < name)
+        refs[name] = oid(value)
+        previous = name
+        can_peel = name.startswith("refs/tags/")
+    return refs
+
+
 def references(ws):
     refs = {}
     if "packed-refs" in ws.names(".git"):
-        for line in ws.read(".git/packed-refs", 4 * MIB).decode().splitlines():
-            if line.startswith(("#", "^")):
-                continue
-            value, name = line.split(" ")
-            require(name not in refs and name.startswith("refs/") and not name.startswith("refs/replace/"))
-            refs[name] = oid(value)
+        refs = packed_references(ws.read(".git/packed-refs", 4 * MIB))
     require("replace" not in ws.names(".git/refs"))
     for path, _ in ws.files(".git/refs"):
         require(not path.endswith(".lock"))
         name = path[5:]
+        branch(name[5:])
         value = ws.line(path)
         if name.startswith("refs/jgt/"):
             require(name not in refs or refs[name] == value)
@@ -317,15 +342,15 @@ class Objects:
         if value not in self.commits:
             require(len(self.commits) < 8192)
             headers, _ = self.read(value, "commit").split(b"\n\n", 1)
-            lines = headers.split(b"\n")
-            require(lines[0].startswith(b"tree ") and b"\0" not in headers)
-            tree = oid(lines[0][5:].decode())
+            lines = list(records(headers))
+            require(lines[0].startswith("tree "))
+            tree = oid(lines[0][5:])
             parents = []
-            for line in lines[1:]:
-                require(not line.startswith(b"tree "))
-                if line.startswith(b"parent "):
-                    require(lines[len(parents) + 1] == line)
-                    parents.append(oid(line[7:].decode()))
+            for number, line in enumerate(lines[1:], 1):
+                require(not line.startswith("tree "))
+                if line.startswith("parent "):
+                    require(number == len(parents) + 1)
+                    parents.append(oid(line[7:]))
             self.commits[value] = dict(commit=value, tree=tree, parents=parents)
         return self.commits[value]
 
@@ -356,7 +381,7 @@ class Objects:
             names.add(name)
             previous = key
             path = prefix + name.decode()
-            safe_name(name.decode())
+            safe_name(name.decode(), prefix)
             child = oid(data[end + 1:end + 21].hex())
             offset = end + 21
             if mode == b"40000":
@@ -373,14 +398,18 @@ class Objects:
         return entries
 
 
-def safe_name(name):
+def safe_name(name, prefix=""):
     lower = name.casefold()
     require(name and name.isprintable() and "\\" not in name)
     sensitive = {".ssh", ".aws", ".azure", ".gcloud", "gcloud", ".kube", ".docker", ".oci",
                  ".npmrc", ".pypirc", ".env", ".netrc", "_netrc", ".git-credentials", ".pgpass",
-                 "application_default_credentials.json", "kubeconfig", "auth.json", ".gnupg"}
-    if (lower in sensitive or lower.startswith(("id_", "credentials", "service-account", "client_secret"))
-            or lower.endswith((".pem", ".key", ".p12", ".pfx", ".ppk", ".jks", ".keystore"))
+                 "application_default_credentials.json", "kubeconfig", "auth.json", ".gnupg",
+                 ".helm", "repositories.yaml", "repositories.yml", ".dockercfg",
+                 "jwk.json", "jwks.json"}
+    path = "/" + prefix.casefold() + lower
+    if (lower in sensitive or path.endswith(("/registry/config.json", "/docker/config.json"))
+            or lower.startswith(("id_", "credentials", "service-account", "client_secret"))
+            or lower.endswith((".pem", ".key", ".p12", ".pfx", ".ppk", ".jks", ".keystore", ".jwk", ".jwks"))
             or lower.startswith(".env.") and lower not in (".env.example", ".env.sample", ".env.template")):
         raise IncompleteMaterial()
     require(lower not in (".", "..", ".git", ".team"))
@@ -527,7 +556,7 @@ def execution_run(ws, name):
     require(name not in ("", ".", "..") and "/" not in name)
     data = ws.read(".team/runs/" + name + "/events.jsonl", 16 * MIB)
     starts = 0
-    for line in data.splitlines():
+    for line in records(data):
         event = json.loads(line)
         require(event["event"] != "run_finished")
         if event["event"] == "run_started":
@@ -577,7 +606,17 @@ def changes(objects, trees, original):
 
 
 def sensitive_material(text):
+    if sensitive_fields(text):
+        return True
+    if "\\u" not in text:
+        return False
+    decoded = re.sub(r"\\u([0-9a-fA-F]{4})", lambda match: chr(int(match[1], 16)), text)
+    return sensitive_fields(decoded)
+
+
+def sensitive_fields(text):
     return re.search(
+        r"\b(?:auths?|_auth|identitytoken|registrytoken|credhelpers|credsstore|kty)[\"']?\s*[:=]|"
         r"-----BEGIN [^-]*PRIVATE KEY(?: BLOCK)?-----|PuTTY-User-Key-File-|"
         r"(?:npm_|glpat-|sk_live_|rk_live_)[a-z0-9_-]{16,}|eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+|"
         r"(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|"
