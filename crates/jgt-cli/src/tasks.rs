@@ -51,6 +51,14 @@ pub enum TaskCommand {
     },
     /// Reacquire the WIP slot of a Working task whose prerequisites are Done.
     Resume { task: String },
+    #[command(about = "Inspect an existing integration without authorizing review or delivery")]
+    ExistingHead {
+        task: String,
+        #[arg(long, requires = "sibling_pr")]
+        sibling: Option<String>,
+        #[arg(long, requires = "sibling")]
+        sibling_pr: Option<u64>,
+    },
     /// Observe the task pull request CI status.
     Pipeline {
         task: String,
@@ -422,6 +430,17 @@ pub async fn command(args: TaskArgs) -> Result<()> {
                 bail!("the Board PR readback does not match");
             }
             println!("Registered and read back {} for {}.", url, readback.key);
+        }
+        TaskCommand::ExistingHead { task, sibling, sibling_pr } => {
+            let ActorRequest::Session { session } = &cx.actor else {
+                bail!("a Coordinator session is required");
+            };
+            let mut path = format!("{}&session={}", cx.path(&task, "/existing-head"), encode_query(session));
+            if let (Some(key), Some(number)) = (sibling, sibling_pr) {
+                path.push_str(&format!("&sibling={}&sibling_pr={number}", encode_query(&key)));
+            }
+            let response: ExistingHeadResponse = cx.client.get_long(&path, std::time::Duration::from_secs(65)).await?;
+            println!("{}", serde_json::to_string(&response)?);
         }
         TaskCommand::Pipeline { task, wait, interval_seconds, timeout_seconds } => {
             let session = match &cx.actor {
@@ -799,6 +818,19 @@ mod tests {
         symlink(&root, root.join(".team/runs/linked")).unwrap();
         assert!(pipeline_output(&root, &task, failed).is_err());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn existing_head_requires_paired_sibling_identity() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli { #[command(flatten)] task: TaskArgs }
+        let base = ["task", "existing-head", "JGT-1"];
+        assert!(Cli::try_parse_from(base).is_ok());
+        assert!(Cli::try_parse_from(base.into_iter().chain(["--sibling", "JGT-2"])).is_err());
+        assert!(Cli::try_parse_from(base.into_iter().chain(["--sibling-pr", "1"])).is_err());
+        let cli = Cli::try_parse_from(base.into_iter().chain(["--sibling", "JGT-2", "--sibling-pr", "1"])).unwrap();
+        assert!(matches!(cli.task.command, TaskCommand::ExistingHead { sibling_pr: Some(1), .. }));
     }
 
     #[test]

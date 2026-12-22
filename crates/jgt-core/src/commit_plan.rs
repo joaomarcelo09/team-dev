@@ -55,7 +55,7 @@ pub struct RoundRefs {
     pub merge_parent: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RoundBoundary {
     pub number: i64,
     pub source_round: i64,
@@ -64,7 +64,7 @@ pub struct RoundBoundary {
     pub merge_parent: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CommitPlan {
     pub epoch: i64,
     pub base_commit: String,
@@ -77,6 +77,204 @@ pub struct VerifiedCommit {
     pub source_round: i64,
     pub commit: String,
     pub tree: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ObservedPlanCommit {
+    pub commit: String,
+    pub tree: String,
+    pub parents: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ObservedIntegration {
+    pub reviewed_commit: String,
+    pub reviewed_tree: String,
+    pub default_commit: String,
+    pub default_tree: String,
+    pub sibling: Option<(String, String)>,
+    pub local_head: String,
+    pub source_head: String,
+    pub integrated_tree: String,
+    pub parents: Vec<String>,
+}
+
+pub fn verify_observed_integration(observed: &ObservedIntegration) -> Result<()> {
+    let len = observed.reviewed_commit.len();
+    let ids = [
+        &observed.reviewed_commit,
+        &observed.reviewed_tree,
+        &observed.default_commit,
+        &observed.default_tree,
+        &observed.local_head,
+        &observed.source_head,
+        &observed.integrated_tree,
+    ];
+    if !matches!(len, 40 | 64) || ids.iter().any(|id| !full_object_id(id, len)) {
+        bail!("invalid observed integration object ID");
+    }
+    let mut second = observed.default_commit.as_str();
+    if let Some((head, tree)) = &observed.sibling {
+        if !full_object_id(head, len) || !full_object_id(tree, len)
+            || head == &observed.default_commit || head == &observed.reviewed_commit
+            || head == &observed.local_head || tree == &observed.default_tree
+            || tree == &observed.integrated_tree || tree == &observed.reviewed_tree
+        {
+            bail!("invalid sibling integration");
+        }
+        second = head;
+    }
+    if observed.local_head != observed.source_head
+        || observed.local_head == observed.reviewed_commit
+        || observed.local_head == observed.default_commit
+        || observed.reviewed_commit == observed.default_commit
+        || observed.reviewed_tree == observed.default_tree
+        || observed.integrated_tree == observed.reviewed_tree
+        || observed.integrated_tree == observed.default_tree
+        || !observed.parents.iter().map(String::as_str).eq([
+            observed.reviewed_commit.as_str(),
+            second,
+        ])
+    {
+        bail!("observed integration does not match the required topology and trees");
+    }
+    Ok(())
+}
+
+fn full_object_id(value: &str, len: usize) -> bool {
+    value.len() == len && !value.bytes().all(|byte| byte == b'0') && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+pub fn verify_observed_plan(
+    plan: &CommitPlan,
+    base_tree: &str,
+    commits: &[ObservedPlanCommit],
+    reviewed_commit: &str,
+    reviewed_tree: &str,
+) -> Result<()> {
+    let len = plan.base_commit.len();
+    if !matches!(len, 40 | 64)
+        || !full_object_id(&plan.base_commit, len)
+        || !full_object_id(base_tree, len)
+        || !full_object_id(reviewed_commit, len)
+        || !full_object_id(reviewed_tree, len)
+        || plan.epoch <= 0
+        || commits.is_empty()
+        || commits.len() != plan.rounds.len()
+    {
+        bail!("invalid observed commit plan");
+    }
+    let mut parent = plan.base_commit.as_str();
+    let mut tree = base_tree;
+    let mut previous_round: Option<(i64, i64)> = None;
+    for (round, commit) in plan.rounds.iter().zip(commits) {
+        if round.number <= 0 || round.source_round <= 0
+            || previous_round.is_some_and(|(number, source)| {
+                round.number <= number || round.source_round <= source
+                    || round.number.checked_sub(number) != round.source_round.checked_sub(source)
+            })
+            || round.start_tree != tree
+            || !full_object_id(&round.tree, len)
+            || !full_object_id(&commit.commit, len)
+            || !full_object_id(&commit.tree, len)
+            || commit.tree != round.tree
+            || (round.start_tree == round.tree && round.merge_parent.is_none())
+        {
+            bail!("observed commit does not match its planned round");
+        }
+        let mut expected_parents = vec![parent];
+        if let Some(merge_parent) = round.merge_parent.as_deref() {
+            if round.source_round != 1 || !full_object_id(merge_parent, len)
+                || merge_parent == plan.base_commit || merge_parent == parent {
+                bail!("invalid planned merge parent");
+            }
+            expected_parents.push(merge_parent);
+        }
+        if !commit.parents.iter().map(String::as_str).eq(expected_parents) {
+            bail!("observed commit parents do not match the plan");
+        }
+        parent = &commit.commit;
+        tree = &commit.tree;
+        previous_round = Some((round.number, round.source_round));
+    }
+    if parent != reviewed_commit || tree != reviewed_tree {
+        bail!("observed plan does not end at the reviewed boundary");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod observed_plan_tests {
+    use super::*;
+
+    #[test]
+    fn verifies_exact_reviewed_history_without_accessing_a_worktree() {
+        let base = "a".repeat(40);
+        let start = "b".repeat(40);
+        let end = "c".repeat(40);
+        let head = "d".repeat(40);
+        let plan = CommitPlan {
+            epoch: 1,
+            base_commit: base.clone(),
+            rounds: vec![RoundBoundary {
+                number: 1,
+                source_round: 1,
+                start_tree: start.clone(),
+                tree: end.clone(),
+                merge_parent: None,
+            }],
+        };
+        let mut commits = vec![ObservedPlanCommit {
+            commit: head.clone(),
+            tree: end.clone(),
+            parents: vec![base.clone()],
+        }];
+        assert!(verify_observed_plan(&plan, &start, &commits, &head, &end).is_ok());
+        assert!(verify_observed_plan(&plan, &start, &commits, &base, &end).is_err());
+        assert!(verify_observed_plan(&plan, &start, &commits, &head, &start).is_err());
+        commits[0].parents.push(base);
+        assert!(verify_observed_plan(&plan, &start, &commits, &head, &end).is_err());
+        commits[0].parents.clear();
+        assert!(verify_observed_plan(&plan, &start, &commits, &head, &end).is_err());
+    }
+
+    #[test]
+    fn integration_requires_matching_heads_ordered_parents_and_distinct_trees() {
+        let mut observed = ObservedIntegration {
+            reviewed_commit: "a".repeat(40),
+            reviewed_tree: "b".repeat(40),
+            default_commit: "c".repeat(40),
+            default_tree: "d".repeat(40),
+            sibling: None,
+            local_head: "e".repeat(40),
+            source_head: "e".repeat(40),
+            integrated_tree: "f".repeat(40),
+            parents: vec!["a".repeat(40), "c".repeat(40)],
+        };
+        assert!(verify_observed_integration(&observed).is_ok());
+        let mut sibling = observed.clone();
+        sibling.parents[1] = "1".repeat(40);
+        assert!(verify_observed_integration(&sibling).is_err());
+        sibling.sibling = Some(("1".repeat(40), "2".repeat(40)));
+        assert!(verify_observed_integration(&sibling).is_ok());
+        sibling.parents.reverse();
+        assert!(verify_observed_integration(&sibling).is_err());
+        observed.parents.reverse();
+        assert!(verify_observed_integration(&observed).is_err());
+        observed.parents.reverse();
+        observed.parents.push("a".repeat(40));
+        assert!(verify_observed_integration(&observed).is_err());
+        observed.parents.pop();
+        observed.source_head = "a".repeat(40);
+        assert!(verify_observed_integration(&observed).is_err());
+        observed.source_head = observed.local_head.clone();
+        observed.integrated_tree = observed.default_tree.clone();
+        assert!(verify_observed_integration(&observed).is_err());
+        observed.integrated_tree = observed.reviewed_tree.clone();
+        assert!(verify_observed_integration(&observed).is_err());
+        observed.integrated_tree = "f".repeat(39);
+        assert!(verify_observed_integration(&observed).is_err());
+    }
 }
 
 pub fn refs(dir: &Path, root: &str) -> Result<Vec<String>> {

@@ -200,7 +200,7 @@ async fn authorize_launch(
     if launch.executor_parent.is_some() != delegated || (delegated && path == "/v1/sessions/register") {
         return denied().into_response();
     }
-    if request.method() != "GET" || path.ends_with("/wait") {
+    if request.method() != "GET" || path.ends_with("/wait") || path.ends_with("/existing-head") {
         let Some(nonce) = request
             .headers()
             .get(jgt_core::sandbox_token::REQUEST_HEADER)

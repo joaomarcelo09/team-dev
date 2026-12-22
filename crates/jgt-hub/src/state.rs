@@ -24,6 +24,7 @@ use tokio::sync::{broadcast, watch};
 
 pub(crate) mod board;
 pub(crate) mod merge_verification;
+mod existing_head;
 mod plans;
 
 use merge_verification::{CliMergeVerifier, HostRepositoryResolver, MergeVerifier};

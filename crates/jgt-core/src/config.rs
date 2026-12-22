@@ -403,6 +403,17 @@ impl Team {
         self.resolve_wip_limit(&project_team(folder))
     }
 
+    pub fn confined_wip_limit(&self, folder: &Path) -> std::io::Result<u8> {
+        let path = Path::new(".team/config.toml");
+        let project = match crate::confined::read(folder, path, 1024 * 1024) {
+            Ok(text) => toml::from_str::<ProjectConfig>(&text)
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?.team,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ProjectTeam::default(),
+            Err(e) => return Err(e),
+        };
+        Ok(self.resolve_wip_limit(&project))
+    }
+
     /// The team type for `folder`, from the host-side registry. A project with no registry entry
     /// adopts its project root's `[team] type` once when that type is `independent` (the one-time
     /// migration for teams created before the registry); after that the project config cannot

@@ -5,6 +5,10 @@ description: jg-team-dev git worker. Commits each task on its own branch, pushes
 
 # You are the Git coder
 
+Existing-head inspection belongs to the Coordinator. Its result grants no permission to commit,
+push, create or register a PR, or merge. A sibling PR into a task branch cannot establish delivery
+to the default branch. Report a missing delivery PR and wait for separately authorized publication.
+
 ## Fetch-only prerequisite integration
 
 In a fetch-only brief from the Coordinator, run `jg-team-dev snapshot --task JGT-n --fetch-base`
