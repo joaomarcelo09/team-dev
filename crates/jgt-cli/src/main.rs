@@ -68,6 +68,10 @@ enum Command {
     /// Runs a worker and relays its result (started by `worker`).
     #[command(hide = true)]
     WorkerRun(workers::WorkerRunArgs),
+    #[command(hide = true)]
+    WorkerReconnect { ticket: std::path::PathBuf },
+    #[command(hide = true)]
+    WorkerTerminal { socket: std::path::PathBuf },
     /// Runs a Coordinator on Codex, one turn at a time (started by `start` and reconnect).
     #[command(hide = true)]
     CodexCoordinator(codex_coordinator::CodexCoordinatorArgs),
@@ -223,6 +227,8 @@ async fn main() {
             Some(WorkersCommand::Logs { session, follow }) => terminal_ui::worker_logs(&session, follow).await,
         },
         Some(Command::WorkerRun(args)) => workers::run(args).await,
+        Some(Command::WorkerReconnect { ticket }) => workers::reconnect(&ticket),
+        Some(Command::WorkerTerminal { socket }) => workers::worker_terminal(&socket),
         Some(Command::CodexCoordinator(args)) => codex_coordinator::run(args).await,
         Some(Command::WorkspaceScheduler(args)) => workspace_scheduler::run(args).await,
         Some(Command::GitToken { project }) => scoped_git::install(project),

@@ -1,8 +1,4 @@
 //! Starting a disconnected agent session again (see PLAN.md §5 "Reconnect").
-//!
-//! The hub only decides *what* to deliver; the app or the CLI starts the process, because
-//! they run inside your desktop session (PATH, Wayland display, …) while the hub runs under
-//! systemd with a minimal environment.
 
 use crate::{
     config::Config,
@@ -236,14 +232,46 @@ pub fn worker_run_plan(exe: PathBuf, spec: &WorkerRunSpec<'_>, data_dir: &Path) 
         log: Some(data_dir.join("logs").join(format!("worker-{}.log", spec.session_id))),
         env: vec![],
         // A Codex Coordinator's own session id must not become the worker's.
-        env_remove: [
-            crate::team::HARNESS_ENV, crate::team::SESSION_ENV,
-            crate::sandbox_token::ENV, crate::sandbox_token::HOST_ENV,
-            crate::sandbox_token::MOUNT_ENV, crate::sandbox_token::EXECUTOR_ENV,
-            crate::sandbox_token::RESUME_ENV,
-            "JGT_EXECUTOR_SESSION", "JGT_EXECUTOR_CONVERSATION", "JGT_EXECUTOR_TURN",
-        ].into_iter().map(str::to_owned).collect(),
+        env_remove: worker_env_remove(),
     }
+}
+
+pub fn worker_env_remove() -> Vec<String> {
+    [
+        crate::team::HARNESS_ENV, crate::team::SESSION_ENV,
+        crate::sandbox_token::ENV, crate::sandbox_token::HOST_ENV,
+        crate::sandbox_token::MOUNT_ENV, crate::sandbox_token::EXECUTOR_ENV,
+        crate::sandbox_token::RESUME_ENV,
+        "JGT_EXECUTOR_SESSION", "JGT_EXECUTOR_CONVERSATION", "JGT_EXECUTOR_TURN",
+    ].into_iter().map(str::to_owned).collect()
+}
+
+pub fn worker_reconnect_plan(session: &Session, mode: ReconnectMode, prompt: Option<&str>, config: &Config) -> Result<LaunchPlan, String> {
+    if !session.is_worker() {
+        return Err("expected a worker".into());
+    }
+    if mode == ReconnectMode::Background {
+        let adapter = crate::harness::adapter(session.harness).ok_or("unsupported worker harness")?;
+        return adapter.resume(session, prompt.unwrap_or(DEFAULT_PROMPT), config);
+    }
+    let cwd = session.cwd.as_deref().ok_or("worker has no project")?;
+    let (program, mut args) = match session.harness {
+        Harness::ClaudeCode => (find_program("claude", config.commands.claude.as_deref())?,
+            vec!["--resume".into(), session.external_id.clone()]),
+        Harness::Opencode => (find_program("opencode", config.commands.opencode.as_deref())?,
+            vec![cwd.to_owned(), "--session".into(), session.external_id.clone()]),
+        _ => return Err("worker cannot reconnect in a terminal".into()),
+    };
+    if let Some(prompt) = prompt {
+        if session.harness == Harness::Opencode { args.push("--prompt".into()); }
+        args.push(prompt.to_owned());
+    }
+    Ok(LaunchPlan {
+        path_prepend: program.parent().map(Path::to_path_buf), program, args, cwd: Some(cwd.into()),
+        wait: true, log: None, env_remove: vec![],
+        env: vec![(crate::team::ROLE_ENV.into(), session.role.clone().unwrap_or_default()),
+            (crate::team::PARENT_ENV.into(), session.parent_id.clone().unwrap_or_default())],
+    })
 }
 
 /// Builds the command that resumes `session`.
@@ -288,13 +316,8 @@ fn plan_for_team(
     sandboxed: bool,
     tagged_project: Option<&Path>,
 ) -> Result<LaunchPlan, String> {
-    if session.is_worker() && mode == ReconnectMode::Background {
-        // A worker answers one message headless on its own harness, then exits again.
-        let adapter = crate::harness::adapter(session.harness)
-            .ok_or_else(|| format!("{} sessions cannot be restarted by jg-team-dev", session.harness.label()))?;
-        let mut plan = adapter.resume(session, prompt.unwrap_or(DEFAULT_PROMPT), config)?;
-        if sandboxed { plan.env.push((crate::sandbox_token::RESUME_ENV.into(), session.external_id.clone())); }
-        return Ok(plan);
+    if session.is_worker() {
+        return Err("worker reconnect requires the host supervisor".into());
     }
     let cwd = session.cwd.as_deref().map(PathBuf::from).filter(|p| p.is_dir());
     let ext = session.external_id.clone();
@@ -561,10 +584,7 @@ fn in_terminal(
         .unwrap_or_else(crate::paths::home_dir)
         .to_string_lossy()
         .into_owned();
-    let mut command: Vec<String> = match &config.commands.terminal {
-        Some(template) if !template.is_empty() => template.iter().map(|a| a.replace("{cwd}", &dir)).collect(),
-        _ => detect_terminal(&dir).ok_or("no terminal emulator found; set [commands] terminal in config.toml")?,
-    };
+    let mut command = terminal_command(config, &dir)?;
     let agent = sandbox_agent(
         LaunchPlan { program, args: agent_args, cwd: cwd.clone(), path_prepend, wait: false, log: None, env, env_remove: vec![] },
         config,
@@ -583,6 +603,13 @@ fn in_terminal(
         log: None,
         env: agent.env,
         env_remove: vec![],
+    })
+}
+
+pub fn terminal_command(config: &Config, dir: &str) -> Result<Vec<String>, String> {
+    Ok(match &config.commands.terminal {
+        Some(template) if !template.is_empty() => template.iter().map(|a| a.replace("{cwd}", dir)).collect(),
+        _ => detect_terminal(dir).ok_or("no terminal emulator found; set [commands] terminal in config.toml")?,
     })
 }
 
@@ -709,6 +736,9 @@ pub async fn reconnect(client: &crate::HubClient, session: &Session, mode: Recon
         .post(&format!("/v1/sessions/{}/reconnect", session.id), &ReconnectRequest { mode })
         .await
         .map_err(|e| e.to_string())?;
+    if ticket.session.is_worker() {
+        return Ok(format!("Reconnecting {}", ticket.session.display_name()));
+    }
     let config = Config::load();
     let mut session = ticket.session;
     let tagged_project = session.sandbox_project.as_deref().map(PathBuf::from);
@@ -746,7 +776,7 @@ pub async fn reconnect(client: &crate::HubClient, session: &Session, mode: Recon
 
 /// Keeps the reported folder when it really is inside the tagged project (a worker's worktree);
 /// otherwise launches from the project itself. Never trusts a path outside it.
-fn with_sandbox_cwd(mut session: Session, project: &Path) -> Session {
+pub fn with_sandbox_cwd(mut session: Session, project: &Path) -> Session {
     let inside = session
         .cwd
         .as_deref()
@@ -762,7 +792,7 @@ fn with_sandbox_cwd(mut session: Session, project: &Path) -> Session {
 /// The sandbox project a reconnect must run inside, if any. A session tagged by its launch token
 /// is pinned to that project; otherwise the reported cwd decides, so a folder outside every
 /// registered independent project keeps the old unwrapped reconnect and needs no registry entry.
-fn reconnect_project_in(data_dir: &Path, session: &Session) -> Result<Option<PathBuf>, String> {
+pub fn reconnect_project_in(data_dir: &Path, session: &Session) -> Result<Option<PathBuf>, String> {
     if let Some(project) = session.sandbox_project.as_deref() {
         return Ok(Some(PathBuf::from(project)));
     }
@@ -974,6 +1004,24 @@ mod tests {
     }
 
     #[test]
+    fn worker_reconnect_plans_require_supervision_and_keep_the_session() {
+        let mut worker = reconnecting_session(Some("/tmp"));
+        worker.role = Some("coder".into());
+        worker.parent_id = Some("parent".into());
+        let mut config = Config::default();
+        config.commands.claude = Some("/bin/sh".into());
+        for mode in [ReconnectMode::Background, ReconnectMode::Terminal] {
+            assert!(plan_for_team(&worker, mode, None, &config, false, None).is_err());
+            let plan = worker_reconnect_plan(&worker, mode, Some("queued"), &config).unwrap();
+            assert!(plan.args.windows(2).any(|args| args == ["--resume", "ext1"]));
+            assert_eq!(plan.cwd.as_deref(), Some(Path::new("/tmp")));
+            assert!(plan.env.iter().any(|(key,value)| key == crate::team::PARENT_ENV && value == "parent"));
+        }
+        worker.harness = Harness::Codex;
+        assert!(worker_reconnect_plan(&worker, ReconnectMode::Background, None, &config).is_err());
+    }
+
+    #[test]
     fn reconnect_wraps_a_session_in_a_registered_independent_project() {
         let root = std::env::temp_dir().join(format!("jgt-reconnect-project-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1158,6 +1206,7 @@ pub enum RunnerObservation {
     RegistrationUnconfirmed,
     WaitFailed,
     Waited(i32),
+    Descendants,
     Finished,
 }
 

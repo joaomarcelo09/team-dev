@@ -1179,6 +1179,157 @@ fn observe(event: RunnerObservation) -> Result<()> {
     Ok(())
 }
 
+fn enter_runner() -> Result<()> {
+    anyhow::ensure!(std::env::var_os(DISPATCH_ENV).is_some(), "worker requires the host supervisor");
+    if unsafe { libc::fcntl(0, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    observe(RunnerObservation::Entry)?;
+    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } < 0 {
+        let error = io::Error::last_os_error();
+        observe(RunnerObservation::StartFailed)?;
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+fn finish_runner() -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let pid = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+        if pid < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+            return observe(RunnerObservation::Finished);
+        }
+        if pid < 0 || Instant::now() >= deadline {
+            observe(RunnerObservation::Descendants)?;
+            bail!("worker descendant ownership unresolved");
+        }
+        if pid == 0 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+pub fn worker_terminal(socket: &Path) -> Result<()> {
+    use std::os::unix::net::UnixStream;
+    anyhow::ensure!(io::stdin().is_terminal(), "terminal required");
+    let mut stream = UnixStream::connect(socket)?;
+    io::copy(&mut stream, &mut io::sink())?;
+    Ok(())
+}
+
+fn attach_terminal(cmd: &mut Command, config: &Config, ticket: &Path) -> Result<std::os::unix::net::UnixStream> {
+    use std::os::unix::net::UnixListener;
+    let cwd = std::env::current_dir()?;
+    let args = jgt_core::launch::terminal_command(config, cwd.to_str().context("invalid worker folder")?)
+        .map_err(anyhow::Error::msg)?;
+    let socket = ticket.with_extension("sock");
+    let listener = UnixListener::bind(&socket)?;
+    let connection = (|| -> Result<_> {
+        listener.set_nonblocking(true)?;
+        let mut terminal = Command::new(&args[0]);
+        terminal.args(&args[1..]).arg(std::env::current_exe()?).arg("worker-terminal").arg(&socket)
+            .env_remove(DISPATCH_ENV).env_remove("JGT_WORKER_REPORT").env_remove(jgt_core::sandbox_token::WORKER_ENV)
+            .stdin(Stdio::null());
+        let mut child = terminal.spawn()?;
+        std::thread::spawn(move || { let _ = child.wait(); });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => return Ok(stream),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    std::thread::sleep(Duration::from_millis(25)),
+                Err(e) => return Err(e.into()),
+            }
+        }
+    })();
+    let _ = std::fs::remove_file(socket);
+    let stream = connection?;
+    let peer = stream.try_clone()?;
+    peer.set_nonblocking(true)?;
+    let pid = tokio::net::UnixStream::from_std(peer)?.peer_cred()?.pid().context("unknown terminal")?;
+    anyhow::ensure!(std::fs::read_link(format!("/proc/{pid}/exe"))? == std::env::current_exe()?, "unknown terminal program");
+    let tty_path = std::fs::read_link(format!("/proc/{pid}/fd/0"))?;
+    let line = tty_path.to_str().context("invalid terminal")?;
+    let number = line.trim().strip_prefix("/dev/pts/").context("invalid terminal")?.parse::<u32>()?;
+    let tty = std::fs::OpenOptions::new().read(true).write(true).open(format!("/dev/pts/{number}"))?;
+    anyhow::ensure!(tty.is_terminal(), "invalid terminal");
+    cmd.stdin(tty.try_clone()?).stdout(tty.try_clone()?).stderr(tty);
+    Ok(stream)
+}
+
+fn reconnect_child(ticket: &Path) -> Result<(std::process::Child, Option<std::os::unix::net::UnixStream>)> {
+    use jgt_core::{api::{ReconnectRequest, ReconnectTicket}, sandbox_token};
+    let generation = std::env::var(DISPATCH_ENV)?;
+    anyhow::ensure!(generation.bytes().all(|b| b.is_ascii_alphanumeric()), "invalid dispatch");
+    anyhow::ensure!(ticket == paths::data_dir().join("briefs").join(format!("{generation}.json")), "invalid ticket");
+    let bytes = std::fs::read(ticket)?;
+    std::fs::remove_file(ticket)?;
+    let (ticket_data, req): (ReconnectTicket, ReconnectRequest) = serde_json::from_slice(&bytes)?;
+    let worker = ticket_data.session;
+    let config = Config::load();
+    observe(RunnerObservation::Binding)?;
+    let cwd = std::env::current_dir()?;
+    anyhow::ensure!(worker.cwd.as_deref() == cwd.to_str(), "worker folder changed");
+    let mut plan = jgt_core::launch::worker_reconnect_plan(&worker, req.mode, ticket_data.prompt.as_deref(), &config)
+        .map_err(anyhow::Error::msg)?;
+    observe(RunnerObservation::Wrapping)?;
+    let mut cmd = if let Some(project) = forced_project() {
+        anyhow::ensure!(cwd.starts_with(&project), "worker project changed");
+        let grant = std::env::var(sandbox_token::WORKER_ENV)?;
+        let credential = sandbox_token::worker_credential(&paths::data_dir(), &grant, worker.harness)
+            .map_err(anyhow::Error::msg)?;
+        plan.env.push((sandbox_token::ENV.into(), credential));
+        plan.env.push((team::SESSION_ENV.into(), worker.external_id));
+        let wrapped = sandbox::wrap_plan_tagged(&plan, &config, &project).map_err(anyhow::Error::msg)?;
+        let mut cmd = Command::new(wrapped.program);
+        cmd.args(wrapped.args);
+        cmd
+    } else {
+        anyhow::ensure!(worker.sandbox_project.is_none() && !sandbox::try_is_independent(&cwd)?, "worker project changed");
+        let mut cmd = Command::new(plan.program);
+        cmd.args(plan.args).envs(plan.env);
+        for key in plan.env_remove { cmd.env_remove(key); }
+        if let Some(extra) = plan.path_prepend {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            cmd.env("PATH", std::env::join_paths(std::iter::once(extra).chain(std::env::split_paths(&path)))?);
+        }
+        cmd
+    };
+    cmd.stdin(Stdio::null()).env_remove(DISPATCH_ENV).env_remove("JGT_WORKER_REPORT").env_remove(sandbox_token::WORKER_ENV);
+    let terminal = if req.mode == jgt_core::ReconnectMode::Terminal {
+        Some(attach_terminal(&mut cmd, &config, ticket)?)
+    } else { None };
+    observe(RunnerObservation::Starting)?;
+    Ok((cmd.spawn()?, terminal))
+}
+
+pub fn reconnect(ticket: &Path) -> Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    enter_runner()?;
+    let (mut child, terminal) = match reconnect_child(ticket) {
+        Ok(child) => child,
+        Err(error) => {
+            observe(RunnerObservation::StartFailed)?;
+            return Err(error);
+        }
+    };
+    if let Err(error) = observe(RunnerObservation::Spawned(child.id())) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    match child.wait() {
+        Ok(status) => observe(RunnerObservation::Waited(status.into_raw()))?,
+        Err(error) => {
+            observe(RunnerObservation::WaitFailed)?;
+            return Err(error.into());
+        }
+    }
+    drop(terminal);
+    finish_runner()
+}
+
 fn start_worker(config: &Config, args: &WorkerRunArgs, title: &str, report_token: &mut Option<String>) -> Result<Started> {
     let (settings, notes) = worker_settings(
         config,
@@ -1377,11 +1528,7 @@ async fn wait_for_worker(
 /// `jg-team-dev worker-run` (detached): runs the worker and relays its result.
 pub async fn run(args: WorkerRunArgs) -> Result<()> {
     use std::os::unix::process::ExitStatusExt;
-    anyhow::ensure!(std::env::var_os(DISPATCH_ENV).is_some(), "worker-run requires the host supervisor");
-    if unsafe { libc::fcntl(0, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    observe(RunnerObservation::Entry)?;
+    enter_runner()?;
     let config = Config::load();
     let client = HubClient::default();
     let mut report_token = std::env::var("JGT_WORKER_REPORT").ok().or_else(|| std::env::var(jgt_core::sandbox_token::WORKER_ENV).ok());
@@ -1715,7 +1862,7 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
     {
         let _ = runs::archive(&client, w).await;
     }
-    observe(RunnerObservation::Finished)
+    finish_runner()
 }
 
 /// `jg-team-dev workers`: the workers of the Coordinator running this command.

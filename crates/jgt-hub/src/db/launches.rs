@@ -57,6 +57,24 @@ WHEN NEW.status = 'review' AND OLD.status != 'review'
 BEGIN UPDATE sandbox_launches SET retired = 1 WHERE task_id = NEW.id; END;
 ";
 
+fn retired_process(pid: i64, start: i64) -> bool {
+    jgt_core::procs::has_exited(pid, Some(start)).ok() == Some(true)
+        && jgt_core::procs::start_time(pid).is_none()
+}
+
+fn execution_released(row: &rusqlite::Row<'_>) -> rusqlite::Result<bool> {
+    if !row.get::<_, bool>(6)? { return Ok(false); }
+    let runner: Option<i64> = row.get(2)?;
+    let start: Option<i64> = row.get(3)?;
+    let Some((pid, start)) = runner.zip(start) else { return Ok(false); };
+    if !retired_process(pid, start) { return Ok(false); }
+    if let Some(child) = row.get::<_, Option<i64>>(4)? {
+        let child_start: Option<i64> = row.get(5)?;
+        if !child_start.is_some_and(|time| retired_process(child, time)) { return Ok(false); }
+    }
+    Ok(jgt_core::procs::group_has_live_members(pid).ok() == Some(false))
+}
+
 impl Board<'_> {
     pub fn reserve_conversation_executor(&self, launch: &Launch, parent: &Launch, session: &Session, conversation: &str, turn: i64) -> HubResult<()> {
         let denied = || HubError::Forbidden("executor does not belong to the active coordinator turn".into());
@@ -255,22 +273,103 @@ impl Board<'_> {
         Ok(())
     }
 
+    pub(crate) fn disconnected_worker(&self, id: &str, parent: &str, role: &str, external: &str) -> HubResult<Session> {
+        let session = self.c.query_row(&format!("SELECT {SESSION_COLUMNS} FROM sessions s
+            WHERE s.id=?1 AND s.parent_id=?2 AND s.role=?3 AND s.external_id=?4 AND s.status='disconnected'"),
+            params![id,parent,role,external], session_from_row).optional()?
+            .ok_or_else(|| HubError::Conflict("worker changed before reconnect".into()))?;
+        Ok(session)
+    }
+
+    pub(crate) fn check_worker_capacity(
+        &self, parent: &str, role: &str, worker: &str, exclude: Option<&str>,
+    ) -> HubResult<()> {
+        let mut active = std::collections::HashSet::new();
+        let mut coder = false;
+        let mut sessions = self.c.prepare(&format!("SELECT {SESSION_COLUMNS} FROM sessions s
+            WHERE parent_id=?1 AND archived=0 AND status IN ('idle','active','listening')"))?;
+        for row in sessions.query_map([parent], session_from_row)? {
+            let session = row?;
+            if session.is_worker() && session.pid.is_none_or(|pid| jgt_core::procs::is_alive(pid, session.pid_start)) {
+                coder |= session.role.as_deref() == Some("coder");
+                active.insert(session.external_id);
+            }
+        }
+        let mut dispatches = self.c.prepare(
+            "SELECT worker,role,runner_pid,runner_start,harness_pid,harness_start,
+                exited IS NOT NULL AND runner_status IS NOT NULL AND failure IS NOT 'supervision_interrupted'
+                AND ((phase='start_failed' AND harness_pid IS NULL AND registered IS NULL)
+                    OR (phase='finished' AND runner_status=0 AND failure IS NULL AND harness_status IS NOT NULL AND harness_pid IS NOT NULL AND harness_start IS NOT NULL))
+             FROM worker_dispatches d WHERE failed IS NULL AND generation IS NOT ?3
+             AND (worker=?1 OR coordinator=?2 OR project=(SELECT cwd FROM sessions WHERE id=?2))
+             AND (worker=?1 OR NOT EXISTS(
+                SELECT 1 FROM worker_dispatches newer WHERE newer.worker=d.worker AND newer.failed IS NULL
+                AND newer.generation IS NOT ?3 AND newer.rowid>d.rowid))")?;
+        let mut rows = dispatches.query(params![worker, parent, exclude])?;
+        while let Some(row) = rows.next()? {
+            if execution_released(row)? { continue; }
+            let external: String = row.get(0)?;
+            coder |= row.get::<_, String>(1)? == "coder";
+            active.insert(external);
+        }
+        if active.contains(worker) || (role == "coder" && coder)
+            || active.len() >= usize::from(jgt_core::config::WIP_LIMIT_RANGE.1)
+        {
+            return Err(HubError::Conflict("worker limit reached or previous ownership unresolved".into()));
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_resume(
         &self, project: &std::path::Path, role: &str, external: &str, worker_id: &str,
-        record: &jgt_core::coder_resume::CoderResume,
+        record: &jgt_core::coder_resume::CoderResume, generation: Option<&str>,
     ) -> HubResult<()> {
         let denied = || HubError::Conflict("coder continuation is no longer available".into());
         let lookup = |id: &str| self.c.query_row(&format!("SELECT {SESSION_COLUMNS} FROM sessions s WHERE s.id=?1"), [id], session_from_row).optional();
         let worker = lookup(worker_id)?.ok_or_else(denied)?;
         let parent = lookup(&record.coordinator)?.ok_or_else(denied)?;
-        let task = match &record.task {
+        if worker.pid.is_some_and(|pid| jgt_core::procs::is_alive(pid, worker.pid_start)) {
+            return Err(denied());
+        }
+        let mut task = match &record.task {
             Some(id) => Some(self.task(id)?.ok_or_else(denied)?),
             None => None,
         };
-        let history = match task.as_ref() {
+        let mut history = match task.as_ref() {
             Some(task) if record.needs_task_history() => self.events(&task.id)?,
             _ => Vec::new(),
         };
+        if let (Some(id), Some(task)) = (generation, task.as_mut()) {
+            history.retain(|e| e.meta["generation"].as_str() != Some(id));
+            if task.current_worker.as_deref() == Some(external) {
+                task.current_worker = self.c.query_row(
+                    super::OTHER_WORKER,
+                    params![task.id, id], |row| row.get(0))?;
+            }
+        }
+        let direct = worker.sandbox_project.is_none();
+        let wrong_owner = self.c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sandbox_launches WHERE external_id=?1 AND retired=0 AND ?2)
+             OR EXISTS(SELECT 1 FROM worker_dispatches d WHERE d.rowid=(
+                SELECT MAX(rowid) FROM worker_dispatches WHERE worker=?1 AND failed IS NULL AND generation IS NOT ?3)
+                AND (direct!=?2 OR project!=?4 OR coordinator!=?5 OR role!=?6 OR COALESCE(session,continuation) IS NOT ?7))",
+            params![external,direct,generation,project.to_str(),record.coordinator,role,worker_id],
+            |r| r.get::<_, bool>(0))?;
+        if wrong_owner || worker.sandbox_project.as_deref().is_some_and(|p| Some(p) != project.to_str()) {
+            return Err(denied());
+        }
+        if record.needs_task_history() {
+            let previous = self.c.query_row("SELECT generation FROM worker_dispatches
+                WHERE worker=?1 AND generation IS NOT ?2 AND failed IS NULL ORDER BY rowid DESC LIMIT 1",
+                params![external, generation], |row| row.get::<_, String>(0)).optional()?;
+            if let Some(previous) = previous {
+                let latest = history.iter().rev().find(|e| e.kind == jgt_core::TaskEventKind::WorkerStarted
+                    && e.meta["skill"].as_str() == Some(role));
+                if latest.and_then(|e| e.meta["generation"].as_str()) != Some(previous.as_str()) {
+                    return Err(denied());
+                }
+            }
+        }
         if !parent.status.is_connected() || !self.current_parent(Some(&parent.id), project.to_str())?
             || !record.matches(&parent, &worker, task.as_ref(), project, &record.worktree, &record.run, &history)
             || external != worker.external_id
@@ -284,10 +383,17 @@ impl Board<'_> {
     pub fn reserve_coder_resume(&self, launch: &Launch, worker_id: &str, record: &jgt_core::coder_resume::CoderResume) -> HubResult<String> {
         let denied = || HubError::Conflict("coder continuation is no longer available".into());
         self.validate_resume(&launch.project, launch.role.as_deref().ok_or_else(denied)?,
-            launch.external_id.as_deref().ok_or_else(denied)?, worker_id, record)?;
+            launch.external_id.as_deref().ok_or_else(denied)?, worker_id, record, None)?;
+        self.replace_worker_grant(launch, worker_id)
+    }
+
+    pub(crate) fn replace_worker_grant(&self, launch: &Launch, worker_id: &str) -> HubResult<String> {
+        let denied = || HubError::Conflict("worker grant unavailable".into());
         let old: String = self.c.query_row(
-            "SELECT id FROM sandbox_launches WHERE session_id=?1 AND retired=0 AND reported=0",
-            [worker_id], |row| row.get(0)).optional()?.ok_or_else(denied)?;
+            "SELECT id FROM sandbox_launches WHERE session_id=?1 AND retired=0 AND reported=0 AND external_id=?2
+             AND id=COALESCE((SELECT launch FROM worker_dispatches WHERE worker=?2 AND failed IS NULL
+                ORDER BY rowid DESC LIMIT 1),id)",
+            params![worker_id,launch.external_id], |row| row.get(0)).optional()?.ok_or_else(denied)?;
         self.c.execute("UPDATE sandbox_launches SET retired=1 WHERE id=?1", [&old])?;
         self.c.execute("INSERT INTO sandbox_launches(id,external_id,session_id,reported) VALUES(?1,?2,?3,1)",
             params![launch.id, launch.external_id, worker_id])?;
@@ -344,6 +450,7 @@ impl Board<'_> {
     pub fn launch_session(&self, launch: &str) -> rusqlite::Result<Option<Session>> {
         self.c.query_row(&format!("SELECT {SESSION_COLUMNS} FROM sessions s JOIN sandbox_launches l
             ON l.session_id=s.id WHERE l.id=?1 AND l.retired=0 AND s.status!='ended'
+            AND (l.reported=0 OR l.task_id IS NOT NULL)
             AND (l.task_id IS NULL OR EXISTS(SELECT 1 FROM tasks t WHERE t.id=l.task_id AND t.status='review'
                 AND t.archived=0 AND t.review_rounds+1=l.review_round
                 AND s.parent_id=(SELECT id FROM sessions WHERE cwd=t.workspace AND role='coordinator'
@@ -375,36 +482,42 @@ CREATE TABLE IF NOT EXISTS dispatch_phases (
 
 impl Board<'_> {
     pub(super) fn registration_dispatch(
-        &self, r: &Registration, launch: Option<&Launch>, peer: Option<i64>, previous: Option<&Session>,
+        &self, r: &Registration, launch: Option<&Launch>, owner: Option<&str>,
+        peer: Option<i64>, previous: Option<&Session>,
     ) -> HubResult<Option<String>> {
         let denied = || HubError::Forbidden("registration does not own this dispatch".into());
-        if let Some(launch) = launch {
-            let generation = self.c.query_row(
-                "SELECT generation FROM worker_dispatches WHERE launch=?1 AND worker=?2
-                 AND coordinator=?3 AND role=?4 AND direct=0 AND project=?5 AND failed IS NULL",
-                params![launch.id, r.external_id, r.parent_id, r.role, r.sandbox_project],
-                |row| row.get::<_, String>(0)).optional()?;
-            if generation.is_none() && self.c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM worker_dispatches WHERE launch=?1 OR (worker=?2 AND direct=1 AND failed IS NULL))",
-                params![launch.id, r.external_id], |row| row.get::<_, bool>(0))?
-            {
-                return Err(denied());
-            }
-            return Ok(generation);
-        }
         let dispatch = self.c.query_row(
             "SELECT generation, runner_pid, runner_start, COALESCE(session,continuation),
-             role=?2 AND coordinator=?3 AND cwd=?4 AND exited IS NULL AND phase IN ('starting','harness_spawned','registration_refused')
-             FROM worker_dispatches WHERE worker=?1 AND direct=1 AND failed IS NULL ORDER BY rowid DESC LIMIT 1",
-            params![r.external_id, r.role, r.parent_id, r.cwd],
+             role=?2 AND coordinator=?3 AND owner=?4 AND exited IS NULL AND failure IS NULL
+             AND phase IN ('starting','harness_spawned','registration_refused','registration_unconfirmed')
+             AND ((direct=1 AND ?5 IS NULL AND cwd=?6)
+                 OR (direct=0 AND launch=?5 AND project=?7 AND EXISTS(
+                     SELECT 1 FROM sandbox_launches l WHERE l.id=d.launch AND retired=0)))
+             AND EXISTS(SELECT 1 FROM worker_conversation_origins o WHERE o.launch_id=d.launch
+                 AND o.rowid=(SELECT MAX(rowid) FROM worker_conversation_origins WHERE worker_external_id=d.worker))
+             FROM worker_dispatches d WHERE worker=?1 AND failed IS NULL ORDER BY rowid DESC LIMIT 1",
+            params![r.external_id, r.role, r.parent_id, owner, launch.map(|l| &l.id), r.cwd, r.sandbox_project],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, Option<i64>>(2)?,
                 row.get::<_, Option<String>>(3)?, row.get::<_, Option<bool>>(4)?))).optional()?;
-        let Some((generation, pid, start, session, active)) = dispatch else { return Ok(None); };
-        let (Some(pid), Some(start), Some(peer)) = (pid, start, peer) else { return Err(denied()); };
-        if active != Some(true) || session.as_deref() != previous.map(|s| s.id.as_str())
-            || !std::iter::successors(Some(peer), |p| jgt_core::procs::parent_pid(*p)).take(128).any(|p| p == pid)
+        let Some((generation, pid, start, session, active)) = dispatch else {
+            if let Some(launch) = launch {
+                let worker_resume = launch.resume && r.role.is_some_and(|role| !role.is_empty() && role != jgt_core::COORDINATOR);
+                if worker_resume || self.c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM worker_dispatches WHERE launch=?1)", [&launch.id], |r| r.get::<_, bool>(0))?
+                {
+                    return Err(denied());
+                }
+            }
+            return Ok(None);
+        };
+        let (Some(pid), Some(start)) = (pid, start) else { return Err(denied()); };
+        if launch.is_some_and(|l| l.harness != Some(r.harness))
+            || active != Some(true) || session.as_deref() != previous.map(|s| s.id.as_str())
             || !jgt_core::procs::is_alive(pid, Some(start))
         {
+            return Err(denied());
+        }
+        if launch.is_none() && !std::iter::successors(peer, |p| jgt_core::procs::parent_pid(*p)).take(128).any(|p| p == pid) {
             return Err(denied());
         }
         Ok(Some(generation))

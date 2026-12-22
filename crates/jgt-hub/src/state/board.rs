@@ -768,11 +768,16 @@ impl Hub {
                 && req.worktree.is_none() && req.pipeline_status.is_none() && req.repository_prs.is_none()
                 && req.depends_on.is_none() && req.dependency_paused.is_none();
             if !allowed { return Err(HubError::Forbidden("only the active task Git worker may register its PR link".into())); }
-            let started = self.task_events(&task.id, None)?.into_iter().rev().find(|event|
-                matches!(event.kind, TaskEventKind::WorkerStarted | TaskEventKind::WorkerFinished)
-                    && event.meta["worker"].as_str() == Some(caller.external_id.as_str()));
-            if !started.is_some_and(|event| event.kind == TaskEventKind::WorkerStarted
-                && matches!(event.actor, Actor::Coordinator { session } if session == parent)) {
+            let events = self.task_events(&task.id, None)?;
+            let started = events.iter().rev().find(|event| event.kind == TaskEventKind::WorkerStarted
+                && event.meta["worker"].as_str() == Some(caller.external_id.as_str()));
+            if !started.is_some_and(|start| {
+                matches!(&start.actor, Actor::Coordinator { session } if session == parent)
+                    && !events.iter().any(|finish| finish.kind == TaskEventKind::WorkerFinished
+                        && finish.meta["worker"] == start.meta["worker"]
+                        && finish.meta["generation"] == start.meta["generation"]
+                        && (finish.id > start.id || !start.meta["generation"].is_null()))
+            }) {
                 return Err(HubError::Forbidden("Git worker launch does not match this task".into()));
             }
             true
@@ -2037,6 +2042,7 @@ impl Hub {
                 || finish.actor != (Actor::Worker { session: worker.id.clone() })
                 || !latest_review.zip(start).is_some_and(|(event, start)| {
                     event.id < start.id && start.id < finish.id && start.actor == *actor
+                        && start.meta["generation"] == finish.meta["generation"]
                         && event.meta["worker"] == review.worker && event.meta["round"] == review.round
                 })
             {

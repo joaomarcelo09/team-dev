@@ -656,7 +656,7 @@ impl Hub {
         };
         let pid_start = req.pid.and_then(procs::start_time);
         let (session, previous) = self.db.upsert_from_peer(
-            peer,
+            Some(&self.supervision), peer,
             &Registration {
                 harness: req.harness,
                 external_id: &req.external_id,
@@ -1823,8 +1823,6 @@ impl Hub {
 
     // ── reconnect ───────────────────────────────────────────────────────────
 
-    /// Prepares a reconnect: the client starts the agent with the returned prompt, and the
-    /// agent's hooks/plugin take the queued messages once it is really running.
     pub fn prepare_reconnect(
         &self,
         id: &str,

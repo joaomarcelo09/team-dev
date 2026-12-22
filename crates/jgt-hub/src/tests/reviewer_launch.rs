@@ -29,11 +29,34 @@ impl Fixture {
         let runner = self.data.join("test-worker-runner");
         // The trusted runner receives the one-time handoff. Its hashed storage filename
         // cannot be used as the credential.
-        fs::write(&runner, concat!(
-            "#!/bin/sh\nset -eu\numask 077\n",
-            "printf '%s' \"$JGT_WORKER_LAUNCH\" > \"$JGT_DATA_DIR/worker-handoff.tmp\"\n",
-            "mv \"$JGT_DATA_DIR/worker-handoff.tmp\" \"$JGT_DATA_DIR/worker-handoff\"\n",
-        )).unwrap();
+        fs::write(&runner, r#"#!/bin/sh
+set -eu
+umask 077
+observe() {
+    printf '%s\n' "$1" >&0
+    test "$(dd bs=1 count=1 2>/dev/null | wc -c)" -eq 1
+}
+observe '"entry"'
+observe '"binding"'
+observe '"wrapping"'
+while test -f "$JGT_DATA_DIR/pause"; do sleep 0.01; done
+observe '"starting"'
+(
+    for i in $(seq 1 1000); do
+        test -d "$JGT_DATA_DIR" || exit 0
+        test ! -e "$JGT_DATA_DIR/finish" || exit 0
+        sleep 0.01
+    done
+    exit 1
+) </dev/null &
+child=$!
+observe "{\"spawned\":$child}"
+printf '%s' "${JGT_WORKER_LAUNCH:-direct}" > "$JGT_DATA_DIR/worker-handoff.tmp"
+mv "$JGT_DATA_DIR/worker-handoff.tmp" "$JGT_DATA_DIR/worker-handoff"
+wait "$child"
+observe '{"waited":0}'
+observe '"finished"'
+"#).unwrap();
         fs::set_permissions(&runner, fs::Permissions::from_mode(0o700)).unwrap();
 
         Hub::with_data_dir_and_cli(
@@ -46,6 +69,24 @@ impl Fixture {
 
     // Stand in for the host worker runner in this isolated fixture. No value is returned
     // to the coordinator, written into the project, or included in assertion output.
+    fn finish(&self, hub: &Hub) {
+        let path = self.data.join("finish");
+        fs::write(&path, "").unwrap();
+        self.wait_for(hub, "exited IS NOT NULL");
+        fs::remove_file(path).unwrap();
+    }
+
+    fn wait_for(&self, hub: &Hub, condition: &str) {
+        for _ in 0..500 {
+            let found = hub.db.board::<_, rusqlite::Error>(|b| b.c.query_row(
+                &format!("SELECT {condition} FROM worker_dispatches ORDER BY rowid DESC LIMIT 1"),
+                [], |r| r.get::<_, bool>(0))).unwrap();
+            if found { return; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("runner did not reach {condition}");
+    }
+
     fn handoff(&self, external: &str, resume: bool) -> String {
         let path = self.data.join("worker-handoff");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -368,6 +409,25 @@ fn sandbox_coder_continuation_reuses_identity_and_rejects_duplicate_launches() {
             meta: serde_json::json!({"worker": worker.external_id, "skill": "coder", "ok": ok}),
         }).unwrap();
     };
+    let tracked = |kind, generation: &str| {
+        let actor = if kind == TaskEventKind::WorkerStarted { &parent } else { &worker };
+        hub.add_task_event(&task.id, None, &TaskEventRequest {
+            actor: as_session_for_test(actor), kind, body: String::new(),
+            meta: serde_json::json!({"worker": worker.external_id, "skill": "coder",
+                "ok": true, "run": "check", "generation": generation}),
+        }).unwrap();
+        hub.task(&task.id, None).unwrap().current_worker
+    };
+    tracked(TaskEventKind::WorkerStarted, "prior");
+    tracked(TaskEventKind::WorkerStarted, "current");
+    assert_eq!(tracked(TaskEventKind::WorkerFinished, "prior"), Some(worker.external_id.clone()));
+    finished(true);
+    assert!(hub.worker_start_plan(&request).is_err());
+    assert_eq!(tracked(TaskEventKind::WorkerFinished, "current"), None);
+    assert!(hub.worker_start_plan(&request).is_ok());
+    tracked(TaskEventKind::WorkerFinished, "late");
+    assert_eq!(tracked(TaskEventKind::WorkerStarted, "late"), None);
+    assert!(hub.worker_start_plan(&request).is_err());
     started(&worker.external_id, "other-run");
     finished(true);
     assert!(hub.worker_start_plan(&request).is_err(), "completed turn belongs to a different run");
@@ -400,20 +460,42 @@ fn sandbox_coder_continuation_reuses_identity_and_rejects_duplicate_launches() {
 
 #[test]
 fn sandbox_git_coder_continuation_reuses_identity_and_rejects_duplicate_launches() {
+    git_continuation(false, None);
+}
+
+#[test]
+fn continuations_recheck_run_stage_and_record_before_execution() {
+    for direct in [true, false] {
+        for change in ["stage", "run", "record"] {
+            git_continuation(direct, Some(change));
+        }
+    }
+}
+
+fn git_continuation(direct: bool, change: Option<&str>) {
     let fixture = Fixture::new();
+    if direct {
+        Config::default().team.set_team_type_in(&fixture.data, &fixture.project, TeamType::Default).unwrap();
+    }
     let hub = fixture.open();
     let project = fixture.project.canonicalize().unwrap();
     let worktree = project.join(".team/worktrees/jgt-1");
     fs::create_dir_all(&worktree).unwrap();
-    let token = coordinator_token(&fixture.data, &project);
+    let token = if direct {
+        sandbox_token::issue_host_coordinator(&fixture.data, &project, None, Harness::ClaudeCode).unwrap()
+    } else { coordinator_token(&fixture.data, &project) };
     let parent = hub.register(&register_req("resume-parent", &project, Some("coordinator"), Some(token.clone()))).unwrap();
     let task = hub.create_task(&CreateTaskRequest { actor: ActorRequest::User, workspace: project.to_string_lossy().into_owned(),
         title: "fixture".into(), description: String::new(), priority: None, status: None, parent_id: None, depends_on: Vec::new() }).unwrap();
     hub.db.board::<_, rusqlite::Error>(|b| b.c.execute("UPDATE tasks SET status='to_merge', run_id='check' WHERE id=?1", [&task.id])).unwrap();
     let (grant, launch) = sandbox_token::issue_launch(&fixture.data, &project, Some("git-coder"), Some(&parent.id), Some("resume-worker"), false).unwrap();
-    hub.db.board(|b| b.reserve_worker(&launch, None, None)).unwrap();
-    let credential = sandbox_token::worker_credential(&fixture.data, &grant, Harness::Codex).unwrap();
-    let mut registration = register_req("resume-worker", &worktree, Some("git-coder"), Some(credential));
+    let credential = if direct {
+        None
+    } else {
+        hub.db.board(|b| b.reserve_worker(&launch, None, None)).unwrap();
+        Some(sandbox_token::worker_credential(&fixture.data, &grant, Harness::Codex).unwrap())
+    };
+    let mut registration = register_req("resume-worker", &worktree, Some("git-coder"), credential);
     registration.parent = Some(parent.id.clone()); registration.harness = Harness::Codex;
     let worker = hub.register(&registration).unwrap();
     hub.end(&worker.id, &EndRequest { reason: "finished".into(), gone: false }).unwrap();
@@ -425,6 +507,33 @@ fn sandbox_git_coder_continuation_reuses_identity_and_rejects_duplicate_launches
         skill:"git-coder".into(), task:"fixture".into(), brief_file:".team/runs/check/brief".into(),
         cwd:".team/worktrees/jgt-1".into(), run_dir:".team/runs/check".into(), worktree:Some("jgt-1".into()),
         task_id:Some(task.id.clone()), review_round:None, model:None, effort:None };
+    if let Some(change) = change {
+        let pause = fixture.data.join("pause");
+        fs::write(&pause, "").unwrap();
+        if direct {
+            let origin = sandbox_token::launch(&fixture.data, &request.token).unwrap();
+            let start = HostWorkerStart { request, brief: "fixture".into() };
+            hub.start_host_worker(&start, &parent, &origin).unwrap();
+        } else {
+            hub.start_worker(&request).unwrap();
+        }
+        fixture.wait_for(&hub, "phase='wrapping'");
+        match change {
+            "stage" => set_status(&hub, &task.id, "working"),
+            "run" => {
+                hub.db.board::<_, rusqlite::Error>(|b| b.c.execute(
+                    "UPDATE tasks SET run_id='other' WHERE id=?1", [&task.id])).unwrap();
+            }
+            _ => {
+                let changed = jgt_core::coder_resume::CoderResume { thread: "replacement".into(), ..record };
+                jgt_core::coder_resume::save(&fixture.data, &changed).unwrap();
+            }
+        }
+        fs::remove_file(pause).unwrap();
+        fixture.wait_for(&hub, "exited IS NOT NULL AND harness_pid IS NULL AND failure='supervision_interrupted'");
+        assert!(!fixture.data.join("worker-handoff").exists());
+        return;
+    }
     let plan = hub.worker_start_plan(&request).unwrap();
     assert!(plan.plan.args.windows(2).any(|args| args == ["--resume-thread", "original-thread"]));
     let wrong = WorkerStartRequest { cwd:".".into(), ..request.clone() };
@@ -460,9 +569,12 @@ fn completed_git_handoff_resumes_only_the_latest_worker_while_awaiting_merge() {
     registration.harness = Harness::Codex;
     let worker = hub.register(&registration).unwrap();
     let log = |kind, actor, external: &str| {
+        let generation = hub.db.board::<_, rusqlite::Error>(|b| b.c.query_row(
+            "SELECT MAX(generation) FROM worker_dispatches WHERE worker=?1", [external],
+            |r| r.get::<_, Option<String>>(0))).unwrap();
         hub.add_task_event(&task.id, None, &TaskEventRequest {
             actor: ActorRequest::Session { session: actor }, kind, body: String::new(),
-            meta: serde_json::json!({"worker": external, "skill": "git-coder", "ok": true}),
+            meta: serde_json::json!({"worker": external, "skill": "git-coder", "ok": true, "generation": generation}),
         }).unwrap();
     };
     hub.end(&worker.id, &EndRequest { reason: "finished".into(), gone: false }).unwrap();
@@ -496,6 +608,7 @@ fn completed_git_handoff_resumes_only_the_latest_worker_while_awaiting_merge() {
         let unused = fixture.handoff("handoff-worker", true);
         registration.token = Some(sandbox_token::worker_credential(&fixture.data, &unused, Harness::Codex).unwrap());
         assert_eq!(hub.register(&registration).unwrap().id, worker.id);
+        fixture.finish(&hub);
         hub.end(&worker.id, &EndRequest { reason: "finished".into(), gone: false }).unwrap();
     }
     set_status(&hub, &task.id, "done");
@@ -551,6 +664,7 @@ fn spec_builder_resumes_repeatedly_in_its_planning_run_without_a_task() {
     };
     hub.start_worker(&request).unwrap();
     let worker = register(false);
+    hub.end(&worker.id, &EndRequest { reason: "finished".into(), gone: false }).unwrap();
     request.resume_worker = Some(worker.id.clone());
     let mut record = jgt_core::coder_resume::CoderResume {
         worker: worker.external_id.clone(), role: "spec-builder".into(), coordinator: parent.id.clone(),
@@ -558,7 +672,9 @@ fn spec_builder_resumes_repeatedly_in_its_planning_run_without_a_task() {
         round: 0, thread: "original-thread".into(), model: "model".into(), effort: "low".into(), resumable: true,
     };
     jgt_core::coder_resume::save(&fixture.data, &record).unwrap();
+    assert!(hub.start_worker(&request).is_err(), "a disconnected session still has a live runner");
     for _ in 0..2 {
+        fixture.finish(&hub);
         hub.end(&worker.id, &EndRequest { reason: "finished".into(), gone: false }).unwrap();
         let task_bound = WorkerStartRequest { task_id: Some("unexpected-task".into()), ..request.clone() };
         assert!(hub.worker_start_plan(&task_bound).is_err());
@@ -569,6 +685,10 @@ fn spec_builder_resumes_repeatedly_in_its_planning_run_without_a_task() {
         assert_eq!(register(true).id, worker.id);
     }
     hub.end(&worker.id, &EndRequest { reason: "finished".into(), gone: false }).unwrap();
+    fixture.finish(&hub);
+    hub.db.board::<_, rusqlite::Error>(|b| b.c.execute(
+        "UPDATE worker_dispatches SET harness_status=NULL WHERE rowid=(SELECT MAX(rowid) FROM worker_dispatches)", [])).unwrap();
+    assert!(hub.start_worker(&request).is_err(), "runner exit alone cannot release the worker");
     record.resumable = false;
     jgt_core::coder_resume::save(&fixture.data, &record).unwrap();
     assert!(hub.worker_start_plan(&request).is_err(), "context limit retires the thread");
@@ -1000,6 +1120,12 @@ observe '"finished"'
         &fixture.data, &parent, &session.external_id).unwrap();
     hub.db.board(|b| b.reserve_conversation_executor(&executor, &parent, &session, &terminal.id, turn.id)).unwrap();
     let client = requester(&socket, &executor_token);
+    let legacy = format!("/v1/sessions/{}/conversations/{}/turns/{}/workers", session.id, terminal.id, turn.id);
+    let arbitrary = SendRequest { text: "untracked".into() };
+    assert!(client.post::<_, SendRequest>(&legacy, &arbitrary).await.is_err());
+    let (_, reporter) = sandbox_token::issue_launch(&fixture.data, &fixture.project, Some("reporter"),
+        Some(&session.id), Some("untracked"), false).unwrap();
+    assert!(!hub.valid_reporter(&reporter, registration.pid));
     let request = host_request(&executor_token, &session, "tracked");
     let start = "/v1/workers/host-start";
     assert!(supervisor.post::<_, WorkerStartResponse>(start, &request).await.is_err());
@@ -1011,6 +1137,12 @@ observe '"finished"'
     assert_eq!(active.reservation, "reporter");
     assert!(active.runner_start.is_some());
     assert!(active.harness_start.is_some());
+    let mut tracked = reporter.clone();
+    tracked.external_id = Some("tracked".into());
+    tracked.id = hub.db.board::<_, rusqlite::Error>(|b| b.c.query_row(
+        "SELECT launch FROM worker_dispatches WHERE generation=?1", [&answer.generation], |row| row.get(0))).unwrap();
+    assert!(hub.valid_reporter(&tracked, active.runner_pid));
+    assert!(!hub.valid_reporter(&tracked, active.harness_pid));
     assert!(client.post::<_, WorkerStartResponse>(start, &request).await.is_err());
     let mut worker = register_req("tracked", &fixture.project, Some("spec-builder"), None);
     worker.parent = Some(session.id.clone());
@@ -1020,6 +1152,7 @@ observe '"finished"'
     let registered = hub.register_from_peer(&worker, active.runner_pid).unwrap();
     fs::write(fixture.data.join("finish"), "").unwrap();
     let result = wait_dispatch(&client, "tracked", "finished").await;
+    assert!(!hub.valid_reporter(&tracked, active.runner_pid));
     assert_eq!(result.runner_status, Some(0));
     assert_eq!(result.harness_status, Some(0));
     assert!(matches!(result.disposition, DispatchDisposition::Completed));
@@ -1108,6 +1241,7 @@ async fn sandbox_runner_failures_are_observed_without_worker_api_reports() {
         request.brief_file = ".team/runs/check/brief".into();
         fs::write(&runner, format!(r#"#!/bin/sh
 set -eu
+printf '%s' "$JGT_WORKER_LAUNCH" > "$JGT_DATA_DIR/worker-handoff"
 for step in {steps} start_failed; do
     printf '"%s"\n' "$step" >&0
     dd bs=1 count=1 2>/dev/null >/dev/null
@@ -1119,10 +1253,95 @@ exit 11
         assert_eq!(failed.failure.as_deref(), Some(expected));
         assert_eq!(failed.runner_status, Some(11 << 8));
         assert_eq!(failed.reservation, "reserved");
+        let credential = fixture.register_credential(worker);
+        let mut late = register_req(worker, &fixture.project, Some("reviewer"), Some(credential));
+        late.parent = Some(parent.id.clone());
+        assert!(hub.register(&late).is_err());
+        assert!(hub.db.session_by_external(Harness::ClaudeCode, worker).unwrap().is_none());
         assert_eq!(failed.task.as_ref(), Some(&task.id));
         assert!(failed.registered.is_none() && failed.harness_pid.is_none());
         assert!(matches!(failed.disposition, DispatchDisposition::PreStartFailure));
         assert!(client.post::<_, WorkerStartResponse>("/v1/workers/start", &request).await.is_err());
     }
     server.abort();
+}
+
+#[test]
+fn concurrent_coder_reservations_and_late_registration_are_refused() {
+    let fixture = Fixture::new();
+    let hub = fixture.open();
+    let token = coordinator_token(&fixture.data, &fixture.project);
+    let parent = hub.register(&register_req("parent", &fixture.project, Some("coordinator"), Some(token.clone()))).unwrap();
+    let task = fixture.task(&hub);
+    set_status(&hub, &task.id, "working");
+    let mut first = host_request(&token, &parent, "first").request;
+    first.skill = "coder".into();
+    first.brief_file = ".team/runs/check/brief".into();
+    first.task_id = Some(task.id);
+    let second = WorkerStartRequest { session_id: "second".into(), ..first.clone() };
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| hub.start_worker(&first));
+        let b = scope.spawn(|| hub.start_worker(&second));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_ne!(a.is_ok(), b.is_ok());
+    let worker = if a.is_ok() { "first" } else { "second" };
+    let credential = fixture.register_credential(worker);
+    let mut registration = register_req(worker, &fixture.project, Some("coder"), Some(credential));
+    registration.parent = Some(parent.id);
+    let restarted = Hub::with_data_dir(Db::open(&fixture.data.join("hub.db")).unwrap(), Config::default(), fixture.data.clone());
+    assert!(restarted.register(&registration).is_err());
+    fixture.finish(&hub);
+    assert!(hub.register(&registration).is_err());
+    assert!(hub.db.session_by_external(Harness::ClaudeCode, worker).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn worker_reconnect_reserves_and_rebinds_both_routes() {
+    for direct in [false, true] {
+        let fixture = Fixture::new();
+        if direct {
+            Config::default().team.set_team_type_in(&fixture.data, &fixture.project, TeamType::Default).unwrap();
+        }
+        let hub = fixture.open();
+        let parent_token = if direct { None } else { Some(coordinator_token(&fixture.data, &fixture.project)) };
+        let parent = hub.register(&register_req("parent", &fixture.project, Some("coordinator"), parent_token)).unwrap();
+        let token = if direct {
+            None
+        } else {
+            let (grant, launch) = sandbox_token::issue_launch(&fixture.data, &fixture.project, Some("coder"),
+                Some(&parent.id), Some("reconnect-worker"), false).unwrap();
+            hub.db.board(|b| b.reserve_worker(&launch, None, None)).unwrap();
+            Some(sandbox_token::worker_credential(&fixture.data, &grant, Harness::ClaudeCode).unwrap())
+        };
+        let mut registration = register_req("reconnect-worker", &fixture.project, Some("coder"), token);
+        registration.parent = Some(parent.id.clone());
+        let worker = hub.register(&registration).unwrap();
+        if !direct {
+            hub.end(&worker.id, &EndRequest { reason: "finished".into(), gone: false }).unwrap();
+            let (grant, _) = sandbox_token::issue_launch(&fixture.data, &fixture.project, Some("coder"),
+                Some(&parent.id), Some("reconnect-worker"), true).unwrap();
+            let mut untracked = registration.clone();
+            untracked.token = Some(sandbox_token::worker_credential(&fixture.data, &grant, Harness::ClaudeCode).unwrap());
+            assert!(hub.register(&untracked).is_err());
+        }
+        let socket = fixture.data.join("reconnect.sock");
+        let server = serve_hub(routes::router(hub.clone()), &socket).await;
+        let client = HubClient::new(socket);
+        for _ in 0..2 {
+            let disconnected = hub.end(&worker.id, &EndRequest { reason: "finished".into(), gone: false }).unwrap();
+            jgt_core::launch::reconnect(&client, &disconnected, ReconnectMode::Background).await.unwrap();
+            fixture.wait_for(&hub, "phase='harness_spawned'");
+            let pid = hub.db.board::<_, rusqlite::Error>(|b| b.c.query_row(
+                "SELECT runner_pid FROM worker_dispatches WHERE continuation=?1 AND direct=?2 AND exited IS NULL",
+                rusqlite::params![worker.id,direct], |r| r.get::<_, i64>(0))).unwrap();
+            if !direct {
+                let grant = fixture.handoff("reconnect-worker", true);
+                registration.token = Some(sandbox_token::worker_credential(&fixture.data, &grant, Harness::ClaudeCode).unwrap());
+            }
+            assert_eq!(hub.register_from_peer(&registration, Some(pid)).unwrap().id, worker.id);
+            fixture.finish(&hub);
+        }
+        server.abort();
+    }
 }

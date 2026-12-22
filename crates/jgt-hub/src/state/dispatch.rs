@@ -28,16 +28,17 @@ fn authority(board: &Board<'_>, launch: &Launch, parent: &str) -> HubResult<Opti
 }
 
 impl Hub {
-    pub(crate) fn valid_reporter(&self, launch: &Launch) -> bool {
+    pub(crate) fn valid_reporter(&self, launch: &Launch, peer: Option<i64>) -> bool {
         self.db.board::<_, rusqlite::Error>(|b| {
             let record = b.c.query_row(
                 "SELECT runner_pid,runner_start,owner=?2 AND direct=1 AND failed IS NULL AND exited IS NULL
-                 FROM worker_dispatches WHERE launch=?1", params![launch.id, self.supervision],
+                 FROM worker_dispatches WHERE launch=?1 AND worker=?3 AND coordinator=?4 AND project=?5
+                 AND failure IS NOT 'supervision_interrupted'", params![launch.id, self.supervision,
+                    launch.external_id, launch.parent, launch.project.to_str()],
                 |r| Ok((r.get::<_, Option<i64>>(0)?,r.get::<_, Option<i64>>(1)?,r.get::<_, bool>(2)?))).optional()?;
             Ok(match record {
-                Some((Some(pid), Some(start), true)) => procs::is_alive(pid, Some(start)),
-                Some(_) => false,
-                None => true,
+                Some((Some(pid), Some(start), true)) => peer == Some(pid) && procs::is_alive(pid, Some(start)),
+                _ => false,
             })
         }).unwrap_or(false)
     }
@@ -55,6 +56,117 @@ impl Hub {
         }
         let prepared = self.prepare_worker(req, parent, origin.project.clone(), Some(&start.brief))?;
         self.spawn_worker(req, prepared)
+    }
+
+    pub(crate) fn reconnect_worker(self: &Arc<Self>, ticket: &ReconnectTicket, req: &ReconnectRequest) -> HubResult<()> {
+        let result = self.start_reconnect(ticket, req);
+        if result.is_err() {
+            self.reconnecting.lock().unwrap_or_else(|e| e.into_inner()).remove(&ticket.session.id);
+        }
+        result
+    }
+
+    fn start_reconnect(self: &Arc<Self>, ticket: &ReconnectTicket, req: &ReconnectRequest) -> HubResult<()> {
+        use jgt_core::{Harness, ReconnectMode, launch};
+        let mut ticket = ticket.clone();
+        let worker = &mut ticket.session;
+        let parent = worker.parent_id.clone().ok_or_else(denied)?;
+        let role = worker.role.clone().ok_or_else(denied)?;
+        if !matches!((worker.harness, req.mode), (Harness::ClaudeCode, _) | (Harness::Opencode, ReconnectMode::Terminal)) {
+            return Err(HubError::BadRequest("start a fresh worker or use its supported continuation".into()));
+        }
+        let coordinator = self.session(&parent)?;
+        let root = coordinator.cwd.as_deref().ok_or_else(denied)?;
+        let project = PathBuf::from(root).canonicalize().map_err(|_| denied())?;
+        let sandbox = launch::reconnect_project_in(&self.data_dir, worker).map_err(|_| denied())?;
+        if sandbox.as_ref().is_some_and(|p| p != &project) || !coordinator.is_coordinator() {
+            return Err(denied());
+        }
+        let direct = sandbox.is_none();
+        if direct && (coordinator.sandbox_project.is_some()
+            || jgt_core::registry::independent_only(&self.data_dir).map_err(|_| denied())?)
+        {
+            return Err(denied());
+        }
+        if worker.sandbox_project.is_some() {
+            *worker = launch::with_sandbox_cwd(worker.clone(), &project);
+        }
+        let cwd = PathBuf::from(worker.cwd.as_deref().ok_or_else(denied)?);
+        if !cwd.starts_with(&project) || cwd.canonicalize().ok().as_ref() != Some(&cwd) {
+            return Err(denied());
+        }
+        let generation = ulid::Ulid::generate().to_string();
+        let brief_copy = self.data_dir.join("briefs").join(format!("{generation}.json"));
+        let mut plan = launch::LaunchPlan {
+            program: self.worker_cli()?, args: vec!["worker-reconnect".into(), brief_copy.to_string_lossy().into_owned()],
+            cwd: Some(cwd), path_prepend: None, wait: false,
+            log: Some(self.data_dir.join("logs").join(format!("{}.log", worker.id))),
+            env: vec![("JGT_DATA_DIR".into(), self.data_dir.to_string_lossy().into_owned())],
+            env_remove: launch::worker_env_remove(),
+        };
+        if !direct {
+            plan.env.push((jgt_core::sandbox::FORCED_PROJECT_ENV.into(), root.to_owned()));
+        }
+        let brief = serde_json::to_string(&(&ticket, req)).map_err(|_| denied())?;
+        let mut prepared = WorkerStartPlan {
+            project, plan, run: String::new(), brief, brief_copy, continuation: None, direct,
+        };
+        let worker = &ticket.session;
+        let (token, launch) = sandbox_token::issue_launch(&self.data_dir, &prepared.project,
+            Some(if direct { "reporter" } else { &role }), Some(&parent), Some(&worker.external_id), !direct)
+            .map_err(|_| denied())?;
+        if let Err(error) = self.reserve_reconnect(worker, &prepared, &launch, &generation) {
+            let _ = std::fs::remove_file(sandbox_token::file(&self.data_dir, &token));
+            return Err(error);
+        }
+        self.start_reserved(&mut prepared, token, &launch, &generation)
+    }
+
+    fn reserve_reconnect(&self, worker: &Session, plan: &WorkerStartPlan, launch: &Launch, id: &str) -> HubResult<()> {
+        let parent = worker.parent_id.as_deref().ok_or_else(denied)?;
+        let role = worker.role.as_deref().ok_or_else(denied)?;
+        let project = plan.project.to_str().ok_or_else(denied)?;
+        self.db.board(|b| {
+            let current = b.disconnected_worker(&worker.id, parent, role, &worker.external_id)?;
+            if current.pid.is_some_and(|pid| procs::is_alive(pid, current.pid_start)) {
+                return Err(HubError::Conflict("the worker process is still active".into()));
+            }
+            if current.harness != worker.harness || current.sandbox_project != worker.sandbox_project
+                || current.sandbox_project.is_none() != plan.direct
+                || !b.current_parent(Some(parent), Some(project))?
+            {
+                return Err(denied());
+            }
+            b.check_worker_capacity(parent, role, &worker.external_id, None)?;
+            let previous = b.c.query_row(
+                "SELECT session=?2 AND project=?3 AND coordinator=?4 AND role=?5 AND direct=?6 AND cwd=?7
+                    AND registered IS NOT NULL FROM worker_dispatches
+                 WHERE worker=?1 AND failed IS NULL ORDER BY rowid DESC LIMIT 1",
+                params![worker.external_id,worker.id,project,parent,role,plan.direct,worker.cwd],
+                |row| row.get::<_, Option<bool>>(0)).optional()?;
+            if previous.is_some_and(|same| same != Some(true)) { return Err(denied()); }
+            let prior = if plan.direct {
+                if b.c.query_row("SELECT EXISTS(SELECT 1 FROM sandbox_launches WHERE external_id=?1 AND retired=0)",
+                    [&worker.external_id], |r| r.get::<_, bool>(0))? { return Err(denied()); }
+                None
+            } else {
+                Some(b.replace_worker_grant(launch, &worker.id)?)
+            };
+            b.c.execute("INSERT INTO worker_conversation_origins
+                (launch_id,worker_external_id,coordinator_id,conversation_id,turn_id) VALUES (?1,?2,?3,'',0)",
+                params![launch.id,worker.external_id,parent])?;
+            b.c.execute("INSERT INTO worker_dispatches
+                (generation,launch,project,worker,role,coordinator,authority,direct,continuation,prior,
+                 task,task_version,cycle,review_round,snapshot,run,cwd,created,owner,supervisor_pid,supervisor_start)
+                SELECT ?1,?2,?3,?4,?5,?6,'reconnect',?7,?8,?9,d.task,(SELECT updated_at FROM tasks WHERE id=d.task),d.cycle,d.review_round,
+                    d.snapshot,COALESCE(d.run,''),?10,?11,?12,?13,?14
+                FROM sessions s LEFT JOIN worker_dispatches d ON d.rowid=(
+                    SELECT MAX(rowid) FROM worker_dispatches WHERE worker=?4 AND failed IS NULL)
+                WHERE s.id=?8",
+                params![id,launch.id,project,worker.external_id,role,parent,plan.direct,worker.id,prior,
+                    worker.cwd,now_ms(),self.supervision,std::process::id(),procs::start_time(i64::from(std::process::id()))])?;
+            Ok(())
+        })
     }
 
     fn reserve_dispatch(
@@ -90,20 +202,14 @@ impl Hub {
                 board::ensure_task_can_run(&task)?;
                 Some(task)
             } else { None };
-            let busy = b.c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM worker_dispatches WHERE worker=?1 AND failed IS NULL
-                 AND (direct=1 OR ?2) AND exited IS NULL)",
-                params![req.session_id, plan.direct], |r| r.get::<_, bool>(0))?;
-            if busy {
-                return Err(HubError::Conflict("previous dispatch ownership is unresolved".into()));
-            }
+            b.check_worker_capacity(&req.parent, &req.skill, &req.session_id, None)?;
             let prior = if let Some(worker) = &req.resume_worker {
                 let record = jgt_core::coder_resume::load(&self.data_dir, &req.session_id).map_err(|_| denied())?;
                 if plan.continuation.as_ref() != Some(&record) {
                     return Err(denied());
                 }
                 if plan.direct {
-                    b.validate_resume(&launch.project, &req.skill, &req.session_id, worker, &record)?;
+                    b.validate_resume(&launch.project, &req.skill, &req.session_id, worker, &record, None)?;
                     None
                 } else {
                     Some(b.reserve_coder_resume(launch, worker, &record)?)
@@ -181,9 +287,19 @@ impl Hub {
             let _ = std::fs::remove_file(grant);
             return Err(e);
         }
+        self.start_reserved(&mut prepared, token, &launch, &generation)?;
+        Ok(WorkerStartResponse {
+            generation,
+            project: prepared.project.to_string_lossy().into_owned(),
+            started: jgt_core::team::worker_started_line(&req.skill, &req.session_id, &req.task, &prepared.run),
+        })
+    }
+
+    fn start_reserved(self: &Arc<Self>, prepared: &mut WorkerStartPlan, token: String, launch: &Launch, generation: &str) -> HubResult<()> {
+        let grant = sandbox_token::file(&self.data_dir, &token);
         let key = if prepared.direct { "JGT_WORKER_REPORT" } else { sandbox_token::WORKER_ENV };
         prepared.plan.env.push((key.into(), token));
-        if let Err(phase) = self.launch_runner(&mut prepared, &generation) {
+        if let Err(phase) = self.launch_runner(prepared, generation) {
             let _ = std::fs::remove_file(grant);
             if phase == "supervision_interrupted" {
                 return Err(HubError::Internal(anyhow::anyhow!("runner supervision interrupted")));
@@ -192,11 +308,7 @@ impl Hub {
             self.rollback_dispatch(&launch.id, phase)?;
             return Err(HubError::Internal(anyhow::anyhow!("worker launch failed: {phase}")));
         }
-        Ok(WorkerStartResponse {
-            generation,
-            project: prepared.project.to_string_lossy().into_owned(),
-            started: jgt_core::team::worker_started_line(&req.skill, &req.session_id, &req.task, &prepared.run),
-        })
+        Ok(())
     }
 
     fn launch_runner(self: &Arc<Self>, prepared: &mut WorkerStartPlan, generation: &str) -> Result<(), &'static str> {
@@ -221,9 +333,10 @@ impl Hub {
         let (send, receive) = std::sync::mpsc::sync_channel(1);
         let hub = self.clone();
         let id = generation.to_owned();
+        let expected = prepared.continuation.clone();
         std::thread::Builder::new().spawn(move || {
             if let Ok((child, pipe)) = receive.recv() {
-                hub.observe_runner(&id, child, pipe);
+                hub.observe_runner(&id, child, pipe, expected.as_ref());
             }
         }).map_err(|_| "supervisor_failed")?;
         let (child, pipe) = jgt_core::launch::spawn_runner(plan, generation).map_err(|_| "spawn_failed")?;
@@ -248,7 +361,7 @@ impl Hub {
         Ok(())
     }
 
-    fn observe_runner(&self, id: &str, mut child: Child, pipe: UnixStream) {
+    fn observe_runner(&self, id: &str, mut child: Child, pipe: UnixStream, expected: Option<&jgt_core::coder_resume::CoderResume>) {
         let mut reader = BufReader::new(pipe);
         let mut line = String::new();
         let mut interrupted = false;
@@ -260,12 +373,16 @@ impl Hub {
                 Err(_) => { interrupted = true; break; }
             }
             let Ok(event) = serde_json::from_str(&line) else { interrupted = true; break; };
-            if self.observe_phase(id, event).is_err() || reader.get_mut().write_all(&[1]).is_err() {
+            if self.observe_phase(id, event, expected).is_err() || reader.get_mut().write_all(&[1]).is_err() {
                 interrupted = true;
                 break;
             }
         }
         drop(reader);
+        let _ = self.db.board::<_, rusqlite::Error>(|b| b.c.execute(
+            "UPDATE worker_dispatches SET failure='supervision_interrupted'
+             WHERE generation=?1 AND (?2 OR phase IN ('starting','harness_spawned','registration_refused','registration_unconfirmed'))",
+            params![id, interrupted]));
         let status = child.wait().ok().map(|s| s.into_raw());
         let _ = self.db.board::<_, rusqlite::Error>(|b| b.c.execute(
             "UPDATE worker_dispatches SET runner_status=?2,exited=?3,
@@ -273,24 +390,51 @@ impl Hub {
             params![id, status, status.map(|_| now_ms()), interrupted || status.is_none()]));
     }
 
-    fn check_execution(&self, b: &Board<'_>, id: &str) -> HubResult<()> {
-        let (parent, project, task, turn, origin, direct, role) = b.c.query_row(
-            "SELECT coordinator, project, task, turn, authority, direct, role FROM worker_dispatches d
+    fn check_execution(&self, b: &Board<'_>, id: &str, expected: Option<&jgt_core::coder_resume::CoderResume>) -> HubResult<()> {
+        let (parent, project, task, turn, origin, direct, role, worker, continuation) = b.c.query_row(
+            "SELECT coordinator, project, task, turn, authority, direct, role, worker, continuation FROM worker_dispatches d
              WHERE generation=?1 AND phase='wrapping' AND (direct=1 OR EXISTS(
-                 SELECT 1 FROM sandbox_launches l WHERE l.id=d.launch AND l.retired=0))
+                 SELECT 1 FROM sandbox_launches l WHERE l.id=d.launch AND l.external_id=d.worker AND l.retired=0
+                    AND l.session_id IS d.continuation AND (d.continuation IS NULL OR l.reported=1)))
              AND EXISTS(SELECT 1 FROM worker_conversation_origins o WHERE o.launch_id=d.launch
                  AND o.rowid=(SELECT MAX(rowid) FROM worker_conversation_origins WHERE worker_external_id=d.worker))",
             [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<i64>>(3)?, r.get::<_, String>(4)?, r.get::<_, bool>(5)?, r.get::<_, String>(6)?)))?;
+                r.get::<_, Option<i64>>(3)?, r.get::<_, String>(4)?, r.get::<_, bool>(5)?, r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?, r.get::<_, Option<String>>(8)?)))?;
+        b.check_worker_capacity(&parent, &role, &worker, Some(id))?;
+        if expected.is_none() && continuation.is_some() && origin != "reconnect" {
+            return Err(denied());
+        }
+        if let Some(expected) = expected {
+            let session = continuation.as_deref().ok_or_else(denied)?;
+            let record = jgt_core::coder_resume::load(&self.data_dir, &worker).map_err(|_| denied())?;
+            if &record != expected || record.task != task || record.coordinator != parent {
+                return Err(denied());
+            }
+            b.validate_resume(Path::new(&project), &role, &worker, session, &record, Some(id))?;
+        }
         if !b.current_parent(Some(&parent), Some(&project))? { return Err(denied()); }
-        if let Some(turn) = turn {
+        if origin == "reconnect" {
+            let session = continuation.as_deref().ok_or_else(denied)?;
+            let current = b.disconnected_worker(session, &parent, &role, &worker)?;
+            if current.pid.is_some_and(|pid| procs::is_alive(pid, current.pid_start))
+                || direct != current.sandbox_project.is_none()
+                || current.sandbox_project.as_ref().is_some_and(|p| p != &project)
+            {
+                return Err(denied());
+            }
+        } else if let Some(turn) = turn {
             if !b.conversation_executor(&origin)?.is_some_and(|(_, active, owner)| active == turn && owner == parent) {
                 return Err(denied());
             }
         } else if !b.launch_session(&origin)?.is_some_and(|s| s.id == parent && s.status.is_connected()) {
             return Err(denied());
         }
-        if direct && jgt_core::sandbox::try_is_independent_in(&self.data_dir, Path::new(&project)).unwrap_or(true) {
+        if direct && (jgt_core::sandbox::try_is_independent_in(&self.data_dir, Path::new(&project)).unwrap_or(true)
+            || jgt_core::registry::independent_only(&self.data_dir).unwrap_or(true)
+            || b.c.query_row("SELECT EXISTS(SELECT 1 FROM sandbox_launches WHERE external_id=?1 AND retired=0)",
+                [&worker], |r| r.get::<_, bool>(0))?)
+        {
             return Err(denied());
         }
         if let Some(task) = task {
@@ -299,21 +443,24 @@ impl Hub {
             board::ensure_task_can_run(&task)?;
             if task.archived || task.workspace != project
                 || (role == "reviewer" && (task.review_result.is_some() || task.status != jgt_core::TaskStatus::Review))
-                || (role == "coder" && (direct || self.plans_required()?) && task.status != jgt_core::TaskStatus::Working)
+                || (role == "coder" && (direct || continuation.is_some() || self.plans_required()?)
+                    && task.status != jgt_core::TaskStatus::Working)
+                || (role == "git-coder" && continuation.is_some()
+                    && task.status != jgt_core::TaskStatus::Review && !task.status.is_git_stage())
             {
                 return Err(denied());
             }
             let current: bool = b.c.query_row("SELECT snapshot=?2 AND review_round=?3
                 AND cycle=COALESCE((SELECT cycle FROM task_review_cycles WHERE task_id=d.task),1)
-                AND (?4=0 OR run=?5) FROM worker_dispatches d WHERE generation=?1",
-                params![id, task.snapshot_round(), task.review_rounds+1, self.plans_required()?, task.run_id],
+                AND (?4=0 OR run IS ?5) FROM worker_dispatches d WHERE generation=?1",
+                params![id, task.snapshot_round(), task.review_rounds+1, self.plans_required()? || continuation.is_some(), task.run_id],
                 |r| r.get(0))?;
             if !current { return Err(denied()); }
         }
         Ok(())
     }
 
-    fn observe_phase(&self, id: &str, event: RunnerObservation) -> HubResult<()> {
+    fn observe_phase(&self, id: &str, event: RunnerObservation, expected: Option<&jgt_core::coder_resume::CoderResume>) -> HubResult<()> {
         use RunnerObservation::*;
         let mut pid = None;
         let mut status = None;
@@ -328,14 +475,15 @@ impl Hub {
             RegistrationUnconfirmed => "registration_unconfirmed",
             WaitFailed => "wait_failed",
             Waited(raw) => { status = Some(raw); "waited" }
+            Descendants => "descendants",
             Finished => "finished",
         };
         self.db.board(|b| {
             if phase == "starting" {
-                self.check_execution(b, id)?;
+                self.check_execution(b, id, expected)?;
             }
             let updated = b.c.execute("UPDATE worker_dispatches SET phase=?2,
-                failure=CASE WHEN ?2='start_failed' THEN phase WHEN ?2='wait_failed' THEN ?2 ELSE failure END,
+                failure=CASE WHEN ?2='start_failed' THEN phase WHEN ?2 IN ('wait_failed','descendants') THEN ?2 ELSE failure END,
                 registration_refused=CASE WHEN ?2='registration_refused' THEN ?7 ELSE registration_refused END,
                 harness_pid=COALESCE(?3,harness_pid),harness_start=COALESCE(?4,harness_start),
                 harness_status=COALESCE(?5,harness_status)
@@ -406,7 +554,8 @@ impl Hub {
                     coordinator: r.get("coordinator")?, conversation: r.get("conversation")?, turn: r.get("turn")?,
                     direct: r.get("direct")?, continuation: r.get("continuation")?,
                     task: r.get("task")?, task_version: r.get("task_version")?, cycle: r.get("cycle")?,
-                    review_round: r.get("review_round")?, snapshot: r.get("snapshot")?, run: r.get("run")?,
+                    review_round: r.get("review_round")?, snapshot: r.get("snapshot")?,
+                    run: r.get::<_, Option<String>>("run")?.filter(|run| !run.is_empty()),
                     created: r.get("created")?, phase: r.get("phase")?, failure: r.get("failure")?,
                     supervisor_pid: r.get("supervisor_pid")?, supervisor_start: r.get("supervisor_start")?,
                     runner_pid: r.get("runner_pid")?, runner_start: r.get("runner_start")?,
@@ -512,7 +661,11 @@ fn board_accounting(b: &Board<'_>, task: &str, result: &DispatchDiagnostic) -> r
 
 fn run_accounting(project: &Path, result: &DispatchDiagnostic) -> WorkerAccounting {
     let mut accounting = WorkerAccounting::default();
-    let path = Path::new(".team/runs").join(result.run.as_deref().unwrap_or_default()).join("events.jsonl");
+    let Some(run) = &result.run else {
+        accounting.incomplete = true;
+        return accounting;
+    };
+    let path = Path::new(".team/runs").join(run).join("events.jsonl");
     let Ok(events) = jgt_core::confined::read(project, &path, 16 * 1024 * 1024) else {
         accounting.incomplete = true;
         return accounting;
@@ -583,7 +736,7 @@ fn classify(d: &mut DispatchDiagnostic, same_owner: bool) {
         d.disposition = Indeterminate;
         d.blockers.push("incomplete process, registration or exit evidence".into());
     }
-    if d.group_live != Some(false) || d.harness_status.is_none() && d.harness_pid.is_some() {
+    if d.phase == "descendants" || d.group_live != Some(false) || d.harness_status.is_none() && d.harness_pid.is_some() {
         d.blockers.push("descendant ownership unresolved".into());
     }
     if d.reservation != "retired" {

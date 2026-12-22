@@ -26,31 +26,8 @@ pub(super) fn routes() -> Router<SharedHub> {
         .route("/v1/sessions/{id}/conversations/{conversation}/turns/{turn}/failure", post(failure))
         .route("/v1/sessions/{id}/conversations/{conversation}/turns/{turn}/read", post(read))
         .route("/v1/sessions/{id}/conversations/{conversation}/turns/{turn}/questions", post(question))
-        .route("/v1/sessions/{id}/conversations/{conversation}/turns/{turn}/workers", post(worker_origin))
         .route("/v1/sessions/{id}/conversations/{conversation}/turns/{turn}/questions/{question}", get(question_status))
         .route("/v1/sessions/{id}/conversations/{conversation}/turns/{turn}/questions/{question}/answer", post(answer))
-}
-
-async fn worker_origin(State(hub): State<SharedHub>, Extension(origin): Extension<SandboxOrigin>, Path((session,id,turn)): Path<(String,String,i64)>, Json(req): Json<SendRequest>) -> ApiResult<SendRequest> {
-    let (conversation, active, owner) = hub.db.board::<_, rusqlite::Error>(|b| b.conversation_executor(&origin.0.id))?.ok_or_else(denied)?;
-    if !origin.0.host || conversation != id || active != turn || owner != session || req.text.is_empty() || req.text.len() > 128 {
-        return Err(denied());
-    }
-    let (token, launch) = jgt_core::sandbox_token::issue_launch(hub.data_dir(), &origin.0.project, Some("reporter"), Some(&session), Some(&req.text), false)
-        .map_err(|_| HubError::Internal(anyhow::anyhow!("could not issue worker report credential")))?;
-    if let Err(error) = hub.db.board(|b| {
-        if b.conversation_executor(&origin.0.id)? != Some((id.clone(), turn, session.clone()))
-            || b.c.query_row("SELECT EXISTS(SELECT 1 FROM worker_dispatches WHERE worker=?1)", [&req.text], |r| r.get::<_, bool>(0))?
-        {
-            return Err(denied());
-        }
-        b.c.execute("INSERT INTO worker_conversation_origins (launch_id,worker_external_id,coordinator_id,conversation_id,turn_id) VALUES (?1,?2,?3,?4,?5)", rusqlite::params![launch.id,req.text,session,id,turn])?;
-        Ok(())
-    }) {
-        let _ = std::fs::remove_file(jgt_core::sandbox_token::file(hub.data_dir(), &token));
-        return Err(error);
-    }
-    Ok(Json(SendRequest { text: token }))
 }
 
 fn supervisor(origin: &SandboxOrigin) -> Result<(), HubError> {

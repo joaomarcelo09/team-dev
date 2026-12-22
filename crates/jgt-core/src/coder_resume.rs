@@ -100,12 +100,23 @@ fn latest_completed_turn(
     }) else {
         return false;
     };
-    events.iter().filter(relevant)
-        .filter(|event| event.kind == TaskEventKind::WorkerFinished && event.id > started.id
-            && event.meta["worker"].as_str() == Some(worker.external_id.as_str()))
-        .max_by_key(|event| event.id)
-        .is_some_and(|event| event.meta["ok"].as_bool() == Some(true)
-            && matches!(&event.actor, Actor::Worker { session } if session == &worker.id))
+    let generation = &started.meta["generation"];
+    let mut finishes = events.iter().filter(relevant).filter(|event| {
+        event.kind == TaskEventKind::WorkerFinished && &event.meta["generation"] == generation
+            && event.meta["worker"].as_str() == Some(worker.external_id.as_str())
+    });
+    let finish = if generation.is_null() {
+        finishes.filter(|event| event.id > started.id).max_by_key(|event| event.id)
+    } else {
+        let unique = generation.as_str().is_some_and(|id| !id.is_empty())
+            && !events.iter().filter(relevant).any(|event| event.kind == TaskEventKind::WorkerStarted
+                && event.id != started.id && &event.meta["generation"] == generation);
+        let finish = finishes.next();
+        if !unique || finishes.next().is_some() { return false; }
+        finish
+    };
+    finish.is_some_and(|event| event.id > started.id && event.meta["ok"].as_bool() == Some(true)
+        && matches!(&event.actor, Actor::Worker { session } if session == &worker.id))
 }
 
 fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid coder continuation") }

@@ -507,7 +507,11 @@ async fn reconnect(
     Path(id): Path<String>,
     Json(req): Json<ReconnectRequest>,
 ) -> ApiResult<ReconnectTicket> {
-    Ok(Json(hub.prepare_reconnect(&id, &req)?))
+    let ticket = hub.prepare_reconnect(&id, &req)?;
+    if ticket.session.is_worker() {
+        hub.reconnect_worker(&ticket, &req)?;
+    }
+    Ok(Json(ticket))
 }
 
 async fn reset(

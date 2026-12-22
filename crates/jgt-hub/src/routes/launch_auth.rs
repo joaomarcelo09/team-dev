@@ -217,7 +217,10 @@ async fn authorize_launch(
             "SELECT EXISTS(SELECT 1 FROM worker_conversation_origins o WHERE o.launch_id=?1 AND o.worker_external_id=?2 AND o.coordinator_id=?3 AND o.rowid=(SELECT MAX(newer.rowid) FROM worker_conversation_origins newer WHERE newer.worker_external_id=o.worker_external_id)) OR EXISTS(SELECT 1 FROM sandbox_launches l WHERE l.id=?1 AND l.external_id=?2 AND l.retired=0 AND NOT EXISTS(SELECT 1 FROM worker_conversation_origins o WHERE o.worker_external_id=l.external_id))",
             rusqlite::params![launch.id, launch.external_id, launch.parent], |r| r.get::<_, bool>(0)))
             .unwrap_or(false);
-        let reserved = if launch.role.as_deref() == Some("reporter") { hub.valid_reporter(&launch) } else {
+        let reserved = if launch.role.as_deref() == Some("reporter") {
+            let peer = request.extensions().get::<axum::extract::ConnectInfo<SandboxPeer>>().and_then(|info| info.0.pid());
+            hub.valid_reporter(&launch, peer)
+        } else {
             hub.db.board::<_, rusqlite::Error>(|b| b.c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sandbox_launches l WHERE l.id=?1 AND l.external_id=?2 AND l.retired=0 AND (l.task_id IS NULL OR EXISTS(SELECT 1 FROM tasks t WHERE t.id=l.task_id AND t.status='review' AND t.archived=0 AND t.review_rounds+1=l.review_round)))",
                 rusqlite::params![launch.id, launch.external_id], |r| r.get::<_, bool>(0))).unwrap_or(false)
@@ -324,7 +327,7 @@ fn executor_request_allowed(method: &str, path: &str, session: &str, conversatio
         ("GET", ["", "v1", "sandbox", "git-policy"]) => true,
         ("GET", ["", "v1", "sessions", id, "wait"]) => *id == session,
         ("GET", ["", "v1", "sessions", id, "conversations", conv, "messages" | "turns"]) => *id == session && *conv == conversation,
-        ("POST", ["", "v1", "sessions", id, "conversations", conv, "turns", requested, "ack" | "questions" | "workers"]) => *id == session && *conv == conversation && requested.parse::<i64>() == Ok(turn),
+        ("POST", ["", "v1", "sessions", id, "conversations", conv, "turns", requested, "ack" | "questions"]) => *id == session && *conv == conversation && requested.parse::<i64>() == Ok(turn),
         ("GET", ["", "v1", "sessions", id, "conversations", conv, "turns", requested, "questions", _]) => *id == session && *conv == conversation && requested.parse::<i64>() == Ok(turn),
         ("GET" | "POST" | "PATCH", ["", "v1", "tasks", ..]) => true,
         ("DELETE", ["", "v1", "tasks", _]) => true,
@@ -346,7 +349,7 @@ mod executor_tests {
         assert!(!executor_request_allowed("POST", "/v1/sessions/s/conversations/c/turns/7/executor", "s", "c", 7));
         assert!(!executor_request_allowed("POST", "/v1/sessions/s/conversations/reconcile", "s", "c", 7));
         assert!(!executor_request_allowed("POST", "/v1/sessions/s/conversations/c/turns/8/reply", "s", "c", 7));
-        assert!(executor_request_allowed("POST", "/v1/sessions/s/conversations/c/turns/7/workers", "s", "c", 7));
+        assert!(!executor_request_allowed("POST", "/v1/sessions/s/conversations/c/turns/7/workers", "s", "c", 7));
         assert!(!executor_request_allowed("POST", "/v1/sessions/s/conversations/c/turns/8/workers", "s", "c", 7));
         assert!(!executor_request_allowed("POST", "/v1/sessions/s/conversations/other/turns/7/workers", "s", "c", 7));
         assert!(!executor_request_allowed("POST", "/v1/sessions/s/conversations/other/turns/7/reply", "s", "c", 7));

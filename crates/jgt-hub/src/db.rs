@@ -332,16 +332,28 @@ const MESSAGE_COLUMNS: &str =
 
 const QUESTION_COLUMNS: &str = "id, session_id, message_id, kind, prompt, options, answer, status, created_at, answered_at, expires_at";
 
+macro_rules! current_worker_sql {
+    ($condition:literal) => {
+        concat!(r#"(SELECT json_extract(e.meta, '$.worker') FROM task_events e WHERE e.task_id = t.id
+        AND e.kind = 'worker_started' AND "#, $condition, r#" AND NOT EXISTS (SELECT 1 FROM task_events f
+            WHERE f.task_id = t.id AND f.kind = 'worker_finished'
+            AND json_extract(f.meta, '$.generation') IS json_extract(e.meta, '$.generation')
+            AND ((json_extract(e.meta, '$.generation') IS NULL AND f.id > e.id)
+                OR (json_type(e.meta, '$.generation') = 'text' AND length(json_extract(e.meta, '$.generation')) > 0
+                    AND json_extract(f.meta, '$.skill') = json_extract(e.meta, '$.skill')))
+            AND json_extract(f.meta, '$.worker') = json_extract(e.meta, '$.worker'))
+        ORDER BY e.id DESC LIMIT 1)"#)
+    };
+}
+
+const OTHER_WORKER: &str = concat!("SELECT ", current_worker_sql!("json_extract(e.meta,'$.generation') IS NOT ?2"), " FROM tasks t WHERE t.id=?1");
+
 /// Columns selected for a `Task`; `current_worker` is computed in the same query (K14).
-const TASK_COLUMNS: &str = r#"
+const TASK_COLUMNS: &str = concat!(r#"
     t.id, t.workspace, t.number, t.title, t.description, t.details, t.status, t.position, t.priority,
     t.waiting, t.review_rounds, t.round_limit, t.test_result, t.review_result, t.run_id, t.worktree,
     t.parent_id, t.created_at, t.updated_at, t.done_at, t.archived,
-    (SELECT json_extract(e.meta, '$.worker') FROM task_events e WHERE e.task_id = t.id
-        AND e.kind = 'worker_started' AND NOT EXISTS (SELECT 1 FROM task_events f
-            WHERE f.task_id = t.id AND f.kind = 'worker_finished' AND f.id > e.id
-            AND json_extract(f.meta, '$.worker') = json_extract(e.meta, '$.worker'))
-        ORDER BY e.id DESC LIMIT 1) AS current_worker,
+    "#, current_worker_sql!("1"), r#" AS current_worker,
     t.pr_url, t.pipeline_status, t.repository_prs,
     (SELECT count(*) FROM task_completed_reviews r WHERE r.task_id = t.id),
     (SELECT count(*) FROM task_pipeline_rounds p WHERE p.task_id = t.id AND p.cycle = COALESCE((SELECT cycle FROM task_review_cycles WHERE task_id = t.id), 1)),
@@ -359,7 +371,7 @@ const TASK_COLUMNS: &str = r#"
         'reported',count(*) FILTER (WHERE json_type(meta,'$.cost_usd') IN ('integer','real')),
         'usd',total(CASE WHEN json_type(meta,'$.cost_usd') IN ('integer','real') THEN meta ->> 'cost_usd' END))
      FROM task_events WHERE task_id=t.id AND kind='worker_finished' AND json_valid(meta))
-"#;
+"#);
 
 const TASK_EVENT_COLUMNS: &str = "id, task_id, kind, actor, body, meta, created_at";
 
@@ -871,11 +883,11 @@ impl Db {
         r: &Registration,
         launch: Option<&jgt_core::sandbox_token::Launch>,
     ) -> crate::state::HubResult<(Session, Option<SessionStatus>)> {
-        self.upsert_from_peer(None, r, launch)
+        self.upsert_from_peer(None, None, r, launch)
     }
 
     pub(crate) fn upsert_from_peer(
-        &self, peer: Option<i64>, r: &Registration,
+        &self, owner: Option<&str>, peer: Option<i64>, r: &Registration,
         launch: Option<&jgt_core::sandbox_token::Launch>,
     ) -> crate::state::HubResult<(Session, Option<SessionStatus>)> {
         self.board(|b| {
@@ -886,7 +898,7 @@ impl Db {
                 params![r.harness.as_str(), r.external_id], session_from_row,
             ).optional()?;
             b.authorize_registration(r, launch, previous.as_ref())?;
-            let dispatch = b.registration_dispatch(r, launch, peer, previous.as_ref())?;
+            let dispatch = b.registration_dispatch(r, launch, owner, peer, previous.as_ref())?;
             let id = match &previous {
                 Some(s) => {
                     let is_coord = r.role == Some(jgt_core::COORDINATOR)
@@ -972,7 +984,7 @@ impl Db {
                 }
             };
             if let Some(launch) = launch {
-                c.execute("UPDATE sandbox_launches SET session_id=?2, reported=CASE WHEN ?3 IN ('coder', 'git-coder', 'spec-builder') THEN 0 ELSE reported END WHERE id=?1", params![launch.id, id, r.role])?;
+                c.execute("UPDATE sandbox_launches SET session_id=?2, reported=CASE WHEN ?3='reviewer' THEN reported ELSE 0 END WHERE id=?1", params![launch.id, id, r.role])?;
             }
             if let Some(generation) = dispatch {
                 c.execute("UPDATE worker_dispatches SET registered=COALESCE(registered,?2), session=?3
