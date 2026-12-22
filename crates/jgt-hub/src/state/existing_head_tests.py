@@ -3,8 +3,9 @@ from pathlib import Path
 
 
 def git(path, *args):
-    return subprocess.check_output([GIT, "-C", str(path), *args], env=ENV,
-                                   stderr=subprocess.DEVNULL).decode().strip()
+    command = [GIT, "-C", str(path), "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+               "-c", "maintenance.pack-refs.enabled=false", "-c", "gc.packRefs=false", *args]
+    return subprocess.check_output(command, env=ENV, stderr=subprocess.DEVNULL).decode().strip()
 
 
 def fixture(root, sibling):
@@ -308,6 +309,8 @@ def regression(root, sibling):
         stage = "ReceiptPermission"
         raise
     stage = "Regression"
+    assert original[str(receipt)][1] == saved_receipt
+    assert saved_receipt == (result["integration"]["parents"][0] + "\n").encode()
     receipt.unlink()
     rejected(lambda: inspect(request, responses.__getitem__))
     packed_receipt(root, receipt, saved_receipt, request, responses, result)
