@@ -411,7 +411,7 @@ impl Hub {
                  AND o.rowid=(SELECT MAX(rowid) FROM worker_conversation_origins WHERE worker_external_id=d.worker))",
             [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?,
                 r.get::<_, Option<i64>>(3)?, r.get::<_, String>(4)?, r.get::<_, bool>(5)?, r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?, r.get::<_, Option<String>>(8)?)))?;
+                r.get::<_, String>(7)?, r.get::<_, Option<String>>(8)?))).optional()?.ok_or_else(denied)?;
         b.check_worker_capacity(&parent, &role, &worker, Some(id))?;
         if expected.is_none() && continuation.is_some() && origin != "reconnect" {
             return Err(denied());

@@ -1280,6 +1280,43 @@ exit 11
 }
 
 #[test]
+fn reviewer_grants_retired_during_wrapping_release_capacity_after_exit() {
+    let fixture = Fixture::new();
+    let hub = fixture.open();
+    let token = coordinator_token(&fixture.data, &fixture.project);
+    let parent = hub.register(&register_req("parent", &fixture.project, Some("coordinator"), Some(token.clone()))).unwrap();
+    let task = fixture.task(&hub);
+    let mut fresh = host_request(&token, &parent, "fresh").request;
+    fresh.skill = "reviewer".into();
+    fresh.task_id = Some(task.id.clone());
+    fresh.review_round = Some(1);
+    fresh.brief_file = ".team/runs/check/brief".into();
+    let pause = fixture.data.join("pause");
+    fs::write(&pause, "").unwrap();
+    let limit = jgt_core::config::WIP_LIMIT_RANGE.1;
+    for index in 0..limit {
+        let request = WorkerStartRequest { session_id: format!("review-{index}"), ..fresh.clone() };
+        hub.start_worker(&request).unwrap();
+        fixture.wait_for(&hub, "phase='wrapping'");
+    }
+    set_status(&hub, &task.id, "working");
+    set_status(&hub, &task.id, "review");
+    assert!(hub.start_worker(&fresh).is_err());
+    fs::remove_file(pause).unwrap();
+    fixture.wait_for(&hub, "NOT EXISTS(SELECT 1 FROM worker_dispatches WHERE exited IS NULL)");
+    let refused = hub.db.board::<_, rusqlite::Error>(|b| b.c.query_row(
+        "SELECT COUNT(*) FROM worker_dispatches d JOIN sandbox_launches l ON l.id=d.launch
+         WHERE l.retired=1 AND d.phase='execution_refused' AND d.failure='execution_refused'
+         AND d.runner_status IS NOT NULL AND d.harness_pid IS NULL AND d.registered IS NULL",
+        [], |r| r.get::<_, u8>(0))).unwrap();
+    assert_eq!(refused, limit);
+    assert!(!fixture.data.join("worker-handoff").exists());
+    hub.start_worker(&fresh).unwrap();
+    fixture.handoff("fresh", false);
+    fixture.finish(&hub);
+}
+
+#[test]
 fn only_verified_pre_start_refusal_releases_coder_capacity() {
     for interrupted in [false, true] {
         let fixture = Fixture::new();
