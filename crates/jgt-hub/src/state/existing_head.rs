@@ -15,6 +15,14 @@ fn refused() -> HubError {
     HubError::Conflict("missing or stale integration evidence".into())
 }
 
+fn active_plan(board: &Board, workspace: &str, task: &str) -> HubResult<String> {
+    Ok(board.c.query_row(
+        "SELECT p.run FROM execution_plans p JOIN execution_plan_tasks t USING(workspace,run)
+         WHERE p.workspace=?1 AND t.task_id=?2 AND p.summary IS NULL",
+        params![workspace, task], |row| row.get(0),
+    )?)
+}
+
 fn prior_review(board: &Board, task: &Task, policy: &Git) -> HubResult<PriorIntegrationReview> {
     ensure_task_can_run(task)?;
     let binding = board.task_merge_binding(&task.id)?.ok_or_else(refused)?;
@@ -113,15 +121,14 @@ impl Hub {
             {
                 return Err(refused());
             }
-            let plan: String = board.c.query_row(
-                "SELECT p.run FROM execution_plans p JOIN execution_plan_tasks t USING(workspace,run)
-                 WHERE p.workspace=?1 AND t.task_id=?2 AND p.summary IS NULL",
-                params![workspace, current.id], |row| row.get(0),
-            )?;
+            let plan = active_plan(board, workspace, &current.id)?;
             let target = prior_review(board, &current, &policy.git)?;
             let other = if let Some(key) = sibling {
                 let number = jgt_core::parse_task_key(key).ok_or_else(refused)?;
                 let task = board.task_by_key(workspace, number)?.ok_or_else(refused)?;
+                if active_plan(board, workspace, &task.id)? != plan {
+                    return Err(refused());
+                }
                 let other = prior_review(board, &task, &policy.git)?;
                 if task.id == current.id || other.worktree == target.worktree
                     || other.boundaries[0].branch == target.boundaries[0].branch
@@ -163,19 +170,27 @@ impl Hub {
 }
 
 fn verify_history(review: &PriorIntegrationReview, history: &[IntegrationPlan]) -> anyhow::Result<()> {
-    anyhow::ensure!(!history.is_empty() && history.len() == review.boundaries.len());
-    for (index, (item, boundary)) in history.iter().zip(&review.boundaries).enumerate() {
-        let commit = item.commits.last().ok_or_else(|| anyhow::anyhow!("missing commit"))?;
-        let tree = if index + 1 == history.len() { &review.tree } else { &commit.tree };
-        anyhow::ensure!(item.plan.epoch == index as i64 + 1 && item.plan.rounds.len() == 1);
-        let round = &item.plan.rounds[0];
-        anyhow::ensure!(round.source_round == boundary.round && round.number == boundary.round);
-        anyhow::ensure!(round.merge_parent.is_none());
-        if index > 0 {
-            anyhow::ensure!(item.plan.base_commit == review.boundaries[index - 1].commit_id);
+    let mut boundaries = review.boundaries.iter();
+    let mut previous_epoch: Option<i64> = None;
+    let mut previous_commit = None;
+    let mut final_tree = None;
+    for item in history {
+        if let Some(epoch) = previous_epoch {
+            anyhow::ensure!(epoch.checked_add(1) == Some(item.plan.epoch));
+            anyhow::ensure!(previous_commit == Some(&item.plan.base_commit));
         }
-        verify_observed_plan(&item.plan, &item.base_tree, &item.commits, &boundary.commit_id, tree)?;
+        for (round, observed) in item.plan.rounds.iter().zip(&item.commits) {
+            let boundary = boundaries.next().ok_or_else(|| anyhow::anyhow!("missing boundary"))?;
+            anyhow::ensure!(round.source_round == boundary.round && round.number == boundary.round);
+            anyhow::ensure!(round.merge_parent.is_none() && observed.commit == boundary.commit_id);
+        }
+        let last = item.commits.last().ok_or_else(|| anyhow::anyhow!("missing commit"))?;
+        verify_observed_plan(&item.plan, &item.base_tree, &item.commits, &last.commit, &last.tree)?;
+        previous_epoch = Some(item.plan.epoch);
+        previous_commit = Some(&last.commit);
+        final_tree = Some(&last.tree);
     }
+    anyhow::ensure!(boundaries.next().is_none() && final_tree == Some(&review.tree));
     Ok(())
 }
 
@@ -233,6 +248,24 @@ fn isolated(script: &str, input: &[u8]) -> anyhow::Result<Vec<u8>> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sibling_must_remain_in_the_active_plan() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        let board = Board { c: &c };
+        c.execute_batch(
+            "CREATE TABLE execution_plans(workspace, run, summary);
+             CREATE TABLE execution_plan_tasks(workspace, run, task_id);
+             INSERT INTO execution_plans VALUES ('ws','current',NULL), ('ws','prior','done');
+             INSERT INTO execution_plan_tasks VALUES ('ws','current','target'), ('ws','prior','other');"
+        ).unwrap();
+        let plan = active_plan(&board, "ws", "target").unwrap();
+        assert!(active_plan(&board, "ws", "other").is_err());
+        c.execute("INSERT INTO execution_plan_tasks VALUES ('ws','current','other')", []).unwrap();
+        assert_eq!(active_plan(&board, "ws", "other").unwrap(), plan);
+        c.execute("DELETE FROM execution_plan_tasks WHERE run='current' AND task_id='other'", []).unwrap();
+        assert!(active_plan(&board, "ws", "other").is_err());
+    }
 
     fn synthetic(sibling: bool) {
         let script = include_str!("existing_head.py").split_once("if __name__").unwrap().0;

@@ -153,9 +153,10 @@ class Workspace:
             require(len(names) <= 50000)
             return names
 
-    def read(self, path, limit=MIB):
+    def read(self, path, limit=MIB, expected=None):
         with self.open(path) as fd:
             before = os.fstat(fd)
+            require(expected is None or identity(before) == expected)
             require(before.st_size <= limit)
             with os.fdopen(os.dup(fd), "rb") as file:
                 data = file.read(limit + 1)
@@ -185,7 +186,8 @@ def config(ws, repo):
     raw = ws.read(".git/config")
     section = None
     urls = []
-    for line in raw.decode().splitlines():
+    for line in raw.decode().split("\n"):
+        require(all(ch.isprintable() or ch == "\t" for ch in line))
         line = line.strip()
         if not line or line.startswith(("#", ";")):
             continue
@@ -212,6 +214,10 @@ def config(ws, repo):
     require(urls[0] in [prefix + repo + suffix for prefix in
                         ("https://github.com/", "git@github.com:", "ssh://git@github.com/")
                         for suffix in ("", ".git")])
+    effective = subprocess.check_output(
+        [GIT, "config", "--no-includes", "--file", "-", "--null", "--get-all", "remote.origin.url"],
+        input=raw, env=ENV, cwd="/", stderr=subprocess.DEVNULL, timeout=2)
+    require(effective == urls[0].encode() + b"\0")
     return raw
 
 
@@ -239,7 +245,28 @@ def references(ws):
     return refs
 
 
-def copy_objects(ws, dest):
+def identity(info):
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_ctime_ns
+
+
+def object_state(ws):
+    root = ".git/objects"
+    result = {}
+    folders = ws.names(root)
+    require({"info", "pack"} <= set(folders))
+    for name in folders:
+        require(name in ("info", "pack") or re.fullmatch("[0-9a-f]{2}", name))
+    for path in [root] + [root + "/" + name for name in folders]:
+        with ws.open(path, True) as fd:
+            result[path] = identity(os.fstat(fd))
+    require(not set(ws.names(root + "/info")) - {"packs", "commit-graph", "commit-graphs"})
+    for path, info in ws.files(root):
+        require(len(result) < 100000)
+        result[path] = identity(info)
+    return result
+
+
+def copy_objects(ws, dest, manifest):
     total = 0
     objects = ".git/objects"
     require(not set(ws.names(objects + "/info")) - {"packs", "commit-graph", "commit-graphs"})
@@ -255,11 +282,14 @@ def copy_objects(ws, dest):
         target = dest + "/objects/" + rel
         os.makedirs(os.path.dirname(target), exist_ok=True)
         with open(target, "xb") as file:
-            file.write(ws.read(path, info.st_size))
+            file.write(ws.read(path, info.st_size, manifest[path]))
         if rel.endswith(".pack"):
             subprocess.run([GIT, "--git-dir=" + dest, "index-pack", target],
                            env=ENV, cwd=dest, check=True, timeout=10, stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            source_index = path[:-5] + ".idx"
+            with open(target[:-5] + ".idx", "rb") as index:
+                require(index.read(16 * MIB + 1) == ws.read(source_index, 16 * MIB, manifest[source_index]))
 
 
 class Objects:
@@ -344,32 +374,59 @@ class Objects:
 
 
 def safe_name(name):
-    lower = name.lower()
+    lower = name.casefold()
     require(name and name.isprintable() and "\\" not in name)
-    require(lower not in (".", "..", ".git", ".team", ".aws", ".azure", ".gcloud", ".npmrc", ".pypirc", ".env"))
-    require(not lower.startswith(("id_rsa", "credentials")) and not lower.endswith((".pem", ".key", ".p12")))
-    require(not lower.startswith(".env.") or lower in (".env.example", ".env.sample", ".env.template"))
+    sensitive = {".ssh", ".aws", ".azure", ".gcloud", "gcloud", ".kube", ".docker", ".oci",
+                 ".npmrc", ".pypirc", ".env", ".netrc", "_netrc", ".git-credentials", ".pgpass",
+                 "application_default_credentials.json", "kubeconfig", "auth.json", ".gnupg"}
+    if (lower in sensitive or lower.startswith(("id_", "credentials", "service-account", "client_secret"))
+            or lower.endswith((".pem", ".key", ".p12", ".pfx", ".ppk", ".jks", ".keystore"))
+            or lower.startswith(".env.") and lower not in (".env.example", ".env.sample", ".env.template")):
+        raise IncompleteMaterial()
+    require(lower not in (".", "..", ".git", ".team"))
+
+
+def plan_epoch(objects, remaining, root, epoch, number):
+    previous = None
+    while True:
+        epoch += 1
+        prefix = root + f"epochs/{epoch:06}/"
+        base = oid(remaining.pop(prefix + "base"))
+        start = objects.commit(base)["tree"]
+        if previous:
+            require(base != previous and objects.ancestor(previous, base))
+        first = prefix + f"rounds/{number:06}-{number:06}/"
+        if first + "end" in remaining:
+            return epoch, prefix, base, start
+        require(number == 1 and remaining.pop(first + "start") == start)
+        previous = base
 
 
 def history(objects, refs, task):
     root = "refs/jgt/" + task["key"].lower() + "/commit-plan/"
     remaining = {key: value for key, value in refs.items() if key.startswith(root)}
     plans = []
+    epoch = 0
+    prefix = None
     for number, boundary in enumerate(task["boundaries"], 1):
-        prefix = root + f"epochs/{number:06}/"
-        base = oid(remaining.pop(prefix + "base"))
+        require(boundary["round"] == number)
+        if prefix is None or prefix + f"commits/{number:06}" not in remaining:
+            epoch, prefix, base, start = plan_epoch(objects, remaining, root, epoch, number)
+            if plans:
+                require(base == plans[-1]["commits"][-1]["commit"])
+            plan = dict(epoch=epoch, base_commit=base, rounds=[])
+            plans.append(dict(plan=plan, base_tree=start, commits=[]))
         label = prefix + f"rounds/{number:06}-{number:06}/"
-        start = oid(remaining.pop(label + "start"))
+        require(remaining.pop(label + "start") == start)
         end = oid(remaining.pop(label + "end"))
-        commit = objects.commit(boundary["commit_id"])
+        receipt = oid(remaining.pop(prefix + f"commits/{number:06}"))
+        require(receipt == boundary["commit_id"])
+        commit = objects.commit(receipt)
         require(commit["parents"] == [base] and commit["tree"] == end and end != start)
-        require(objects.commit(base)["tree"] == start)
-        if plans:
-            require(base == plans[-1]["commits"][0]["commit"])
-        item = dict(number=number, source_round=number, start_tree=start, tree=end, merge_parent=None)
-        plan = dict(epoch=number, base_commit=base, rounds=[item])
-        plans.append(dict(plan=plan, base_tree=start, commits=[commit]))
-    require(not remaining and plans[-1]["commits"][0]["tree"] == task["tree"])
+        plan["rounds"].append(dict(number=number, source_round=number, start_tree=start, tree=end, merge_parent=None))
+        plans[-1]["commits"].append(commit)
+        base, start = receipt, end
+    require(not remaining and plans[-1]["commits"][-1]["tree"] == task["tree"])
     require(plans[0]["base_tree"] != task["tree"])
     return plans
 
@@ -398,6 +455,34 @@ def index_entries(data):
     return entries
 
 
+def registrations(ws):
+    locations = {}
+    heads = {ws.line(".git/HEAD")}
+    prefix = ws.path + "/.team/worktrees/"
+    worktrees = set(ws.names(".team/worktrees"))
+    for entry in ws.names(".git/worktrees"):
+        admin = ".git/worktrees/" + entry
+        location = ws.line(admin + "/gitdir")
+        require(location.startswith(prefix) and location.endswith("/.git"))
+        name = location[len(prefix):-5]
+        require(name and "/" not in name and name not in locations)
+        require(name in worktrees)
+        directory = ".team/worktrees/" + name
+        require(ws.line(directory + "/.git") == "gitdir: " + ws.path + "/" + admin)
+        require(ws.line(admin + "/commondir") == "../..")
+        head = ws.line(admin + "/HEAD")
+        if head.startswith("ref: refs/heads/"):
+            require(head not in heads)
+            heads.add(head)
+        else:
+            oid(head)
+        with ws.open(directory, True) as fd:
+            info = os.fstat(fd)
+            locations[name] = (admin, head, info.st_dev, info.st_ino)
+    require(len({value[2:] for value in locations.values()}) == len(locations))
+    return locations
+
+
 def checkout(ws, task, tree):
     name = task["worktree"]
     require(re.fullmatch("[a-z0-9_-]{1,64}", name))
@@ -408,21 +493,9 @@ def checkout(ws, task, tree):
     require(record == dict(task_id=boundary["task_id"], branch=boundary["branch"],
                            repository=ws.path + "/.git", worktree=absolute))
     head = "ref: refs/heads/" + boundary["branch"]
-    require(ws.line(".git/HEAD") != head)
-    matches = []
-    for entry in ws.names(".git/worktrees"):
-        admin = ".git/worktrees/" + entry
-        location = ws.line(admin + "/gitdir")
-        require(os.path.isabs(location) and os.path.normpath(location) == location)
-        require(location.startswith(ws.path + "/.team/worktrees/") and location.endswith("/.git"))
-        if location == absolute + "/.git" or ws.line(admin + "/HEAD") == head:
-            require(location == absolute + "/.git" and ws.line(admin + "/HEAD") == head)
-            require(ws.line(directory + "/.git") == "gitdir: " + ws.path + "/" + admin)
-            require(ws.line(admin + "/commondir") == "../..")
-            matches.append(admin)
-    require(len(matches) == 1)
+    admin, registered, _, _ = registrations(ws)[name]
+    require(registered == head)
     require(ws.names(".team/task-branches/" + name) == ["_single"])
-    admin = matches[0]
     idle(ws, admin)
     index = ws.read(admin + "/index", 16 * MIB)
     require(index_entries(index) == tree)
@@ -483,7 +556,13 @@ def state(ws, request):
             runs.append(execution_run(ws, task["run"]))
             branch(task["boundaries"][-1]["branch"])
             require(re.fullmatch("JGT-[1-9][0-9]*", task["key"]))
-    return config(ws, request["repository"]), references(ws), ws.line(".git/HEAD"), runs
+    source_index = ws.read(".git/index", 16 * MIB)
+    for path in index_entries(source_index):
+        path = path.casefold()
+        require(all(part not in ("", ".", "..") for part in path.split("/")))
+        require(path not in (".team", ".team/worktrees") and not path.startswith(".team/worktrees/"))
+    return (config(ws, request["repository"]), references(ws), ws.line(".git/HEAD"), runs,
+            source_index, registrations(ws), object_state(ws))
 
 
 class IncompleteMaterial(ValueError):
@@ -497,6 +576,18 @@ def changes(objects, trees, original):
         raise IncompleteMaterial() from error
 
 
+def sensitive_material(text):
+    return re.search(
+        r"-----BEGIN [^-]*PRIVATE KEY(?: BLOCK)?-----|PuTTY-User-Key-File-|"
+        r"(?:npm_|glpat-|sk_live_|rk_live_)[a-z0-9_-]{16,}|eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+|"
+        r"(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|"
+        r"AIza[\w-]{35}|sk-[\w-]{20,}|xox[baprs]-[\w-]+|"
+        r"(?:bearer|basic)\s+[a-z0-9_./+=-]{8,}|[a-z]{1,32}://[^/\s:@]+:[^/\s@]+@|"
+        r"(?:password|passwd|secret(?:[_-]?access[_-]?key)?|token|api[_-]?key|access[_-]?key(?:_id)?|private[_-]?key|"
+        r"client-key-data|accountkey|authorization)[\"']?\s*[:=]\s*[\"']?[^\s\"',;]+",
+        text, re.IGNORECASE)
+
+
 def comparisons(objects, trees, original):
     def material(entry):
         if entry is None:
@@ -504,6 +595,7 @@ def comparisons(objects, trees, original):
         mode, blob = entry
         text = objects.read(blob, "blob").decode()
         require(all(ch.isprintable() or ch.isspace() or ord(ch) >= 128 for ch in text))
+        require(not sensitive_material(text))
         require(not text.startswith("version https://git-lfs.github.com/spec/"))
         require(not re.search(r"(?m)^(<<<<<<< |>>>>>>> |[|]{7} )", text))
         return dict(mode=mode, blob=blob, content=text)
@@ -543,7 +635,10 @@ def prove(request, get, ws, objects):
     require(local == merged)
     require(refs["refs/remotes/origin/HEAD"] == "ref: refs/remotes/origin/" + default)
     require(refs["refs/remotes/origin/" + default] == base)
-    require(objects.ancestor(refs["refs/heads/" + default], base))
+    source = refs["refs/heads/" + default]
+    require(objects.ancestor(source, base))
+    if source != base:
+        objects.tree(objects.commit(source)["tree"])
     plans = history(objects, refs, target)
     original = plans[0]["plan"]["base_commit"]
     require(objects.ancestor(original, base))
@@ -599,7 +694,7 @@ def inspect_workspace(ws, request, get):
         with open(dest + "/HEAD", "x") as head:
             head.write("ref: refs/heads/inspection\n")
         before = state(ws, request)
-        copy_objects(ws, dest)
+        copy_objects(ws, dest, before[-1])
         with subprocess.Popen([GIT, "--git-dir=" + dest, "cat-file", "--batch"],
                               env=ENV, cwd=dest, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL) as process:

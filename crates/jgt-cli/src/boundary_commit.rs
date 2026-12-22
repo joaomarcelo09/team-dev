@@ -1157,6 +1157,38 @@ mod tests {
         assert_eq!(repo.run(1).unwrap().head, result.head);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inspection_accepts_boundary_receipts_across_snapshot_epochs() {
+        let mut repo = Repo::new(2);
+        let first = repo.run(2).unwrap();
+        crate::snapshot::begin_round(&repo.path, "JGT-1", 3).unwrap();
+        fs::write(repo.path.join("file"), "review fix\n").unwrap();
+        crate::snapshot::save(&repo.path, "JGT-1", 3).unwrap();
+        repo.subjects = BTreeMap::from([(3, "fix(app): round 3 - address review".into())]);
+        let last = repo.run(3).unwrap();
+        let boundaries = first.commits.iter().chain(&last.commits).enumerate()
+            .map(|(i, id)| serde_json::json!({"round": i + 1, "commit_id": id}))
+            .collect::<Vec<_>>();
+        let task = serde_json::json!({"key": "JGT-1", "boundaries": boundaries, "tree": last.tree});
+        let inspection = include_str!("../../jgt-hub/src/state/existing_head.py")
+            .split_once("if __name__").unwrap().0;
+        let check = r#"
+ws = Workspace(sys.argv[1])
+with subprocess.Popen([GIT, "--git-dir=" + ws.path + "/.git", "cat-file", "--batch"],
+                      env=ENV, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+    try:
+        plans = history(Objects(process), references(ws), json.loads(sys.argv[2]))
+        assert [len(item["commits"]) for item in plans] == [2, 1]
+    finally:
+        process.stdin.close()
+"#;
+        let status = Command::new("/usr/bin/python3")
+            .args(["-I", "-S", "-B", "-c"]).arg(format!("{inspection}\n{check}"))
+            .arg(&repo.path).arg(task.to_string()).status().unwrap();
+        assert!(status.success());
+    }
+
     #[test]
     fn commits_exact_rounds_runs_hooks_and_retries_without_duplicates() {
         let repo = Repo::new(2);

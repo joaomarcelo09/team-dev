@@ -18,6 +18,8 @@ def fixture(root, sibling):
     (root / ".gitignore").write_text("ignored\n")
     git(root, "add", ".")
     git(root, "commit", "-m", "original")
+    prior = git(root, "rev-parse", "HEAD")
+    git(root, "commit", "--allow-empty", "-m", "refresh")
     original = git(root, "rev-parse", "HEAD")
 
     def reviewed(number):
@@ -38,7 +40,11 @@ def fixture(root, sibling):
         head = git(directory, "rev-parse", "HEAD")
         tree = git(directory, "rev-parse", "HEAD^{tree}")
         prefix = f"refs/jgt/{name}/commit-plan/epochs/000001/"
+        git(root, "update-ref", prefix + "base", prior)
+        git(root, "update-ref", prefix + "rounds/000001-000001/start", git(root, "rev-parse", prior + "^{tree}"))
+        prefix = f"refs/jgt/{name}/commit-plan/epochs/000002/"
         git(root, "update-ref", prefix + "base", original)
+        git(root, "update-ref", prefix + "commits/000001", head)
         rounds = prefix + "rounds/000001-000001/"
         git(root, "update-ref", rounds + "start", git(root, "rev-parse", original + "^{tree}"))
         git(root, "update-ref", rounds + "end", tree)
@@ -132,6 +138,58 @@ def topology_refusals(root, request, responses, result):
     assert calls.count("repos/team/project/branches/main") == 2
 
 
+def changed_objects(root, request, responses, result):
+    objects = root / ".git/objects"
+    head = result["integration"]["reviewed_commit"]
+    for path in (objects, objects / head[:2] / head[2:], objects / "info/alternates"):
+        calls = 0
+        saved = root / "saved-object"
+
+        def mutate(endpoint):
+            nonlocal calls
+            if endpoint == "repos/team/project":
+                calls += 1
+                if calls == 2:
+                    if path.name == "alternates":
+                        path.write_text("/tmp")
+                    else:
+                        path.rename(saved)
+            return responses[endpoint]
+
+        rejected(lambda: inspect(request, mutate))
+        assert calls == 2
+        if saved.exists():
+            saved.rename(path)
+        else:
+            path.unlink()
+
+
+def overlapping_checkouts(root, request, responses):
+    index = root / ".git/index"
+    saved = index.read_bytes()
+    blob = git(root, "rev-parse", "HEAD:file")
+    git(root, "update-index", "--add", "--cacheinfo", "100644", blob, ".team/worktrees/jgt-1/file")
+    rejected(lambda: inspect(request, responses.__getitem__))
+    index.write_bytes(saved)
+    alias = root / ".team/worktrees/alias"
+    alias.symlink_to(alias.parent / "jgt-1")
+    admin = root / ".git/worktrees/alias"
+    admin.mkdir()
+    (admin / "gitdir").write_text(str(alias / ".git"))
+    (admin / "HEAD").write_text("ref: refs/heads/other")
+    (admin / "commondir").write_text("../..")
+    rejected(lambda: inspect(request, responses.__getitem__))
+    alias.unlink()
+    alias.mkdir()
+    (alias / ".git").write_text("gitdir: " + str(admin.parent / "jgt-1"))
+    rejected(lambda: inspect(request, responses.__getitem__))
+    (alias / ".git").unlink()
+    alias.rmdir()
+    for file in admin.iterdir():
+        file.unlink()
+    admin.rmdir()
+
+
 def incomplete_material():
     class Binary:
         def read(self, value, kind):
@@ -140,6 +198,31 @@ def incomplete_material():
     tree = {"name": ("100644", "a" * 40)}
     rejected(lambda: changes(Binary(), [{}, tree, {}, tree], {}))
     rejected(lambda: changes(Binary(), [tree, tree, tree, tree], tree))
+    for name in (".ssh", "id_ed25519", "gcloud", ".kube", ".docker", "application_default_credentials.json"):
+        try:
+            safe_name(name)
+        except IncompleteMaterial:
+            continue
+        raise AssertionError("sensitive path accepted")
+
+    class Sensitive:
+        def read(self, value, kind):
+            return marker if value == "a" * 40 else b"ordinary"
+
+    key_header = b"-----BEGIN OPENSSH"
+    for marker in (key_header + b" PRIVATE KEY-----", b"api_key=" + b"placeholder",
+                   b"Bearer " + b"placeholder", b"password: " + b"placeholder"):
+        for position in range(5):
+            versions = [{"name": ("100644", letter * 40)} for letter in "bcdef"]
+            versions[position] = tree
+            if position == 0:
+                versions[3] = {}
+            try:
+                changes(Sensitive(), versions[:4], versions[4])
+            except IncompleteMaterial as error:
+                assert not str(error)
+                continue
+            raise AssertionError("sensitive material accepted")
 
 
 def regression(root, sibling):
@@ -147,6 +230,8 @@ def regression(root, sibling):
     original = snapshot(root)
     result = inspect(request, responses.__getitem__)
     assert original == snapshot(root)
+    changed_objects(root, request, responses, result)
+    overlapping_checkouts(root, request, responses)
     files = {item["path"]: item for item in result["changes"]}
     assert files["file"]["resolution"] and files["file"]["integrated"]["mode"] == "100755"
     assert files["deleted"]["integrated"] is None
@@ -176,7 +261,12 @@ def regression(root, sibling):
     rejected(lambda: provider(request, changed.__getitem__))
     path = root / ".team/worktrees/jgt-1"
     admin = root / ".git/worktrees/jgt-1"
-    prefix = root / ".git/refs/jgt/jgt-1/commit-plan/epochs/000001"
+    prefix = root / ".git/refs/jgt/jgt-1/commit-plan/epochs/000002"
+    receipt = prefix / "commits/000001"
+    saved_receipt = receipt.read_bytes()
+    receipt.unlink()
+    rejected(lambda: inspect(request, responses.__getitem__))
+    receipt.write_bytes(saved_receipt)
     for file, data in [
         (root / ".team/runs/jgt-1/events.jsonl", b"{}"),
         (path / "file", b"dirty"), (path / "ignored", b"ignored"), (path / "untracked", b"extra"),
@@ -184,6 +274,8 @@ def regression(root, sibling):
         (admin / "HEAD", b"ref: refs/heads/main"), (admin / "index", b"wrong"),
         (root / ".git/HEAD", b"ref: refs/heads/jgt/jgt-1"),
         (root / ".git/objects/info/alternates", b"/tmp"), (root / ".git/info/grafts", b""),
+        (receipt, (prefix / "base").read_bytes()), (prefix / "commits/000002", saved_receipt),
+        (prefix.parent / "000001/rounds/000001-000001/end", saved_receipt),
         (prefix / "base", b"a" * 40), (prefix / "rounds/000001-000001/end", b"a" * 40),
         (root / ".team/task-branches/jgt-1/_single", b"{}"),
     ]:
@@ -201,6 +293,10 @@ def regression(root, sibling):
                   '[filter "bad"]\nclean=bad', '[remote "origin"]\nurl=elsewhere']:
         config_file.write_text(saved + extra + "\n")
         rejected(lambda: inspect(request, responses.__getitem__))
+    for separator in ("\v", "\f", "\r", "\x1c", "\x85", "\u2028", "\u2029"):
+        config_file.write_text('# hidden' + separator + '[remote "origin"]' + separator +
+                               'url=https://github.com/team/project.git\n')
+        rejected(lambda: inspect(request, responses.__getitem__))
     config_file.write_text(saved)
     (path / "link").symlink_to(root)
     rejected(lambda: inspect(request, responses.__getitem__))
@@ -214,6 +310,12 @@ def regression(root, sibling):
     git(root, "repack", "-ad")
     packed = snapshot(root)
     assert inspect(request, responses.__getitem__) == result
+    assert snapshot(root) == packed
+    index = next((root / ".git/objects/pack").glob("*.idx"))
+    data = index.read_bytes()
+    index.unlink()
+    rejected(lambda: inspect(request, responses.__getitem__))
+    index.write_bytes(data)
     assert snapshot(root) == packed
     return result
 
