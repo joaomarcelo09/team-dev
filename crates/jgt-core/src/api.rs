@@ -561,3 +561,77 @@ pub enum TaskPipelineResponse {
     Blocked { reason: String },
     Timeout { #[serde(default, skip_serializing_if = "Option::is_none")] head: Option<String> },
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ExistingHeadResponse {
+    Eligible { generation: String, evidence: Box<ExistingHeadEvidence> },
+    Refused { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PriorIntegrationReview {
+    pub event_id: i64,
+    pub key: String,
+    pub worktree: String,
+    pub run: String,
+    pub binding: String,
+    pub tree: String,
+    pub boundaries: Vec<ReviewBoundary>,
+    pub reviews: Vec<ReviewResult>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntegrationPlan {
+    pub plan: crate::commit_plan::CommitPlan,
+    pub base_tree: String,
+    pub commits: Vec<crate::commit_plan::ObservedPlanCommit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntegrationFile {
+    pub mode: String,
+    pub blob: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntegrationChange {
+    pub path: String,
+    pub original: Option<IntegrationFile>,
+    pub diverged: bool,
+    pub default: Option<IntegrationFile>,
+    pub reviewed: Option<IntegrationFile>,
+    pub second_parent: Option<IntegrationFile>,
+    pub integrated: Option<IntegrationFile>,
+    pub resolution: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExistingHeadEvidence {
+    pub provider: String,
+    pub run_digests: Vec<String>,
+    pub workspace: String,
+    pub coordinator: String,
+    pub execution_plan: String,
+    pub repository: String,
+    pub repository_id: u64,
+    pub default_branch: String,
+    pub target: PriorIntegrationReview,
+    pub sibling: Option<PriorIntegrationReview>,
+    pub merged_sibling_pr: Option<u64>,
+    pub sibling_pr_id: Option<u64>,
+    pub sibling_merged_at: Option<String>,
+    pub integration: crate::commit_plan::ObservedIntegration,
+    pub history: Vec<IntegrationPlan>,
+    pub sibling_history: Vec<IntegrationPlan>,
+    pub changes: Vec<IntegrationChange>,
+}
+
+impl ExistingHeadEvidence {
+    pub fn generation(&self) -> serde_json::Result<String> {
+        use sha2::{Digest, Sha256};
+        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self)?)))
+    }
+}

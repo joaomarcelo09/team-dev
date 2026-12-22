@@ -97,6 +97,7 @@ fn shared_routes(hub: SharedHub) -> Router {
         .route("/v1/tasks", get(list_tasks).post(create_task))
         .route("/v1/execution-plan", post(execution_plan))
         .route("/v1/tasks/{id}", get(get_task).patch(patch_task).delete(delete_task))
+        .route("/v1/tasks/{id}/existing-head", get(existing_head))
         .route("/v1/tasks/{id}/pipeline", get(task_pipeline))
         .route("/v1/tasks/{id}/move", post(move_task))
         .route("/v1/tasks/{id}/results", post(task_results))
@@ -615,6 +616,46 @@ struct PipelineQuery {
     session: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExistingHeadQuery {
+    workspace: String,
+    session: String,
+    sibling: Option<String>,
+    sibling_pr: Option<u64>,
+}
+
+async fn existing_head(
+    State(hub): State<SharedHub>, session: RequestSession, Path(id): Path<String>,
+    origin: Option<Extension<SandboxOrigin>>, Query(q): Query<ExistingHeadQuery>,
+) -> ApiResult<ExistingHeadResponse> {
+    let actor = ActorRequest::Session { session: q.session.clone() };
+    let Some(Extension(caller)) = &session else { return Err(denied()); };
+    let Some(Extension(SandboxOrigin(launch, _))) = origin else { return Err(denied()); };
+    if launch.project != std::path::Path::new(&q.workspace) || !caller.is_coordinator() || !caller.status.is_connected()
+        || caller.sandbox_project.as_deref().or(caller.cwd.as_deref()) != Some(q.workspace.as_str())
+        || !matches!(hub.actor(&actor, &q.workspace)?, Actor::Coordinator { .. })
+    {
+        return Err(denied());
+    }
+    check_actor(&hub, session, &actor)?;
+    static INSPECTIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let Ok(permit) = INSPECTIONS.try_acquire() else {
+        return Ok(Json(ExistingHeadResponse::Refused { reason: "inspection capacity reached".into() }));
+    };
+    let owner = q.session.clone();
+    let worker = hub.clone();
+    let response = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        worker.inspect_existing_head(&id, &q.workspace, &q.session, q.sibling.as_deref(), q.sibling_pr)
+    }).await.map_err(|_| denied())?;
+    let current = hub.sandbox_session(&launch)?;
+    if current.id != owner || !current.status.is_connected() {
+        return Err(denied());
+    }
+    Ok(Json(response))
+}
+
 async fn task_pipeline(
     State(hub): State<SharedHub>, session: RequestSession, Path(id): Path<String>,
     Query(q): Query<PipelineQuery>,
@@ -925,6 +966,15 @@ mod tests {
             depends_on: Vec::new(),
         }).unwrap();
         let query = |session: &str| Query(PipelineQuery { workspace: Some(workspace.clone()), session: session.into() });
+        let inspection = ExistingHeadQuery {
+            workspace: workspace.clone(), session: coordinator.id.clone(), sibling: None, sibling_pr: None,
+        };
+        assert!(matches!(existing_head(State(hub.clone()), None, Path(task.id.clone()), None, Query(inspection)).await,
+            Err(HubError::Forbidden(_))));
+        assert!(matches!(hub.inspect_existing_head(&task.id, &workspace, &plain_session.id, None, None),
+            ExistingHeadResponse::Refused { .. }));
+        assert!(matches!(hub.inspect_existing_head(&task.id, &workspace, &coordinator.id, None, None),
+            ExistingHeadResponse::Refused { .. }));
         let result = task_pipeline(State(hub.clone()), None, Path(task.id.clone()), query(&coordinator.id)).await.unwrap();
         assert!(matches!(result.0, TaskPipelineResponse::Blocked { .. }));
         assert!(matches!(task_pipeline(State(hub.clone()), None, Path(task.id.clone()), query(&plain_session.id)).await, Err(HubError::Forbidden(_))));

@@ -221,6 +221,13 @@ jg-team-dev worker coder --task "fix navbar color" --brief-file .team/briefs/nav
 
 ## Board
 
+Only the current Coordinator can diagnose an existing integration on an idle Independent card in
+To merge. Run `jg-team-dev task existing-head JGT-n` for a merge of the current default into the
+task. For a reviewed sibling merged into this task, add `--sibling JGT-m --sibling-pr NUMBER`.
+Keep the returned generation with its full evidence. A refusal means stop and report the gap.
+Eligibility grants no review, transition or Git authority. Revalidate before any later admission.
+A sibling PR targets the task branch and cannot establish delivery to the default branch.
+
 The Board has seven columns: Backlog → On Queue → Blocked → Working → Review → To merge
 → Done. To merge is the visible state for the task's PR and Git work, including its observed
 pipeline status. Keep the card there until a trusted check confirms that the matching task PR is
