@@ -249,7 +249,18 @@ def packed_receipt(root, receipt, saved, request, responses, result):
     packed.unlink()
 
 
+def missing_receipt_stage(root, receipt, original):
+    if str(receipt) in original:
+        return "ReceiptLost"
+    packed = original.get(str(root / ".git/packed-refs"))
+    name = str(receipt.relative_to(root / ".git"))
+    if packed and name in packed_references(packed[1]):
+        return "ReceiptPacked"
+    return "ReceiptMissing"
+
+
 def regression(root, sibling):
+    global stage
     request, responses = fixture(root, sibling)
     original = snapshot(root)
     result = inspect(request, responses.__getitem__)
@@ -287,7 +298,16 @@ def regression(root, sibling):
     admin = root / ".git/worktrees/jgt-1"
     prefix = root / ".git/refs/jgt/jgt-1/commit-plan/epochs/000002"
     receipt = prefix / "commits/000001"
-    saved_receipt = receipt.read_bytes()
+    stage = "ReceiptRead"
+    try:
+        saved_receipt = receipt.read_bytes()
+    except FileNotFoundError:
+        stage = missing_receipt_stage(root, receipt, original)
+        raise
+    except PermissionError:
+        stage = "ReceiptPermission"
+        raise
+    stage = "Regression"
     receipt.unlink()
     rejected(lambda: inspect(request, responses.__getitem__))
     packed_receipt(root, receipt, saved_receipt, request, responses, result)
@@ -350,6 +370,7 @@ def regression(root, sibling):
     return result
 
 
+stage = "Regression"
 try:
     with tempfile.TemporaryDirectory(dir="/tmp") as directory:
         print(json.dumps(regression(Path(directory), json.load(sys.stdin))))
@@ -360,4 +381,4 @@ except Exception as error:
         if frame.tb_frame.f_code.co_filename == "<string>":
             lines.append(frame.tb_lineno)
         frame = frame.tb_next
-    print(json.dumps(lines))
+    print(json.dumps([stage, lines]))

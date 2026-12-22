@@ -268,11 +268,21 @@ mod tests {
     }
 
     fn synthetic(sibling: bool) {
+        #[derive(Debug, serde::Deserialize)]
+        enum Stage {
+            Regression,
+            ReceiptRead,
+            ReceiptMissing,
+            ReceiptLost,
+            ReceiptPacked,
+            ReceiptPermission,
+        }
+
         let script = include_str!("existing_head.py").split_once("if __name__").unwrap().0;
         let tests = include_str!("existing_head_tests.py");
         let output = isolated(&format!("{script}\n{tests}"), &serde_json::to_vec(&sibling).unwrap()).unwrap();
-        if let Ok(lines) = serde_json::from_slice::<Vec<u32>>(&output) {
-            panic!("synthetic inspection failed at combined script lines {lines:?}");
+        if let Ok((stage, lines)) = serde_json::from_slice::<(Stage, Vec<u32>)>(&output) {
+            panic!("synthetic inspection failed at {stage:?} combined script lines {lines:?}");
         }
         let evidence: ExistingHeadEvidence = serde_json::from_slice(&output).unwrap();
         verify_observed_integration(&evidence.integration).unwrap();
