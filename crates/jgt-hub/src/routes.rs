@@ -56,6 +56,8 @@ impl WaitQuery {
 
 pub fn router(hub: SharedHub) -> Router {
     shared_routes(hub.clone())
+        .route("/v1/workers/host-start", post(host_start).with_state(hub.clone()))
+        .route("/v1/workers/dispatch", get(dispatch).with_state(hub.clone()))
         .route("/v1/sessions/{id}/terminal-attach", post(conversations::attach_terminal).with_state(hub.clone()))
         .layer(axum::middleware::from_fn_with_state(hub, authorize_host))
 }
@@ -209,17 +211,24 @@ async fn register(
                     return Err(denied());
                 }
             }
-            if sandbox {
+            let registered = if sandbox {
                 req.pid = req
                     .pid
                     .and_then(|pid| peer.and_then(|Extension(info)| info.0.host_ancestor(pid)));
-                hub.register_sandbox(&req, &launch.project)?
+                hub.register_sandbox(&req, &launch.project)
             } else {
-                hub.register(&req)?
+                hub.register(&req)
+            };
+            if registered.is_err() && launch.parent.is_some() && launch.external_id.as_deref() == Some(&req.external_id) {
+                hub.db.board::<_, rusqlite::Error>(|b| b.c.execute(
+                    "UPDATE worker_dispatches SET registration_refused=COALESCE(registration_refused,?2)
+                     WHERE launch=?1 AND registered IS NULL AND failed IS NULL",
+                    rusqlite::params![launch.id, jgt_core::now_ms()]))?;
             }
+            registered?
         }
         None if req.token.is_some() => return Err(denied()),
-        None => hub.register(&req)?,
+        None => hub.register_from_peer(&req, peer.and_then(|Extension(info)| info.0.pid()))?,
     };
     Ok(Json(session))
 }
@@ -513,18 +522,60 @@ async fn reset(
     Ok(Json(hub.reset_sandboxed(&id, &req).await?))
 }
 
+fn check_start(hub: &SharedHub, origin: &SandboxOrigin, session: &jgt_core::Session, req: &WorkerStartRequest) -> Result<(), HubError> {
+    if session.id != req.parent || !session.is_coordinator()
+        || jgt_core::sandbox_token::launch(hub.data_dir(), &req.token).is_none_or(|l| l.id != origin.0.id)
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
 async fn start_worker(
     State(hub): State<SharedHub>,
     session: RequestSession,
+    origin: Option<Extension<SandboxOrigin>>,
     Json(req): Json<WorkerStartRequest>,
 ) -> ApiResult<WorkerStartResponse> {
-    let Some(Extension(session)) = session else {
+    let (Some(Extension(session)), Some(Extension(origin))) = (session, origin) else {
         return Err(denied());
     };
-    if session.id != req.parent {
+    check_start(&hub, &origin, &session, &req)?;
+    Ok(Json(hub.start_worker(&req)?))
+}
+
+async fn host_start(
+    State(hub): State<SharedHub>,
+    session: RequestSession,
+    origin: Option<Extension<SandboxOrigin>>,
+    Json(req): Json<HostWorkerStart>,
+) -> ApiResult<WorkerStartResponse> {
+    let (Some(Extension(session)), Some(Extension(origin))) = (session, origin) else {
+        return Err(denied());
+    };
+    check_start(&hub, &origin, &session, &req.request)?;
+    if origin.1 || !origin.0.host || session.sandbox_project.is_some() {
         return Err(denied());
     }
-    Ok(Json(hub.start_worker(&req)?))
+    Ok(Json(hub.start_host_worker(&req, &session, &origin.0)?))
+}
+
+async fn dispatch(
+    State(hub): State<SharedHub>,
+    session: RequestSession,
+    origin: Option<Extension<SandboxOrigin>>,
+    peer: Option<Extension<axum::extract::ConnectInfo<SandboxPeer>>>,
+    Query(query): Query<DispatchQuery>,
+) -> ApiResult<DispatchDiagnostic> {
+    let Some(Extension(origin)) = origin else {
+        let pid = peer.and_then(|Extension(info)| info.0.pid()).ok_or_else(denied)?;
+        return Ok(Json(hub.terminal_dispatch(pid, &query)?));
+    };
+    let Some(Extension(session)) = session else { return Err(denied()); };
+    if origin.1 || !session.is_coordinator() || !session.status.is_connected() {
+        return Err(denied());
+    }
+    Ok(Json(hub.dispatch_diagnostic(&origin.0, &session.id, &query)?))
 }
 
 async fn get_question(State(hub): State<SharedHub>, Path(id): Path<String>) -> ApiResult<jgt_core::Question> {

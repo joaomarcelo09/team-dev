@@ -298,6 +298,26 @@ fn as_session_for_test(session: &Session) -> ActorRequest {
     ActorRequest::Session { session: session.id.clone() }
 }
 
+fn check_resume_dispatch(
+    fixture: &Fixture, hub: &SharedHub, request: &WorkerStartRequest, worker: &Session, prior_id: &str,
+) {
+    let runner = fixture.data.join("test-worker-runner");
+    let unavailable = fixture.data.join("runner-offline");
+    fs::rename(&runner, &unavailable).unwrap();
+    assert!(hub.start_worker(request).is_err());
+    let prior = hub.db.board::<_, rusqlite::Error>(|b| b.c.query_row(
+        "SELECT id FROM sandbox_launches WHERE session_id=?1 AND retired=0 AND reported=0",
+        [&worker.id], |r| r.get::<_, String>(0))).unwrap();
+    assert_eq!(prior, prior_id);
+    fs::rename(&unavailable, &runner).unwrap();
+    let dispatch = hub.start_worker(request).unwrap();
+    assert!(hub.start_worker(request).is_err());
+    let evidence = hub.db.board::<_, rusqlite::Error>(|b| b.c.query_row(
+        "SELECT continuation,prior,snapshot FROM worker_dispatches WHERE generation=?1", [&dispatch.generation],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))).unwrap();
+    assert_eq!(evidence, (worker.id.clone(), prior_id.to_owned(), 1));
+}
+
 #[test]
 fn sandbox_coder_continuation_reuses_identity_and_rejects_duplicate_launches() {
     let fixture = Fixture::new();
@@ -361,8 +381,7 @@ fn sandbox_coder_continuation_reuses_identity_and_rejects_duplicate_launches() {
     set_status(&hub, &task.id, "working");
     let plan = hub.worker_start_plan(&request).unwrap();
     assert!(plan.plan.args.windows(2).any(|args| args == ["--resume-thread", "original-thread"]));
-    hub.start_worker(&request).unwrap();
-    assert!(hub.start_worker(&request).is_err());
+    check_resume_dispatch(&fixture, &hub, &request, &worker, &launch.id);
     let grant = fixture.handoff("resume-worker", true);
     let token = sandbox_token::worker_credential(&fixture.data, &grant, Harness::Codex).unwrap();
     registration.token = Some(token);
@@ -410,8 +429,7 @@ fn sandbox_git_coder_continuation_reuses_identity_and_rejects_duplicate_launches
     assert!(plan.plan.args.windows(2).any(|args| args == ["--resume-thread", "original-thread"]));
     let wrong = WorkerStartRequest { cwd:".".into(), ..request.clone() };
     assert!(hub.worker_start_plan(&wrong).is_err());
-    hub.start_worker(&request).unwrap();
-    assert!(hub.start_worker(&request).is_err());
+    check_resume_dispatch(&fixture, &hub, &request, &worker, &launch.id);
     let grant = fixture.handoff("resume-worker", true);
     let token = sandbox_token::worker_credential(&fixture.data, &grant, Harness::Codex).unwrap();
     registration.token = Some(token);
@@ -746,6 +764,22 @@ async fn launch_flow(host: bool) {
     );
     assert_ne!(a.is_ok(), b.is_ok());
     let worker = a.or(b).unwrap();
+    let generation = first.or(duplicate).unwrap().generation;
+    let registered = hub.db.board::<_, rusqlite::Error>(|b| b.c.query_row(
+        "SELECT session,task,review_round FROM worker_dispatches WHERE generation=?1 AND registered IS NOT NULL",
+        [&generation], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))).unwrap();
+    assert_eq!(registered, (worker.id.clone(), task.id.clone(), 1));
+    let path = format!("/v1/workers/dispatch?worker={}&generation={generation}", req.session_id);
+    assert!(reviewer.get::<DispatchDiagnostic>(&path).await.is_err());
+    if host {
+        let evidence: DispatchDiagnostic = coord_client.get(&path).await.unwrap();
+        assert_eq!(evidence.direct, Some(false));
+        assert_eq!(evidence.session.as_ref(), Some(&worker.id));
+        assert!(evidence.board.starts.is_empty());
+    } else {
+        assert!(coord_client.get::<DispatchDiagnostic>(&path).await.is_err());
+        assert!(requester(&host_socket, &coord_token).get::<DispatchDiagnostic>(&path).await.is_err());
+    }
     let reconnect = ReconnectRequest {
         mode: ReconnectMode::Background,
     };
@@ -894,4 +928,201 @@ async fn host_coordinator_reviewer_launch() {
 #[tokio::test]
 async fn sandbox_coordinator_reviewer_launch() {
     launch_flow(false).await;
+}
+
+fn host_request(token: &str, parent: &Session, worker: &str) -> HostWorkerStart {
+    HostWorkerStart {
+        request: WorkerStartRequest {
+            token: token.into(), parent: parent.id.clone(), session_id: worker.into(),
+            resume_worker: None, skill: "spec-builder".into(), task: "planning".into(),
+            brief_file: String::new(), cwd: ".".into(), run_dir: ".team/runs/check".into(),
+            worktree: None, task_id: None, review_round: None, model: None, effort: None,
+        },
+        brief: "fixture private brief".into(),
+    }
+}
+
+async fn wait_dispatch(client: &HubClient, worker: &str, phase: &str) -> DispatchDiagnostic {
+    let path = format!("/v1/workers/dispatch?worker={worker}");
+    for _ in 0..200 {
+        let evidence: DispatchDiagnostic = client.get(&path).await.unwrap();
+        if evidence.phase == phase && (phase == "harness_spawned" || evidence.exited.is_some()) {
+            return evidence;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("dispatch did not reach {phase}");
+}
+
+#[tokio::test]
+async fn host_dispatch_tracks_the_executor_and_waits_for_the_trusted_runner() {
+    let fixture = Fixture::new();
+    Config::default().team.set_team_type_in(&fixture.data, &fixture.project, TeamType::Default).unwrap();
+    let hub = fixture.open();
+    let runner = fixture.data.join("test-worker-runner");
+    fs::write(&runner, r#"#!/bin/sh
+set -eu
+test -n "$JGT_WORKER_REPORT"
+test -z "${JGT_WORKER_LAUNCH+x}${JGT_SANDBOX_PROJECT+x}"
+observe() {
+    printf '%s\n' "$1" >&0
+    dd bs=1 count=1 2>/dev/null >/dev/null
+}
+observe '"entry"'
+observe '"binding"'
+observe '"wrapping"'
+observe '"starting"'
+(
+    for i in $(seq 1 500); do
+        test -e "$JGT_DATA_DIR/finish" && exit 0
+        sleep 0.01
+    done
+    exit 1
+) </dev/null &
+child=$!
+observe "{\"spawned\":$child}"
+wait "$child"
+observe '{"waited":0}'
+observe '"finished"'
+"#).unwrap();
+    let socket = fixture.data.join("dispatch.sock");
+    let server = serve_hub(routes::router(hub.clone()), &socket).await;
+    let (token, parent) = sandbox_token::issue_workspace_supervisor(
+        &fixture.data, &fixture.project, "dispatch-parent", false, Harness::ClaudeCode, false).unwrap();
+    let mut registration = register_req("dispatch-parent", &fixture.project, Some("coordinator"), Some(token.clone()));
+    registration.pid = Some(i64::from(std::process::id()));
+    let supervisor = requester(&socket, &token);
+    let session: Session = supervisor.post("/v1/sessions/register", &registration).await.unwrap();
+    let terminal = hub.db.open_conversation(fixture.project.to_str().unwrap(), &session.id, "terminal").unwrap();
+    let turn = hub.db.terminal_send(&terminal.id, &session.id, "fixture").unwrap();
+    assert!(hub.db.claim_workspace_turn(&terminal.id, turn.id, Some(&parent.id)).unwrap());
+    let (executor_token, executor) = sandbox_token::issue_conversation_executor(
+        &fixture.data, &parent, &session.external_id).unwrap();
+    hub.db.board(|b| b.reserve_conversation_executor(&executor, &parent, &session, &terminal.id, turn.id)).unwrap();
+    let client = requester(&socket, &executor_token);
+    let request = host_request(&executor_token, &session, "tracked");
+    let start = "/v1/workers/host-start";
+    assert!(supervisor.post::<_, WorkerStartResponse>(start, &request).await.is_err());
+    let answer: WorkerStartResponse = client.post(start, &request).await.unwrap();
+    let active = wait_dispatch(&client, "tracked", "harness_spawned").await;
+    assert_eq!(active.generation.as_ref(), Some(&answer.generation));
+    assert_eq!(active.turn, Some(turn.id));
+    assert_eq!(active.conversation.as_ref(), Some(&terminal.id));
+    assert_eq!(active.reservation, "reporter");
+    assert!(active.runner_start.is_some());
+    assert!(active.harness_start.is_some());
+    assert!(client.post::<_, WorkerStartResponse>(start, &request).await.is_err());
+    let mut worker = register_req("tracked", &fixture.project, Some("spec-builder"), None);
+    worker.parent = Some(session.id.clone());
+    worker.pid = active.harness_pid;
+    worker.harness = Harness::Codex;
+    assert!(hub.register_from_peer(&worker, registration.pid).is_err());
+    let registered = hub.register_from_peer(&worker, active.runner_pid).unwrap();
+    fs::write(fixture.data.join("finish"), "").unwrap();
+    let result = wait_dispatch(&client, "tracked", "finished").await;
+    assert_eq!(result.runner_status, Some(0));
+    assert_eq!(result.harness_status, Some(0));
+    assert!(matches!(result.disposition, DispatchDisposition::Completed));
+    assert_eq!(result.session, Some(registered.id));
+    assert_eq!(result.phases.len(), 7);
+    let path = "/v1/workers/dispatch?worker=tracked";
+    let before = hub.db.board::<_, rusqlite::Error>(|b| b.c.query_row("SELECT phase,registered,exited FROM worker_dispatches", [],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))).unwrap();
+    let json = client.get::<serde_json::Value>(path).await.unwrap().to_string();
+    assert!(!json.contains(&executor_token) && !json.contains("fixture private") && !json.contains("dispatch-parent"));
+    let after = hub.db.board::<_, rusqlite::Error>(|b| b.c.query_row("SELECT phase,registered,exited FROM worker_dispatches", [],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))).unwrap();
+    assert_eq!(before, after);
+    assert!(HubClient::new(socket.clone()).get::<DispatchDiagnostic>(path).await.is_err());
+    assert!(hub.db.interrupt_turn(&terminal.id, turn.id).unwrap());
+    assert!(client.get::<DispatchDiagnostic>(path).await.is_err());
+    assert!(client.post::<_, WorkerStartResponse>(start, &request).await.is_err());
+    server.abort();
+}
+
+#[tokio::test]
+async fn synchronous_failure_and_early_exit_have_distinct_evidence() {
+    let fixture = Fixture::new();
+    Config::default().team.set_team_type_in(&fixture.data, &fixture.project, TeamType::Default).unwrap();
+    let hub = fixture.open();
+    let socket = fixture.data.join("dispatch.sock");
+    let server = serve_hub(routes::router(hub.clone()), &socket).await;
+    let token = sandbox_token::issue_host_coordinator(&fixture.data, &fixture.project, None, Harness::ClaudeCode).unwrap();
+    let client = requester(&socket, &token);
+    let parent: Session = client.post("/v1/sessions/register",
+        &register_req("parent", &fixture.project, Some("coordinator"), Some(token.clone()))).await.unwrap();
+    let start = "/v1/workers/host-start";
+    let request = host_request(&token, &parent, "retry");
+    let runner = fixture.data.join("test-worker-runner");
+    fs::write(&runner, "#!/missing/fixture-interpreter\n").unwrap();
+    fs::write(fixture.data.join("briefs"), "obstruction").unwrap();
+    assert!(client.post::<_, WorkerStartResponse>(start, &request).await.is_err());
+    let path = "/v1/workers/dispatch?worker=retry";
+    let brief: DispatchDiagnostic = client.get(path).await.unwrap();
+    assert_eq!(brief.phase, "brief_failed");
+    fs::remove_file(fixture.data.join("briefs")).unwrap();
+    assert!(client.post::<_, WorkerStartResponse>(start, &request).await.is_err());
+    let spawn: DispatchDiagnostic = client.get(path).await.unwrap();
+    assert_eq!(spawn.phase, "spawn_failed");
+    assert_eq!(spawn.reservation, "absent");
+    assert!(spawn.runner_pid.is_none());
+    assert_ne!(spawn.generation, brief.generation);
+    fs::write(&runner, "#!/bin/sh\nexit 37\n").unwrap();
+    let answer: WorkerStartResponse = client.post(start, &request).await.unwrap();
+    let early = wait_dispatch(&client, "retry", "spawned").await;
+    assert_eq!(early.runner_status, Some(37 << 8));
+    assert_eq!(early.generation, Some(answer.generation));
+    assert!(matches!(early.disposition, DispatchDisposition::Indeterminate | DispatchDisposition::ProcessIdentityChanged));
+    let first: DispatchDiagnostic = client.get(&format!("{path}&generation={}", brief.generation.unwrap())).await.unwrap();
+    assert_eq!(first.phase, "brief_failed");
+    let other = fixture.data.join("other");
+    fs::create_dir_all(&other).unwrap();
+    let token = sandbox_token::issue_host_coordinator(&fixture.data, &other, None, Harness::ClaudeCode).unwrap();
+    let foreign = requester(&socket, &token);
+    let _: Session = foreign.post("/v1/sessions/register", &register_req("other", &other, Some("coordinator"), Some(token))).await.unwrap();
+    assert!(foreign.get::<DispatchDiagnostic>(path).await.is_err());
+    server.abort();
+}
+
+#[tokio::test]
+async fn sandbox_runner_failures_are_observed_without_worker_api_reports() {
+    let fixture = Fixture::new();
+    let hub = fixture.open();
+    let socket = fixture.data.join("dispatch.sock");
+    let server = serve_hub(routes::router(hub.clone()), &socket).await;
+    let token = sandbox_token::issue_host_coordinator(&fixture.data, &fixture.project, None, Harness::ClaudeCode).unwrap();
+    let client = requester(&socket, &token);
+    let parent: Session = client.post("/v1/sessions/register",
+        &register_req("parent", &fixture.project, Some("coordinator"), Some(token.clone()))).await.unwrap();
+    let runner = fixture.data.join("test-worker-runner");
+    for (worker, steps, expected) in [
+        ("bind", "entry binding", "binding"),
+        ("wrap", "entry binding wrapping", "wrapping"),
+        ("child", "entry binding wrapping starting", "starting"),
+    ] {
+        let task = fixture.task(&hub);
+        let mut request = host_request(&token, &parent, worker).request;
+        request.skill = "reviewer".into();
+        request.task_id = Some(task.id.clone());
+        request.review_round = Some(1);
+        request.brief_file = ".team/runs/check/brief".into();
+        fs::write(&runner, format!(r#"#!/bin/sh
+set -eu
+for step in {steps} start_failed; do
+    printf '"%s"\n' "$step" >&0
+    dd bs=1 count=1 2>/dev/null >/dev/null
+done
+exit 11
+"#)).unwrap();
+        let _: WorkerStartResponse = client.post("/v1/workers/start", &request).await.unwrap();
+        let failed = wait_dispatch(&client, worker, "start_failed").await;
+        assert_eq!(failed.failure.as_deref(), Some(expected));
+        assert_eq!(failed.runner_status, Some(11 << 8));
+        assert_eq!(failed.reservation, "reserved");
+        assert_eq!(failed.task.as_ref(), Some(&task.id));
+        assert!(failed.registered.is_none() && failed.harness_pid.is_none());
+        assert!(matches!(failed.disposition, DispatchDisposition::PreStartFailure));
+        assert!(client.post::<_, WorkerStartResponse>("/v1/workers/start", &request).await.is_err());
+    }
+    server.abort();
 }

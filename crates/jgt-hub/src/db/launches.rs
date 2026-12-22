@@ -255,8 +255,10 @@ impl Board<'_> {
         Ok(())
     }
 
-    /// Atomically reserve a replacement grant for an existing finished coder.
-    pub fn reserve_coder_resume(&self, launch: &Launch, worker_id: &str, record: &jgt_core::coder_resume::CoderResume) -> HubResult<String> {
+    pub(crate) fn validate_resume(
+        &self, project: &std::path::Path, role: &str, external: &str, worker_id: &str,
+        record: &jgt_core::coder_resume::CoderResume,
+    ) -> HubResult<()> {
         let denied = || HubError::Conflict("coder continuation is no longer available".into());
         let lookup = |id: &str| self.c.query_row(&format!("SELECT {SESSION_COLUMNS} FROM sessions s WHERE s.id=?1"), [id], session_from_row).optional();
         let worker = lookup(worker_id)?.ok_or_else(denied)?;
@@ -269,18 +271,26 @@ impl Board<'_> {
             Some(task) if record.needs_task_history() => self.events(&task.id)?,
             _ => Vec::new(),
         };
-        if !parent.status.is_connected() || !self.current_parent(Some(&parent.id), launch.project.to_str())?
-            || !record.matches(&parent, &worker, task.as_ref(), &launch.project, &record.worktree, &record.run, &history)
-            || launch.external_id.as_deref() != Some(worker.external_id.as_str())
-            || launch.role.as_deref() != worker.role.as_deref() {
+        if !parent.status.is_connected() || !self.current_parent(Some(&parent.id), project.to_str())?
+            || !record.matches(&parent, &worker, task.as_ref(), project, &record.worktree, &record.run, &history)
+            || external != worker.external_id
+            || Some(role) != worker.role.as_deref() {
             return Err(denied());
         }
+        Ok(())
+    }
+
+    /// Atomically reserve a replacement grant for an existing finished coder.
+    pub fn reserve_coder_resume(&self, launch: &Launch, worker_id: &str, record: &jgt_core::coder_resume::CoderResume) -> HubResult<String> {
+        let denied = || HubError::Conflict("coder continuation is no longer available".into());
+        self.validate_resume(&launch.project, launch.role.as_deref().ok_or_else(denied)?,
+            launch.external_id.as_deref().ok_or_else(denied)?, worker_id, record)?;
         let old: String = self.c.query_row(
             "SELECT id FROM sandbox_launches WHERE session_id=?1 AND retired=0 AND reported=0",
             [worker_id], |row| row.get(0)).optional()?.ok_or_else(denied)?;
         self.c.execute("UPDATE sandbox_launches SET retired=1 WHERE id=?1", [&old])?;
         self.c.execute("INSERT INTO sandbox_launches(id,external_id,session_id,reported) VALUES(?1,?2,?3,1)",
-            params![launch.id, worker.external_id, worker_id])?;
+            params![launch.id, launch.external_id, worker_id])?;
         Ok(old)
     }
 
@@ -338,5 +348,107 @@ impl Board<'_> {
                 AND t.archived=0 AND t.review_rounds+1=l.review_round
                 AND s.parent_id=(SELECT id FROM sessions WHERE cwd=t.workspace AND role='coordinator'
                     AND status!='ended' ORDER BY created_at DESC, id DESC LIMIT 1)))"), [launch], session_from_row).optional()
+    }
+}
+
+pub(super) const DISPATCH_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS worker_dispatches (
+    generation TEXT PRIMARY KEY, launch TEXT UNIQUE NOT NULL, project TEXT NOT NULL,
+    worker TEXT NOT NULL, role TEXT NOT NULL, coordinator TEXT NOT NULL,
+    authority TEXT NOT NULL, conversation TEXT, turn INTEGER, direct INTEGER NOT NULL,
+    continuation TEXT, resume_thread TEXT, prior TEXT, task TEXT, task_version INTEGER, cycle INTEGER,
+    review_round INTEGER, snapshot INTEGER, run TEXT NOT NULL, cwd TEXT NOT NULL,
+    created INTEGER NOT NULL, owner TEXT NOT NULL, phase TEXT NOT NULL DEFAULT 'reserved',
+    supervisor_pid INTEGER NOT NULL, supervisor_start INTEGER,
+    runner_pid INTEGER, runner_start INTEGER, harness_pid INTEGER, harness_start INTEGER,
+    registered INTEGER, session TEXT, harness_status INTEGER, runner_status INTEGER,
+    failure TEXT, registration_refused INTEGER,
+    exited INTEGER, failed INTEGER
+);
+CREATE INDEX IF NOT EXISTS worker_dispatch_lookup ON worker_dispatches(worker, project);
+CREATE INDEX IF NOT EXISTS dispatch_external ON worker_dispatches(worker);
+CREATE TABLE IF NOT EXISTS dispatch_phases (
+    generation TEXT NOT NULL REFERENCES worker_dispatches(generation), phase TEXT NOT NULL, observed INTEGER NOT NULL,
+    PRIMARY KEY(generation,phase)
+);
+";
+
+impl Board<'_> {
+    pub(super) fn registration_dispatch(
+        &self, r: &Registration, launch: Option<&Launch>, peer: Option<i64>, previous: Option<&Session>,
+    ) -> HubResult<Option<String>> {
+        let denied = || HubError::Forbidden("registration does not own this dispatch".into());
+        if let Some(launch) = launch {
+            let generation = self.c.query_row(
+                "SELECT generation FROM worker_dispatches WHERE launch=?1 AND worker=?2
+                 AND coordinator=?3 AND role=?4 AND direct=0 AND project=?5 AND failed IS NULL",
+                params![launch.id, r.external_id, r.parent_id, r.role, r.sandbox_project],
+                |row| row.get::<_, String>(0)).optional()?;
+            if generation.is_none() && self.c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM worker_dispatches WHERE launch=?1 OR (worker=?2 AND direct=1 AND failed IS NULL))",
+                params![launch.id, r.external_id], |row| row.get::<_, bool>(0))?
+            {
+                return Err(denied());
+            }
+            return Ok(generation);
+        }
+        let dispatch = self.c.query_row(
+            "SELECT generation, runner_pid, runner_start, COALESCE(session,continuation),
+             role=?2 AND coordinator=?3 AND cwd=?4 AND exited IS NULL AND phase IN ('starting','harness_spawned','registration_refused')
+             FROM worker_dispatches WHERE worker=?1 AND direct=1 AND failed IS NULL ORDER BY rowid DESC LIMIT 1",
+            params![r.external_id, r.role, r.parent_id, r.cwd],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<String>>(3)?, row.get::<_, Option<bool>>(4)?))).optional()?;
+        let Some((generation, pid, start, session, active)) = dispatch else { return Ok(None); };
+        let (Some(pid), Some(start), Some(peer)) = (pid, start, peer) else { return Err(denied()); };
+        if active != Some(true) || session.as_deref() != previous.map(|s| s.id.as_str())
+            || !std::iter::successors(Some(peer), |p| jgt_core::procs::parent_pid(*p)).take(128).any(|p| p == pid)
+            || !jgt_core::procs::is_alive(pid, Some(start))
+        {
+            return Err(denied());
+        }
+        Ok(Some(generation))
+    }
+}
+
+#[cfg(test)]
+mod dispatch_migration {
+    use crate::db::{Db, SCHEMA_VERSION};
+    use rusqlite::Connection;
+
+    #[test]
+    fn upgrade_preserves_legacy_origins_without_inventing_dispatches() {
+        let dir = std::env::temp_dir().join(format!("dispatch-{}", ulid::Ulid::generate()));
+        let path = dir.join("hub.db");
+        drop(Db::open(&path).unwrap());
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TABLE dispatch_phases;
+            DROP TABLE worker_dispatches;
+            INSERT INTO sandbox_launches(id,external_id) VALUES ('old','legacy');
+            INSERT INTO worker_conversation_origins VALUES ('old','legacy','parent','conversation',1);
+            CREATE TABLE dispatch_external(id INTEGER);
+            PRAGMA user_version=37;").unwrap();
+        drop(conn);
+        assert!(Db::open(&path).is_err());
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 37);
+        assert_eq!(conn.query_row("SELECT count(*) FROM sqlite_master WHERE name='worker_dispatches'", [],
+            |r| r.get::<_, i64>(0)).unwrap(), 0);
+        conn.execute_batch("DROP TABLE dispatch_external;").unwrap();
+        drop(conn);
+        for _ in 0..2 {
+            let db = Db::open(&path).unwrap();
+            db.board::<_, rusqlite::Error>(|b| {
+                assert_eq!(b.c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, SCHEMA_VERSION);
+                let count: i64 = b.c.query_row("SELECT COUNT(*) FROM worker_dispatches", [], |r| r.get(0))?;
+                assert_eq!(count, 0);
+                let count: i64 = b.c.query_row("SELECT COUNT(*) FROM worker_conversation_origins o
+                    JOIN sandbox_launches l ON l.id=o.launch_id WHERE o.turn_id=1 AND l.session_id IS NULL
+                    AND l.task_id IS NULL AND l.retired=0", [], |r| r.get(0))?;
+                assert_eq!(count, 1);
+                Ok(())
+            }).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

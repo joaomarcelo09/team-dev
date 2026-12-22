@@ -168,6 +168,11 @@ enum Command {
 
 #[derive(Subcommand)]
 enum WorkersCommand {
+    Dispatch {
+        worker: String,
+        #[arg(long)]
+        generation: Option<String>,
+    },
     /// List workers (also the default when no subcommand is supplied).
     List {
         /// Coordinator session id (default: the Coordinator running this command).
@@ -213,6 +218,7 @@ async fn main() {
         Some(Command::Workers { parent, command }) => match command {
             None => workers::list(parent).await,
             Some(WorkersCommand::List { parent: selected }) => workers::list(selected.or(parent)).await,
+            Some(WorkersCommand::Dispatch { worker, generation }) => workers::dispatch(worker, generation).await,
             Some(WorkersCommand::Inspect { session }) => terminal_ui::inspect_worker(&session).await,
             Some(WorkersCommand::Logs { session, follow }) => terminal_ui::worker_logs(&session, follow).await,
         },

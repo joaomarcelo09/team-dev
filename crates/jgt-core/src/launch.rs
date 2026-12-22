@@ -1144,3 +1144,55 @@ mod tests {
         assert!(shown.contains("<redacted>"), "{shown}");
     }
 }
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunnerObservation {
+    Entry,
+    Binding,
+    Wrapping,
+    Starting,
+    Spawned(u32),
+    StartFailed,
+    RegistrationRefused,
+    RegistrationUnconfirmed,
+    WaitFailed,
+    Waited(i32),
+    Finished,
+}
+
+pub const DISPATCH_ENV: &str = "JGT_WORKER_DISPATCH";
+
+pub fn spawn_runner(
+    plan: &LaunchPlan,
+    generation: &str,
+) -> std::io::Result<(std::process::Child, std::os::unix::net::UnixStream)> {
+    use std::os::{fd::OwnedFd, unix::{fs::OpenOptionsExt, process::CommandExt}};
+    let (host, runner) = std::os::unix::net::UnixStream::pair()?;
+    let log = plan.log.as_ref().ok_or_else(|| std::io::Error::other("missing worker log"))?;
+    if let Some(dir) = log.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::fs::OpenOptions::new().create(true).append(true).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(log)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("invalid worker log"));
+    }
+    let mut command = Command::new(&plan.program);
+    for key in &plan.env_remove {
+        command.env_remove(key);
+    }
+    for key in [crate::sandbox_token::WORKER_ENV, crate::sandbox::FORCED_PROJECT_ENV, "JGT_WORKER_REPORT"] {
+        command.env_remove(key);
+    }
+    if let Some(cwd) = &plan.cwd {
+        command.current_dir(cwd);
+    }
+    let child = command.args(&plan.args)
+        .envs(plan.env.iter().map(|(k, v)| (k, v)))
+        .env(DISPATCH_ENV, generation)
+        .process_group(0)
+        .stdin(Stdio::from(OwnedFd::from(runner)))
+        .stdout(file.try_clone()?).stderr(file).spawn()?;
+    Ok((child, host))
+}

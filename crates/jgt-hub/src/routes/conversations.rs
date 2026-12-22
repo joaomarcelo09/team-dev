@@ -38,10 +38,18 @@ async fn worker_origin(State(hub): State<SharedHub>, Extension(origin): Extensio
     }
     let (token, launch) = jgt_core::sandbox_token::issue_launch(hub.data_dir(), &origin.0.project, Some("reporter"), Some(&session), Some(&req.text), false)
         .map_err(|_| HubError::Internal(anyhow::anyhow!("could not issue worker report credential")))?;
-    hub.db.board::<_, rusqlite::Error>(|b| {
+    if let Err(error) = hub.db.board(|b| {
+        if b.conversation_executor(&origin.0.id)? != Some((id.clone(), turn, session.clone()))
+            || b.c.query_row("SELECT EXISTS(SELECT 1 FROM worker_dispatches WHERE worker=?1)", [&req.text], |r| r.get::<_, bool>(0))?
+        {
+            return Err(denied());
+        }
         b.c.execute("INSERT INTO worker_conversation_origins (launch_id,worker_external_id,coordinator_id,conversation_id,turn_id) VALUES (?1,?2,?3,?4,?5)", rusqlite::params![launch.id,req.text,session,id,turn])?;
         Ok(())
-    })?;
+    }) {
+        let _ = std::fs::remove_file(jgt_core::sandbox_token::file(hub.data_dir(), &token));
+        return Err(error);
+    }
     Ok(Json(SendRequest { text: token }))
 }
 

@@ -258,10 +258,86 @@ pub struct WorkerStartRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerStartResponse {
+    #[serde(default)]
+    pub generation: String,
     /// The project the worker was started for.
     pub project: String,
     /// The standard "Started …" line, for the sandboxed CLI to print.
     pub started: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct HostWorkerStart {
+    pub request: WorkerStartRequest,
+    pub brief: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DispatchQuery {
+    pub worker: String,
+    pub generation: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct WorkerAccounting {
+    pub starts: Vec<i64>,
+    pub finishes: Vec<i64>,
+    pub incomplete: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchDisposition {
+    #[default]
+    LegacyUnknown,
+    PreStartFailure,
+    Interrupted,
+    ProcessIdentityChanged,
+    Running,
+    Completed,
+    Indeterminate,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct DispatchDiagnostic {
+    pub phases: Vec<(String, i64)>,
+    pub failed: Option<i64>,
+    pub worker: String,
+    pub generation: Option<String>,
+    pub coordinator: Option<String>,
+    pub conversation: Option<String>,
+    pub turn: Option<i64>,
+    pub role: Option<String>,
+    pub direct: Option<bool>,
+    pub continuation: Option<String>,
+    pub task: Option<String>,
+    pub task_version: Option<i64>,
+    pub cycle: Option<i64>,
+    pub review_round: Option<i64>,
+    pub snapshot: Option<i64>,
+    pub run: Option<String>,
+    pub created: Option<i64>,
+    pub phase: String,
+    pub failure: Option<String>,
+    pub registration_refused: Option<i64>,
+    pub supervisor_pid: Option<i64>,
+    pub supervisor_start: Option<i64>,
+    pub runner_pid: Option<i64>,
+    pub runner_start: Option<i64>,
+    pub harness_pid: Option<i64>,
+    pub harness_start: Option<i64>,
+    pub harness_status: Option<i32>,
+    pub runner_status: Option<i32>,
+    pub exited: Option<i64>,
+    pub group_live: Option<bool>,
+    pub reservation: String,
+    pub session: Option<String>,
+    pub session_status: Option<String>,
+    pub registered: Option<i64>,
+    pub board: WorkerAccounting,
+    pub run_events: WorkerAccounting,
+    pub disposition: DispatchDisposition,
+    pub blockers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

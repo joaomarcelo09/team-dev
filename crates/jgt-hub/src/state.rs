@@ -25,6 +25,7 @@ use tokio::sync::{broadcast, watch};
 pub(crate) mod board;
 pub(crate) mod merge_verification;
 mod plans;
+mod dispatch;
 
 use merge_verification::{CliMergeVerifier, HostRepositoryResolver, MergeVerifier};
 
@@ -44,6 +45,7 @@ struct TerminalAttachment {
 
 pub struct Hub {
     pub db: Db,
+    supervision: String,
     pub config: RwLock<Config>,
     /// Where the host-side team registry and sandbox tokens live. Production is jg-team-dev's
     /// data dir; tests point it at a temp folder so they never touch the user's state.
@@ -166,6 +168,8 @@ pub struct WorkerStartPlan {
     /// The brief, read by the hub itself, and the host-private copy `worker-run` reads it from.
     pub brief: String,
     pub brief_copy: PathBuf,
+    continuation: Option<jgt_core::coder_resume::CoderResume>,
+    direct: bool,
 }
 
 /// The largest brief the hub reads from a sandboxed project.
@@ -335,6 +339,7 @@ impl Hub {
         let first_run_settings = settings_first_run_is_trusted(&config_path, &data_dir);
         Arc::new(Hub {
             db,
+            supervision: ulid::Ulid::generate().to_string(),
             config: RwLock::new(config),
             data_dir,
             config_path,
@@ -578,6 +583,10 @@ impl Hub {
     }
 
     pub fn register(&self, req: &RegisterRequest) -> HubResult<Session> {
+        self.register_from_peer(req, None)
+    }
+
+    pub(crate) fn register_from_peer(&self, req: &RegisterRequest, peer: Option<i64>) -> HubResult<Session> {
         if req.external_id.trim().is_empty() {
             return Err(HubError::BadRequest("external_id is required".into()));
         }
@@ -646,7 +655,8 @@ impl Hub {
             None => sandbox_cwd(req.cwd.as_deref(), sandbox_project),
         };
         let pid_start = req.pid.and_then(procs::start_time);
-        let (session, previous) = self.db.upsert_session(
+        let (session, previous) = self.db.upsert_from_peer(
+            peer,
             &Registration {
                 harness: req.harness,
                 external_id: &req.external_id,
@@ -1556,7 +1566,9 @@ impl Hub {
     fn worker_cli(&self) -> HubResult<PathBuf> {
         match &self.worker_cli {
             Some(path) => Ok(path.clone()),
-            None => cli_exe(),
+            None => std::env::current_exe().ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join("jg-team-dev")))
+                .ok_or_else(|| HubError::Forbidden("host worker runner is unavailable".into())),
         }
     }
 
@@ -1618,10 +1630,10 @@ impl Hub {
             }
             launch.project
         };
-        self.prepare_worker(req, &parent, project)
+        self.prepare_worker(req, &parent, project, None)
     }
 
-    fn prepare_worker(&self, req: &WorkerStartRequest, parent: &Session, project: PathBuf) -> HubResult<WorkerStartPlan> {
+    fn prepare_worker(&self, req: &WorkerStartRequest, parent: &Session, project: PathBuf, host_brief: Option<&str>) -> HubResult<WorkerStartPlan> {
         if !parent.is_coordinator() || !parent.status.is_connected() {
             return Err(HubError::Forbidden("only an active Coordinator can start a worker".into()));
         }
@@ -1650,8 +1662,16 @@ impl Hub {
         if !safe_worker_id(&req.session_id) {
             return Err(HubError::BadRequest("the worker id is not valid".into()));
         }
-        let brief = project_path(&project, &req.brief_file, "brief")?;
-        let brief_text = read_sandbox_brief(&project, &brief)?;
+        let direct = host_brief.is_some();
+        let (brief, brief_text) = match host_brief {
+            Some(text) if !text.trim().is_empty() && text.len() <= MAX_BRIEF_BYTES as usize => (None, text.to_owned()),
+            Some(_) => return Err(HubError::BadRequest("invalid worker brief".into())),
+            None => {
+                let file = project_path(&project, &req.brief_file, "brief")?;
+                let text = read_sandbox_brief(&project, &file)?;
+                (Some(file), text)
+            }
+        };
         let cwd = project_path(&project, &req.cwd, "folder")?;
         if !cwd.is_dir() {
             return Err(HubError::BadRequest(format!(
@@ -1666,7 +1686,7 @@ impl Hub {
                 run_dir.display()
             )));
         }
-        if !run_dir.starts_with(project.join(".team").join("runs")) {
+        if run_dir.parent() != Some(project.join(".team").join("runs").as_path()) {
             return Err(HubError::BadRequest(
                 "the run folder must be under .team/runs".into(),
             ));
@@ -1700,7 +1720,7 @@ impl Hub {
                 return Err(HubError::BadRequest("a continuation must keep the worker's original settings".into()));
             }
             let worker = self.session(worker_id)?;
-            if worker.external_id != req.session_id || worker.role.as_deref() != Some(req.skill.as_str()) || worker.sandbox_project.as_deref() != project.to_str() {
+            if worker.external_id != req.session_id || worker.role.as_deref() != Some(req.skill.as_str()) || worker.sandbox_project.as_deref() != (if direct { None } else { project.to_str() }) {
                 return Err(HubError::Forbidden("worker identity does not match this project".into()));
             }
             let task = if planning {
@@ -1752,7 +1772,11 @@ impl Hub {
         let brief_copy = self
             .data_dir
             .join("briefs")
-            .join(format!("{}.md", req.session_id));
+            .join(if req.resume_worker.is_some() {
+                format!("{}-{}.md", req.session_id, ulid::Ulid::generate())
+            } else {
+                format!("{}.md", req.session_id)
+            });
         let spec = jgt_core::launch::WorkerRunSpec {
             skill: &req.skill,
             task: &req.task,
@@ -1767,14 +1791,10 @@ impl Hub {
         };
         let mut plan = jgt_core::launch::worker_run_plan(self.worker_cli()?, &spec, &self.data_dir);
         if let Some(record) = &continuation { plan.args.extend(["--resume-thread".into(), record.thread.clone()]); }
-        plan.args.extend([
-            "--project-brief".to_string(),
-            brief.to_string_lossy().into_owned(),
-        ]);
-        plan.env.push((
-            jgt_core::sandbox::FORCED_PROJECT_ENV.into(),
-            project.to_string_lossy().into_owned(),
-        ));
+        if let Some(brief) = brief {
+            plan.args.extend(["--project-brief".into(), brief.to_string_lossy().into_owned()]);
+            plan.env.push((jgt_core::sandbox::FORCED_PROJECT_ENV.into(), project.to_string_lossy().into_owned()));
+        }
         // `worker-run` runs on the host, so it must read and write the host's data directory even
         // though the request came from a sandbox with its own fake one.
         plan.env.push((
@@ -1788,120 +1808,17 @@ impl Hub {
             run,
             brief: brief_text,
             brief_copy,
+            continuation,
+            direct,
         })
     }
 
     /// Starts a sandbox-requested worker on the host. The `worker-run` process wraps the worker
     /// itself with a host-issued launch token, so it registers through the sandbox socket; nothing
     /// is nested inside the requesting sandbox and the hub does not wait for the worker.
-    pub fn start_worker(&self, req: &WorkerStartRequest) -> HubResult<WorkerStartResponse> {
+    pub fn start_worker(self: &Arc<Self>, req: &WorkerStartRequest) -> HubResult<WorkerStartResponse> {
         let prepared = self.worker_start_plan(req)?;
         self.spawn_worker(req, prepared)
-    }
-
-    fn spawn_worker(
-        &self,
-        req: &WorkerStartRequest,
-        prepared: WorkerStartPlan,
-    ) -> HubResult<WorkerStartResponse> {
-        let WorkerStartPlan {
-            project,
-            mut plan,
-            run,
-            brief,
-            brief_copy,
-        } = prepared;
-        plan.program = plan
-            .program
-            .canonicalize()
-            .map_err(|_| HubError::Forbidden("host worker runner is unavailable".into()))?;
-        if plan.program.starts_with(&project) {
-            return Err(HubError::Forbidden(
-                "host worker runner is inside the writable project".into(),
-            ));
-        }
-        let coordinator = jgt_core::sandbox_token::launch(&self.data_dir, &req.token)
-            .ok_or_else(|| HubError::Forbidden("Coordinator launch expired".into()))?;
-        let (token, launch) = jgt_core::sandbox_token::issue_launch(
-            &self.data_dir,
-            &project,
-            Some(&req.skill),
-            Some(&req.parent),
-            Some(&req.session_id),
-            req.resume_worker.is_some(),
-        )
-        .map_err(|_| HubError::Internal(anyhow::anyhow!("could not issue worker launch")))?;
-        let review_task = (req.skill == "reviewer")
-            .then_some(req.task_id.as_deref())
-            .flatten();
-        let grant_file = jgt_core::sandbox_token::file(&self.data_dir, &token);
-        let prior_launch = match self.db.board(|b| {
-            let owner = match &coordinator.executor_parent {
-                Some(parent) if b.conversation_executor(&coordinator.id)?.is_some_and(|(_, _, id)| id == req.parent) => parent,
-                Some(_) => return Err(HubError::Forbidden("executor turn is no longer active".into())),
-                None => &coordinator.id,
-            };
-            if !b.launch_session(owner)?.is_some_and(|s| s.id == req.parent && s.status.is_connected()) {
-                return Err(HubError::Forbidden(
-                    "Coordinator launch is no longer active".into(),
-                ));
-            }
-            if let Some(id) = &req.task_id {
-                let task = b.task(id)?.ok_or(HubError::NotFound("task"))?;
-                if task.workspace != project.to_string_lossy() {
-                    return Err(HubError::Forbidden("worker task belongs to another workspace".into()));
-                }
-                self.require_plan_task(b, &task, &jgt_core::Actor::Coordinator { session: req.parent.clone() })?;
-                if self.plans_required()? && task.run_id.as_deref() != Some(run.as_str()) {
-                    return Err(HubError::Conflict("the task's run changed before launch".into()));
-                }
-                board::ensure_task_can_run(&task)?;
-            }
-            let prior = if let Some(worker) = &req.resume_worker {
-                let record = jgt_core::coder_resume::load(&self.data_dir, &req.session_id)
-                    .map_err(|_| HubError::Forbidden("coder continuation record unavailable".into()))?;
-                b.reserve_coder_resume(&launch, worker, &record).map(Some)
-            } else {
-                b.reserve_worker(&launch, review_task, req.review_round).map(|()| None)
-            }?;
-            if let Some((conversation, turn, _)) = b.conversation_executor(&coordinator.id)? {
-                b.c.execute("INSERT INTO worker_conversation_origins (launch_id,worker_external_id,coordinator_id,conversation_id,turn_id) VALUES (?1,?2,?3,?4,?5)", rusqlite::params![launch.id,req.session_id,req.parent,conversation,turn])?;
-            } else {
-                b.c.execute("INSERT INTO worker_conversation_origins (launch_id,worker_external_id,coordinator_id,conversation_id,turn_id) VALUES (?1,?2,?3,'',0)", rusqlite::params![launch.id,req.session_id,req.parent])?;
-            }
-            Ok::<_, HubError>(prior)
-        }) {
-            Ok(prior) => prior,
-            Err(error) => { let _ = std::fs::remove_file(grant_file); return Err(error); }
-        };
-        plan.env
-            .push((jgt_core::sandbox_token::WORKER_ENV.into(), token));
-        let started = jgt_core::confined::write_private(&brief_copy, brief.as_bytes())
-            .map_err(|e| anyhow::anyhow!("writing the host worker brief: {e}"))
-            .and_then(|()| jgt_core::launch::spawn(&plan).map_err(anyhow::Error::msg));
-        if let Err(error) = started {
-            let _ = std::fs::remove_file(&brief_copy);
-            let _ = std::fs::remove_file(grant_file);
-            self.db.board::<_, rusqlite::Error>(|b| {
-                b.c.execute("DELETE FROM worker_conversation_origins WHERE launch_id=?1", [&launch.id])?;
-                if let Some(prior) = &prior_launch {
-                    b.c.execute("DELETE FROM sandbox_launches WHERE id=?1 AND reported=1", [&launch.id])?;
-                    b.c.execute("UPDATE sandbox_launches SET retired=0 WHERE id=?1", [prior])
-                } else {
-                    b.c.execute("DELETE FROM sandbox_launches WHERE id=?1 AND session_id IS NULL", [&launch.id])
-                }
-            })?;
-            return Err(HubError::Internal(error));
-        }
-        Ok(WorkerStartResponse {
-            project: project.to_string_lossy().into_owned(),
-            started: jgt_core::team::worker_started_line(
-                &req.skill,
-                &req.session_id,
-                &req.task,
-                &run,
-            ),
-        })
     }
 
     // ── reconnect ───────────────────────────────────────────────────────────

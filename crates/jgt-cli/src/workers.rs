@@ -16,6 +16,7 @@ use jgt_core::{
     client::encode_query,
     config::{Config, EFFORT_LEVELS, SessionSettings},
     harness::{self, WorkerLaunch},
+    launch::{DISPATCH_ENV, RunnerObservation},
     paths, procs, sandbox,
     team::{self, PARENT_ENV, ROLE_ENV, TASK_ENV, WORKER_SKILLS},
 };
@@ -295,9 +296,6 @@ fn start_route(token: Option<String>) -> StartRoute {
     }
 }
 
-/// `jg-team-dev worker`: starts a worker in the background and returns at once. Inside a sandbox
-/// the host starts it (a nested bwrap could not issue a token the hub knows); outside, this
-/// process does, exactly as before.
 pub async fn start(args: WorkerArgs) -> Result<()> {
     if !WORKER_SKILLS.contains(&args.skill.as_str()) {
         bail!(
@@ -349,20 +347,15 @@ pub async fn start(args: WorkerArgs) -> Result<()> {
         let guidance = insights.guidance(&args.skill, &format!("{}\n{}", args.task, brief));
         brief.push_str(&guidance);
     }
+    let token = jgt_core::sandbox_token::coordinator_credential()
+        .context("start the worker from its registered Coordinator")?;
+    let client = client.with_timeout(Duration::from_secs(120));
     match start_route(jgt_core::sandbox_token::from_env()) {
-        StartRoute::Sandbox { token } => {
-            // The hub starts worker-run on the host and reads the run files prepared here; give it
-            // more than the ordinary request timeout.
-            let client = client.with_timeout(Duration::from_secs(120));
+        StartRoute::Sandbox { .. } => request_worker_start(&client, &args, &brief, &parent, &token).await,
+        StartRoute::Host if parent.sandbox_project.is_some() || sandbox::try_is_independent(&sandbox_project(&parent)?)? => {
             request_worker_start(&client, &args, &brief, &parent, &token).await
         }
-        StartRoute::Host if args.skill == "reviewer" && (parent.sandbox_project.is_some()
-            || sandbox::is_independent(&sandbox_project(&parent)?)) => {
-            let token = jgt_core::sandbox_token::coordinator_credential()
-                .context("start the reviewer from its registered Coordinator")?;
-            request_worker_start(&client, &args, &brief, &parent, &token).await
-        }
-        StartRoute::Host => start_on_host(&client, args, brief, parent).await,
+        StartRoute::Host => submit_start(&client, &args, &brief, &parent, &token, true).await,
     }
 }
 
@@ -594,6 +587,7 @@ async fn announce_worker_started(
     prepared: &PreparedWorker,
     skill: &str,
     task_title: &str,
+    generation: &str,
 ) -> Result<()> {
     runs::worker_started(
         &prepared.run.dir,
@@ -601,10 +595,11 @@ async fn announce_worker_started(
         skill,
         task_title,
         &prepared.cwd,
+        generation,
     )?;
     if let Some(t) = &prepared.task {
         let meta =
-            serde_json::json!({ "worker": prepared.id, "skill": skill, "run": prepared.run.id });
+            serde_json::json!({ "worker": prepared.id, "skill": skill, "run": prepared.run.id, "generation": generation });
         if let Err(e) = log_worker(
             client,
             &parent.id,
@@ -670,12 +665,23 @@ async fn request_worker_start(
     parent: &Session,
     token: &str,
 ) -> Result<()> {
+    submit_start(client, args, brief, parent, token, false).await
+}
+
+async fn submit_start(
+    client: &HubClient, args: &WorkerArgs, brief: &str, parent: &Session, token: &str, direct: bool,
+) -> Result<()> {
     let prepared = prepare_worker_start(client, args, brief, parent).await?;
     let project = sandbox_project(parent)?;
-    let briefs = prepared.run.dir.join("briefs");
-    std::fs::create_dir_all(&briefs)?;
-    let brief_file = briefs.join(format!("{}.md", if args.resume.is_some() { new_uuid()? } else { prepared.id.clone() }));
-    std::fs::write(&brief_file, brief)?;
+    let brief_file = if direct {
+        String::new()
+    } else {
+        let id = if args.resume.is_some() { new_uuid()? } else { prepared.id.clone() };
+        let file = prepared.run.dir.join("briefs").join(format!("{id}.md"));
+        let path = file.strip_prefix(&project)?;
+        jgt_core::confined::write(&project, path, brief.as_bytes(), jgt_core::confined::WriteMode::CreateNew)?;
+        project_relative(&project, &file)
+    };
     let request = WorkerStartRequest {
         token: token.to_string(),
         parent: parent.id.clone(),
@@ -683,7 +689,7 @@ async fn request_worker_start(
         resume_worker: args.resume.clone(),
         skill: args.skill.clone(),
         task: args.task.clone(),
-        brief_file: project_relative(&project, &brief_file),
+        brief_file,
         cwd: project_relative(&project, &prepared.cwd),
         run_dir: project_relative(&project, &prepared.run.dir),
         worktree: prepared.worktree_name.clone(),
@@ -692,15 +698,18 @@ async fn request_worker_start(
         model: args.model.clone(),
         effort: args.effort.clone(),
     };
-    let answer = client
-        .post::<_, WorkerStartResponse>("/v1/workers/start", &request)
-        .await
-        .context("could not ask the host to start the worker")?;
-    announce_worker_started(client, parent, &prepared, &args.skill, &args.task).await?;
+    let answer: WorkerStartResponse = if direct {
+        client.post("/v1/workers/host-start", &jgt_core::api::HostWorkerStart { request, brief: brief.into() }).await
+    } else {
+        client.post("/v1/workers/start", &request).await
+    }.context("could not ask the host to start the worker")?;
+    anyhow::ensure!(!answer.generation.is_empty(), "host did not return a worker dispatch identity");
     print!("{}", answer.started);
     if !answer.started.is_empty() && !answer.started.ends_with('\n') {
         println!();
     }
+    println!("Dispatch {} for worker {}", answer.generation, prepared.id);
+    announce_worker_started(client, parent, &prepared, &args.skill, &args.task, &answer.generation).await?;
     print_worker_settings(
         &args.skill,
         &prepared.cwd,
@@ -710,66 +719,13 @@ async fn request_worker_start(
     Ok(())
 }
 
-/// The host start, unchanged: prepare the run and worktree here, then launch the same
-/// `worker-run` the hub launches for a sandboxed Coordinator.
-async fn start_on_host(
-    client: &HubClient,
-    args: WorkerArgs,
-    brief: String,
-    parent: Session,
-) -> Result<()> {
-    let prepared = prepare_worker_start(client, &args, &brief, &parent).await?;
-    let continuation = if let Some(worker_id) = &args.resume {
-        let worker: Session = client.get(&format!("/v1/sessions/{worker_id}")).await?;
-        let task = prepared.task.as_ref();
-        let record = jgt_core::coder_resume::load(&paths::data_dir(), &worker.external_id)
-            .context("no host-owned continuation record for this coder")?;
-        let history = match task {
-            Some(task) if record.needs_task_history() => {
-                let response: TaskEventsResponse = client.get(&task_path(&parent, &task.id, "/events")?).await?;
-                response.events
-            }
-            _ => Vec::new(),
-        };
-        anyhow::ensure!(record.matches(&parent, &worker, task, &sandbox_project(&parent)?, &prepared.cwd.canonicalize()?, &prepared.run.dir.canonicalize()?, &history), "the coder continuation does not match the current task, round, run or worktree");
-        Some(record)
-    } else { None };
-    let briefs = paths::data_dir().join("briefs");
-    std::fs::create_dir_all(&briefs)?;
-    let brief_file = briefs.join(format!("{}.md", if args.resume.is_some() { new_uuid()? } else { prepared.id.clone() }));
-    std::fs::write(&brief_file, &brief)?;
-    let spec = jgt_core::launch::WorkerRunSpec {
-        skill: &args.skill,
-        task: &args.task,
-        parent: &parent.id,
-        session_id: &prepared.id,
-        brief_file: &brief_file,
-        cwd: &prepared.cwd,
-        run_dir: &prepared.run.dir,
-        task_id: prepared.task.as_ref().map(|t| t.id.as_str()),
-        model: continuation.as_ref().map(|r| r.model.as_str()).or(args.model.as_deref()),
-        effort: continuation.as_ref().map(|r| r.effort.as_str()).or(args.effort.as_deref()),
-    };
-    let mut plan =
-        jgt_core::launch::worker_run_plan(std::env::current_exe()?, &spec, &paths::data_dir());
-    let report_token = if let (Ok(conversation), Ok(turn)) = (std::env::var("JGT_EXECUTOR_CONVERSATION"), std::env::var("JGT_EXECUTOR_TURN")) {
-        let response: jgt_core::api::SendRequest = client.post(&format!("/v1/sessions/{}/conversations/{conversation}/turns/{turn}/workers", parent.id), &jgt_core::api::SendRequest { text: prepared.id.clone() }).await?;
-        Some(response.text)
-    } else { None };
-    if let Some(token) = report_token { plan.env.push(("JGT_WORKER_REPORT".into(), token)); }
-    if let Some(record) = &continuation { plan.args.extend(["--resume-thread".into(), record.thread.clone()]); }
-    jgt_core::launch::spawn(&plan).map_err(anyhow::Error::msg)?;
-    announce_worker_started(client, &parent, &prepared, &args.skill, &args.task).await?;
-    println!(
-        "{}",
-        team::worker_started_line(&args.skill, &prepared.id, &args.task, &prepared.run.id)
-    );
-    print_worker_settings(
-        &args.skill,
-        &prepared.cwd,
-        args.model.as_deref(),
-        args.effort.as_deref(),
-    );
+pub async fn dispatch(worker: String, generation: Option<String>) -> Result<()> {
+    let mut path = format!("/v1/workers/dispatch?worker={}", encode_query(&worker));
+    if let Some(id) = generation {
+        path.push_str(&format!("&generation={}", encode_query(&id)));
+    }
+    let evidence: jgt_core::api::DispatchDiagnostic = HubClient::default().get(&path).await?;
+    println!("{}", serde_json::to_string_pretty(&evidence)?);
     Ok(())
 }
 
@@ -1056,7 +1012,7 @@ async fn register(
     title: &str,
     pid: Option<u32>,
     token: Option<String>,
-) -> Option<Session> {
+) -> Result<Option<Session>> {
     let req = jgt_core::api::RegisterRequest {
         harness: settings.harness.session_harness(),
         external_id: args.session_id.clone(),
@@ -1073,10 +1029,12 @@ async fn register(
         .post::<_, Session>("/v1/sessions/register", &req)
         .await
     {
-        Ok(s) => Some(s),
+        Ok(s) => Ok(Some(s)),
         Err(e) => {
             eprintln!("jg-team-dev: registering the worker: {e}");
-            None
+            let refused = matches!(e, jgt_core::ClientError::Status { status, .. } if status.is_client_error());
+            observe(if refused { RunnerObservation::RegistrationRefused } else { RunnerObservation::RegistrationUnconfirmed })?;
+            Ok(None)
         }
     }
 }
@@ -1164,7 +1122,7 @@ async fn could_not_start(
     err: &anyhow::Error,
 ) {
     if let Some(task) = &args.task_id {
-        let meta = serde_json::json!({ "worker": args.session_id, "skill": args.skill, "ok": false, "error": format!("{err:#}") });
+        let meta = serde_json::json!({ "worker": args.session_id, "skill": args.skill, "generation": std::env::var(DISPATCH_ENV).ok(), "ok": false, "error": format!("{err:#}") });
         if let Err(e) = report
             .log(
                 task,
@@ -1208,6 +1166,19 @@ fn apply_continuation(
 }
 
 /// Resolves the worker's settings, writes what its harness loads, and starts it.
+fn observe(event: RunnerObservation) -> Result<()> {
+    use std::{io::Write, os::fd::AsFd};
+    if std::env::var_os(DISPATCH_ENV).is_none() {
+        return Ok(());
+    }
+    let mut pipe = std::fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
+    writeln!(pipe, "{}", serde_json::to_string(&event)?)?;
+    let mut ack = [0];
+    pipe.read_exact(&mut ack)?;
+    anyhow::ensure!(ack == [1], "host supervision lost");
+    Ok(())
+}
+
 fn start_worker(config: &Config, args: &WorkerRunArgs, title: &str, report_token: &mut Option<String>) -> Result<Started> {
     let (settings, notes) = worker_settings(
         config,
@@ -1251,7 +1222,17 @@ fn start_worker(config: &Config, args: &WorkerRunArgs, title: &str, report_token
         .map_err(anyhow::Error::msg)?;
     plan.env_remove.push("JGT_WORKER_REPORT".into());
     plan = apply_continuation(plan, &args.skill, settings.harness, args.resume_thread.as_deref())?;
+    observe(RunnerObservation::Binding)?;
     let forced = forced_project();
+    if std::env::var_os(DISPATCH_ENV).is_some() {
+        anyhow::ensure!(std::env::current_dir()? == args.cwd && args.cwd.canonicalize()? == args.cwd,
+            "worker folder changed before launch");
+        let root = args.run_dir.ancestors().nth(3).context("missing run project")?;
+        anyhow::ensure!(forced.is_some() == args.project_brief.is_some()
+            && forced.as_deref().is_none_or(|project| project == root)
+            && args.cwd.starts_with(root) && args.run_dir.canonicalize()? == args.run_dir
+            && args.run_dir.parent() == Some(root.join(".team/runs").as_path()), "worker project binding changed");
+    }
     if (forced.is_some() || sandbox::is_independent(&args.cwd)) && !plan.env.iter().any(|(k,_)| k == team::SESSION_ENV) {
         plan.env.push((team::SESSION_ENV.into(), args.session_id.clone()));
     }
@@ -1262,13 +1243,17 @@ fn start_worker(config: &Config, args: &WorkerRunArgs, title: &str, report_token
         *report_token = Some(credential.clone());
         plan.env.push((jgt_core::sandbox_token::ENV.into(), credential));
     }
+    observe(RunnerObservation::Wrapping)?;
     let sandboxed = match forced {
         // A worker asked for from inside a sandbox stays wrapped in the token's project, whatever
         // the host registry says now (the hub sets this when it starts the host CLI).
         Some(project) => {
             Some(sandbox::wrap_plan_tagged(&plan, config, &project).map_err(anyhow::Error::msg)?)
         }
-        None => sandbox::wrap_plan(&plan, config, &args.cwd).map_err(anyhow::Error::msg)?,
+        None => {
+            anyhow::ensure!(!sandbox::try_is_independent(&args.cwd)?, "host worker project changed");
+            None
+        }
     };
     let mut cmd = match &sandboxed {
         Some(wrapped) => {
@@ -1300,9 +1285,12 @@ fn start_worker(config: &Config, args: &WorkerRunArgs, title: &str, report_token
     if let Some(dir) = &plan.cwd {
         cmd.current_dir(dir);
     }
+    cmd.env_remove(DISPATCH_ENV).env_remove("JGT_WORKER_REPORT").env_remove(jgt_core::sandbox_token::WORKER_ENV);
+    observe(RunnerObservation::Starting)?;
     let child = cmd
         .spawn()
         .with_context(|| format!("running {}", plan.program.display()))?;
+    observe(RunnerObservation::Spawned(child.id().context("missing child identity")?))?;
     Ok(Started {
         settings,
         notes,
@@ -1388,6 +1376,12 @@ async fn wait_for_worker(
 
 /// `jg-team-dev worker-run` (detached): runs the worker and relays its result.
 pub async fn run(args: WorkerRunArgs) -> Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    anyhow::ensure!(std::env::var_os(DISPATCH_ENV).is_some(), "worker-run requires the host supervisor");
+    if unsafe { libc::fcntl(0, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    observe(RunnerObservation::Entry)?;
     let config = Config::load();
     let client = HubClient::default();
     let mut report_token = std::env::var("JGT_WORKER_REPORT").ok().or_else(|| std::env::var(jgt_core::sandbox_token::WORKER_ENV).ok());
@@ -1408,6 +1402,7 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
     } = match start_worker(&config, &args, &title, &mut report_token) {
         Ok(s) => s,
         Err(e) => {
+            observe(RunnerObservation::StartFailed)?;
             could_not_start(
                 &HubReport {
                     client: &client,
@@ -1429,10 +1424,10 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
     let registered = if adapter.caps().registers_itself {
         None
     } else {
-        register(&client, &args, &settings, &title, child.id(), token).await
+        register(&client, &args, &settings, &title, child.id(), token).await?
     };
     if (scoped_reviewer || args.resume_thread.is_some()) && !adapter.caps().registers_itself && registered.is_none() {
-        anyhow::bail!("worker registration was refused");
+        anyhow::bail!("worker registration was not confirmed");
     }
     // Its chat header and Team row show what it runs on (H7).
     tokio::spawn(record_settings(
@@ -1465,6 +1460,10 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
         },
         None => waited.await,
     };
+    observe(match &out {
+        Ok(output) => RunnerObservation::Waited(output.status.into_raw()),
+        Err(_) => RunnerObservation::WaitFailed,
+    })?;
     let (out_ok, stdout, stderr, status) = match out {
         Ok(o) => (
             o.status.success(),
@@ -1490,9 +1489,8 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
     // nor follow a symlink there when it writes the run's records.
     let project = forced_project();
     let read_git = project.is_none();
-    let files = project
-        .as_deref()
-        .map_or(runs::Files::Direct, runs::Files::Beneath);
+    let root = args.run_dir.ancestors().nth(3).context("missing run project")?;
+    let files = runs::Files::Beneath(project.as_deref().unwrap_or(root));
     let resume = match &limit {
         Some(_) => {
             let path = args.run_dir.join("briefs").join(format!(
@@ -1630,7 +1628,7 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
             .as_ref()
             .map_or(args.parent.as_str(), |w| w.id.as_str());
         let mut meta = serde_json::json!({
-            "worker": args.session_id, "skill": args.skill, "ok": ok, "secs": elapsed, "cost_usd": cost,
+            "worker": args.session_id, "skill": args.skill, "generation": std::env::var(DISPATCH_ENV).ok(), "ok": ok, "secs": elapsed, "cost_usd": cost,
             "harness": settings.harness, "model": settings.model,
         });
         if args.skill == "git-coder" && ok && worker.is_some()
@@ -1717,7 +1715,7 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
     {
         let _ = runs::archive(&client, w).await;
     }
-    Ok(())
+    observe(RunnerObservation::Finished)
 }
 
 /// `jg-team-dev workers`: the workers of the Coordinator running this command.
@@ -2244,6 +2242,7 @@ mod tests {
 
         let socket = dir.join("hub.sock");
         let answer = serde_json::to_string(&WorkerStartResponse {
+            generation: "test-generation".into(),
             project: project.display().to_string(),
             started: "Started reviewer worker abc for \"review it\" in run r1.\n".into(),
         })

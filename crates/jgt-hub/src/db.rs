@@ -14,7 +14,7 @@ use jgt_core::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{path::Path, sync::Mutex};
 
-pub(crate) const SCHEMA_VERSION: i64 = 37;
+pub(crate) const SCHEMA_VERSION: i64 = 38;
 pub(crate) const LEGACY_COORDINATOR_HANDOFF: &str = "handed off to workspace scheduler";
 
 const PIPELINE_ROUNDS_SCHEMA: &str = r#"
@@ -307,6 +307,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (35, conversations::PENDING_QUESTION_TRIGGER),
     (36, launches::WORKER_ORIGIN_SCHEMA),
     (37, EXECUTION_PLANS_SCHEMA),
+    (38, launches::DISPATCH_SCHEMA),
 ];
 
 /// Columns selected for a `Session`, including the computed counters.
@@ -589,11 +590,18 @@ impl Db {
             conn.execute_batch(launches::WORKER_ORIGIN_SCHEMA)?;
             conn.execute_batch(conversations::PENDING_QUESTION_TRIGGER)?;
             conn.execute_batch(EXECUTION_PLANS_SCHEMA)?;
+            conn.execute_batch(launches::DISPATCH_SCHEMA)?;
             ensure_task_display_metadata(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         } else if version < SCHEMA_VERSION {
             for (to, sql) in MIGRATIONS.iter().filter(|(to, _)| *to > version) {
-                if *to == 35 {
+                if *to == 38 {
+                    let tx = conn.unchecked_transaction()?;
+                    tx.execute_batch(sql)?;
+                    tx.pragma_update(None, "user_version", to)?;
+                    tx.commit()?;
+                    continue;
+                } else if *to == 35 {
                     let tx = conn.unchecked_transaction()?;
                     tx.execute_batch(conversations::ACTIVE_INITIAL_TURNS)?;
                     tx.execute_batch(sql)?;
@@ -863,6 +871,13 @@ impl Db {
         r: &Registration,
         launch: Option<&jgt_core::sandbox_token::Launch>,
     ) -> crate::state::HubResult<(Session, Option<SessionStatus>)> {
+        self.upsert_from_peer(None, r, launch)
+    }
+
+    pub(crate) fn upsert_from_peer(
+        &self, peer: Option<i64>, r: &Registration,
+        launch: Option<&jgt_core::sandbox_token::Launch>,
+    ) -> crate::state::HubResult<(Session, Option<SessionStatus>)> {
         self.board(|b| {
             let c = b.c;
             let now = now_ms();
@@ -871,6 +886,7 @@ impl Db {
                 params![r.harness.as_str(), r.external_id], session_from_row,
             ).optional()?;
             b.authorize_registration(r, launch, previous.as_ref())?;
+            let dispatch = b.registration_dispatch(r, launch, peer, previous.as_ref())?;
             let id = match &previous {
                 Some(s) => {
                     let is_coord = r.role == Some(jgt_core::COORDINATOR)
@@ -957,6 +973,10 @@ impl Db {
             };
             if let Some(launch) = launch {
                 c.execute("UPDATE sandbox_launches SET session_id=?2, reported=CASE WHEN ?3 IN ('coder', 'git-coder', 'spec-builder') THEN 0 ELSE reported END WHERE id=?1", params![launch.id, id, r.role])?;
+            }
+            if let Some(generation) = dispatch {
+                c.execute("UPDATE worker_dispatches SET registered=COALESCE(registered,?2), session=?3
+                    WHERE generation=?1", params![generation, now, id])?;
             }
             let session = c.query_row(&format!("SELECT {SESSION_COLUMNS} FROM sessions s WHERE s.id=?1"),
                 [&id], session_from_row)?;

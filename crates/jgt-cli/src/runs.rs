@@ -338,10 +338,10 @@ fn create_run(project: &Path, title: &str, request: &str, coordinator: &str, pla
     load(&dir).context("writing the run record")
 }
 
-pub fn worker_started(run: &Path, worker: &str, skill: &str, task: &str, cwd: &Path) -> Result<()> {
+pub fn worker_started(run: &Path, worker: &str, skill: &str, task: &str, cwd: &Path, generation: &str) -> Result<()> {
     append(
         run,
-        json!({"event": "worker_started", "worker": worker, "skill": skill, "task": task.trim(), "cwd": cwd}),
+        json!({"event": "worker_started", "generation": generation, "worker": worker, "skill": skill, "task": task.trim(), "cwd": cwd}),
     )
 }
 
@@ -384,7 +384,7 @@ pub fn worker_finished_in(files: Files, run: &Path, f: &Finished) -> Result<Path
         files,
         run,
         json!({
-            "event": "worker_finished", "worker": f.worker, "skill": f.skill, "ok": f.ok, "secs": f.secs,
+            "event": "worker_finished", "generation": std::env::var(jgt_core::launch::DISPATCH_ENV).ok(), "worker": f.worker, "skill": f.skill, "ok": f.ok, "secs": f.secs,
             "cost_usd": f.cost_usd, "result": format!("{RESULTS}/{name}"),
             "harness": f.harness, "model": f.model, "effort": f.effort,
             "tokens_in": f.tokens.0, "tokens_out": f.tokens.1,
@@ -683,7 +683,7 @@ mod tests {
         task.pr_url = Some(pr.into());
         let files = Files::Beneath(&dir);
         let worker = "w-111111111";
-        worker_started(&run.dir, worker, "git-coder", &task.key, &dir).unwrap();
+        worker_started(&run.dir, worker, "git-coder", &task.key, &dir, "g").unwrap();
         assert!(finish_manual_merge_run(files, &run.dir, &task, pr).unwrap().is_none());
         let result = Finished { skill: "git-coder", ..finished_coder(worker) };
         worker_finished_in(files, &run.dir, &result).unwrap();
@@ -712,8 +712,8 @@ mod tests {
         assert_eq!(current(&dir, "coord-1").unwrap().id, run.id);
 
 
-        worker_started(&run.dir, "w-111111111", "coder", "fix", &dir).unwrap();
-        worker_started(&run.dir, "w-222222222", "reviewer", "review", &dir).unwrap();
+        worker_started(&run.dir, "w-111111111", "coder", "fix", &dir, "g").unwrap();
+        worker_started(&run.dir, "w-222222222", "reviewer", "review", &dir, "g").unwrap();
         let finished = |worker, skill, ok, cost, result, harness| Finished {
             worker,
             skill,

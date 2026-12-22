@@ -106,7 +106,7 @@ pub(super) async fn authorize_host(
         if launch.supervisor || !launch.host
             || matches!(
                 request.uri().path(),
-                "/v1/sessions/register" | "/v1/workers/start"
+                "/v1/sessions/register" | "/v1/workers/start" | "/v1/workers/host-start" | "/v1/workers/dispatch"
             )
             || jgt_core::sandbox::is_independent_in(hub.data_dir(), &launch.project)
         {
@@ -200,7 +200,7 @@ async fn authorize_launch(
     if launch.executor_parent.is_some() != delegated || (delegated && path == "/v1/sessions/register") {
         return denied().into_response();
     }
-    if request.method() != "GET" || path.ends_with("/wait") {
+    if request.method() != "GET" || path.ends_with("/wait") || path == "/v1/workers/dispatch" {
         let Some(nonce) = request
             .headers()
             .get(jgt_core::sandbox_token::REQUEST_HEADER)
@@ -217,7 +217,7 @@ async fn authorize_launch(
             "SELECT EXISTS(SELECT 1 FROM worker_conversation_origins o WHERE o.launch_id=?1 AND o.worker_external_id=?2 AND o.coordinator_id=?3 AND o.rowid=(SELECT MAX(newer.rowid) FROM worker_conversation_origins newer WHERE newer.worker_external_id=o.worker_external_id)) OR EXISTS(SELECT 1 FROM sandbox_launches l WHERE l.id=?1 AND l.external_id=?2 AND l.retired=0 AND NOT EXISTS(SELECT 1 FROM worker_conversation_origins o WHERE o.worker_external_id=l.external_id))",
             rusqlite::params![launch.id, launch.external_id, launch.parent], |r| r.get::<_, bool>(0)))
             .unwrap_or(false);
-        let reserved = if launch.role.as_deref() == Some("reporter") { true } else {
+        let reserved = if launch.role.as_deref() == Some("reporter") { hub.valid_reporter(&launch) } else {
             hub.db.board::<_, rusqlite::Error>(|b| b.c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sandbox_launches l WHERE l.id=?1 AND l.external_id=?2 AND l.retired=0 AND (l.task_id IS NULL OR EXISTS(SELECT 1 FROM tasks t WHERE t.id=l.task_id AND t.status='review' AND t.archived=0 AND t.review_rounds+1=l.review_round)))",
                 rusqlite::params![launch.id, launch.external_id], |r| r.get::<_, bool>(0))).unwrap_or(false)
@@ -225,6 +225,9 @@ async fn authorize_launch(
         if !valid || !reserved { return denied().into_response(); }
         request.extensions_mut().insert(SandboxOrigin(launch, sandbox));
         return next.run(request).await;
+    }
+    if launch.role.as_deref() == Some("reporter") {
+        return denied().into_response();
     }
     if path != "/v1/sessions/register" {
         let executor = match hub.db.board::<_, rusqlite::Error>(|b| b.conversation_executor(&launch.id)) {
@@ -297,7 +300,7 @@ async fn authorize_launch(
                     "state" | "native-submit" | "end" | "messages" | "take" | "ack" | "read" | "questions",
                 ],
             ) => *id == session.id,
-            ("POST", ["", "v1", "workers", "start"]) => session.is_coordinator(),
+            ("POST", ["", "v1", "workers", "start" | "host-start"]) => session.is_coordinator(),
             ("POST" | "PATCH", ["", "v1", "tasks", ..]) => true, // typed handlers check the actor
             _ => false,
         };
@@ -315,7 +318,7 @@ async fn authorize_launch(
 fn executor_request_allowed(method: &str, path: &str, session: &str, conversation: &str, turn: i64) -> bool {
     let parts: Vec<_> = path.split('/').collect();
     match (method, parts.as_slice()) {
-        ("GET", ["", "v1", "resolve"]) => true,
+        ("GET", ["", "v1", "resolve"] | ["", "v1", "workers", "dispatch"]) => true,
         ("GET", ["", "v1", "config" | "sessions"]) | ("GET", ["", "v1", "sessions", _]) => true,
         ("POST", ["", "v1", "sessions", id, "messages" | "reset" | "take"]) => *id == session,
         ("GET", ["", "v1", "sandbox", "git-policy"]) => true,
@@ -326,7 +329,7 @@ fn executor_request_allowed(method: &str, path: &str, session: &str, conversatio
         ("GET" | "POST" | "PATCH", ["", "v1", "tasks", ..]) => true,
         ("DELETE", ["", "v1", "tasks", _]) => true,
         ("POST", ["", "v1", "execution-plan"]) => true,
-        ("POST", ["", "v1", "workers", "start"]) => true,
+        ("POST", ["", "v1", "workers", "start" | "host-start"]) => true,
         ("POST", ["", "v1", "worker-questions", _, "answer"]) => true,
         _ => false,
     }

@@ -163,7 +163,10 @@ and mark it disconnected when the process ends.
   the worker registers with that token (its harness through the sandbox socket). The host never
   runs the project's git worktree/snapshot steps; those stay inside the sandbox. Nothing is
   launched inside the requesting sandbox, so no `bwrap` is nested, and the CLI prints the hub's
-  `Started …` line. A host `jg-team-dev worker` is unchanged.
+  `Started …` line. Default-team host starts use a separate authenticated host request. The
+  hub launches the installed runner beside the hub executable and retains its child handle.
+  The host runner has a relay credential scoped to the worker and Coordinator. An executor's
+  conversation and turn come from its active grant.
 - The other commands a Coordinator uses from inside (`workers`, `sessions`, `run start/finish`,
   git-policy) do not touch the data directory: the first two use the hub, `run` the project's
   `.team` folder and git-policy the config and git, so they keep working inside the sandbox
@@ -171,6 +174,33 @@ and mark it disconnected when the process ends.
   step as ON, whatever the user's `[git]` switches say; the branch pattern is kept.
 - There is no unwrapped fallback: if `bwrap` is missing, unprivileged namespaces do not work, or
   the sandbox spec cannot be built, the launch fails and the Coordinator does not start.
+
+### Inspecting worker dispatches
+
+Use `jg-team-dev workers dispatch WORKER [--generation GENERATION]` from an authenticated
+host Coordinator or its active host executor. Use the full external worker ID printed at
+dispatch. Omit the generation for the latest attempt in this project. Each continuation has
+a new generation, even when the worker ID and conversation are reused. The host-only
+`GET /v1/workers/dispatch?worker=WORKER&generation=GENERATION` also accepts the existing
+terminal operator attachment from the exact attached process. A sandbox or an unattached
+shell cannot perform this inspection. Never copy credentials to run the command.
+
+The hub records the reservation and origin before spawn. Its private connection to the
+runner records startup phases and the child wait status. The hub waits separately for
+the runner. Status numbers are raw Unix wait statuses. A wrapped process is the sandbox
+launcher, so a successful spawn alone cannot establish that the model ran. Board event IDs
+and run file line numbers show missing, duplicate or late announcements. The run file is
+writable and cannot establish execution or termination. Inspection never changes a
+reservation, review, task or run.
+
+A pre-start failure describes the observed attempt only. Completion describes the observed
+processes only. Neither authorizes a retry, review decision, Git operation or reconciliation.
+A missing PID or session, elapsed timeout, empty worker list, unmatched start or reported
+termination cannot establish a safe stop. Treat PID reuse, interrupted supervision, possible
+descendants, unresolved grants and possible Git or provider effects as blockers. Legacy
+lookup uses project-scoped session and origin records and a fallback search of up to 256
+recent Board events. A missing match leaves the history unknown. No process observations
+are backfilled.
 
 ## Harness session state
 
