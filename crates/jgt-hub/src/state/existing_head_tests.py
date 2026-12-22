@@ -333,17 +333,31 @@ def regression(root, sibling):
     topology_refusals(root, request, responses, result)
     incomplete_material()
     git(root, "repack", "-ad")
+    index = next((root / ".git/objects/pack").glob("*.idx"))
+    index.chmod(0o444)
     packed = snapshot(root)
     assert inspect(request, responses.__getitem__) == result
     assert snapshot(root) == packed
-    index = next((root / ".git/objects/pack").glob("*.idx"))
-    data = index.read_bytes()
-    index.unlink()
-    rejected(lambda: inspect(request, responses.__getitem__))
-    index.write_bytes(data)
+    saved_index = root / ".team/saved-index"
+    index.rename(saved_index)
+    try:
+        rejected(lambda: inspect(request, responses.__getitem__))
+    finally:
+        saved_index.rename(index)
+    assert snapshot(root) == packed
+    assert inspect(request, responses.__getitem__) == result
     assert snapshot(root) == packed
     return result
 
 
-with tempfile.TemporaryDirectory(dir="/tmp") as directory:
-    print(json.dumps(regression(Path(directory), json.load(sys.stdin))))
+try:
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        print(json.dumps(regression(Path(directory), json.load(sys.stdin))))
+except Exception as error:
+    lines = []
+    frame = error.__traceback__
+    while frame:
+        if frame.tb_frame.f_code.co_filename == "<string>":
+            lines.append(frame.tb_lineno)
+        frame = frame.tb_next
+    print(json.dumps(lines))
