@@ -694,13 +694,9 @@ async fn task_pipeline(
             {
                 return Err(denied());
             }
-            let started = hub.task_events(&task.id, None)?.into_iter().rev().find(|event|
-                matches!(event.kind, jgt_core::TaskEventKind::WorkerStarted | jgt_core::TaskEventKind::WorkerFinished)
-                    && event.meta["worker"].as_str() == Some(&caller.external_id)
-            );
-            if !started.is_some_and(|event| event.kind == jgt_core::TaskEventKind::WorkerStarted
-                && matches!(event.actor, Actor::Coordinator { session } if session == *parent))
-            {
+            let events = hub.task_events(&task.id, None)?;
+            let started = jgt_core::active_worker_start(&events, &task.id, &caller.external_id);
+            if !started.is_some_and(|event| matches!(&event.actor, Actor::Coordinator { session } if session == parent)) {
                 return Err(denied());
             }
         }

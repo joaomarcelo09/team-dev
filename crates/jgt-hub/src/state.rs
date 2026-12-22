@@ -1278,11 +1278,8 @@ impl Hub {
             if current.archived || current.status == jgt_core::TaskStatus::Done || current.workspace != task.workspace {
                 return Err(HubError::Forbidden("task is no longer active".into()));
             }
-            let started = b.events(&task.id)?.iter().rev().find(|e|
-                matches!(e.kind, jgt_core::TaskEventKind::WorkerStarted | jgt_core::TaskEventKind::WorkerFinished)
-                    && e.meta["worker"].as_str() == Some(&worker.external_id)
-            ).is_some_and(|e| e.kind == jgt_core::TaskEventKind::WorkerStarted);
-            if !started { return Err(HubError::Forbidden("worker is not recorded on this task".into())); }
+            let events = b.events(&task.id)?;
+            if jgt_core::active_worker_start(&events, &task.id, &worker.external_id).is_none() { return Err(HubError::Forbidden("worker is not recorded on this task".into())); }
             let origin = crate::db::conversations::worker_conversation_origin(b.c, &worker.external_id, &parent.id)?;
             let metadata = serde_json::json!({"worker_question": true, "task_id": task.id, "coordinator_id": parent.id, "conversation_id": origin.as_ref().map(|c| &c.id)});
             b.c.execute("INSERT INTO messages (session_id,direction,kind,body,meta,delivery,created_at,delivered_at) VALUES (?1,'from_agent','text',?2,?3,'delivered',?4,?4)", rusqlite::params![worker.id, req.question.trim(), metadata.to_string(), now])?;

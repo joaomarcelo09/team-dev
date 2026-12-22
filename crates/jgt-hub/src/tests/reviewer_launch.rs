@@ -41,6 +41,7 @@ observe '"binding"'
 observe '"wrapping"'
 while test -f "$JGT_DATA_DIR/pause"; do sleep 0.01; done
 observe '"starting"'
+if test -f "$JGT_DATA_DIR/interrupt"; then exit 1; fi
 (
     for i in $(seq 1 1000); do
         test -d "$JGT_DATA_DIR" || exit 0
@@ -172,8 +173,11 @@ async fn git_worker_pipeline_uses_launched_external_identity() {
     let resolved: Session = client.get("/v1/resolve?harness=claude-code&external_id=git-worker").await.unwrap();
     assert_eq!(resolved.id, worker.id);
     assert_ne!(worker.id, worker.external_id);
-    let event = TaskEventRequest { actor: ActorRequest::Session { session: parent.id.clone() }, kind: TaskEventKind::WorkerStarted, body: "started".into(), meta: serde_json::json!({"worker": req.session_id, "skill": "git-coder"}) };
+    let event = TaskEventRequest { actor: ActorRequest::Session { session: parent.id.clone() }, kind: TaskEventKind::WorkerStarted, body: "started".into(), meta: serde_json::json!({"worker": req.session_id, "skill": "git-coder", "generation": "current"}) };
     hub.add_task_event(&task.id, None, &event).unwrap();
+    let mut delayed = TaskEventRequest { kind: TaskEventKind::WorkerFinished, ..event.clone() };
+    delayed.meta["generation"] = "prior".into();
+    hub.add_task_event(&task.id, None, &delayed).unwrap();
     set_status(&hub, &task.id, "to_merge");
     let mut pr = PatchTaskRequest::new(ActorRequest::Session { session: worker.id.clone() });
     pr.pr_url = Some(Some("https://github.com/example/repo/pull/1".into()));
@@ -256,7 +260,14 @@ async fn worker_question_is_task_bound_and_only_its_coordinator_can_answer() {
     let ask = WorkerQuestionRequest { task: task.key.clone(), question: "Which behavior should I use?".into(), timeout_secs: Some(30) };
     let ask_url = format!("/v1/sessions/{}/worker-question", worker.id);
     assert!(worker_client.post::<_, jgt_core::Question>(&ask_url, &ask).await.is_err());
-    hub.add_task_event(&task.id, None, &TaskEventRequest { actor: as_session_for_test(&parent), kind: jgt_core::TaskEventKind::WorkerStarted, body: "coder started".into(), meta: serde_json::json!({"worker":worker.external_id,"skill":"coder"}) }).unwrap();
+    let log = |kind, generation: &str| {
+        hub.add_task_event(&task.id, None, &TaskEventRequest {
+            actor: as_session_for_test(&parent), kind, body: String::new(),
+            meta: serde_json::json!({"worker":worker.external_id,"skill":"coder","generation":generation}),
+        }).unwrap();
+    };
+    log(TaskEventKind::WorkerStarted, "current");
+    log(TaskEventKind::WorkerFinished, "prior");
     let question: jgt_core::Question = worker_client.post(&ask_url, &ask).await.unwrap();
     let restarted = fixture.open();
     assert_eq!(restarted.worker_question_for(&worker, &question.id).unwrap().id, question.id);
@@ -304,6 +315,8 @@ async fn worker_question_is_task_bound_and_only_its_coordinator_can_answer() {
         assert!(!text.contains(&ask.question));
         assert!(!text.contains(&answer.answer));
     }
+    log(TaskEventKind::WorkerFinished, "current");
+    assert!(worker_client.post::<_, jgt_core::Question>(&ask_url, &ask).await.is_err());
     host_server.abort(); sandbox_server.abort();
 }
 
@@ -530,7 +543,7 @@ fn git_continuation(direct: bool, change: Option<&str>) {
             }
         }
         fs::remove_file(pause).unwrap();
-        fixture.wait_for(&hub, "exited IS NOT NULL AND harness_pid IS NULL AND failure='supervision_interrupted'");
+        fixture.wait_for(&hub, "exited IS NOT NULL AND harness_pid IS NULL AND phase='execution_refused' AND failure='execution_refused'");
         assert!(!fixture.data.join("worker-handoff").exists());
         return;
     }
@@ -1264,6 +1277,47 @@ exit 11
         assert!(client.post::<_, WorkerStartResponse>("/v1/workers/start", &request).await.is_err());
     }
     server.abort();
+}
+
+#[test]
+fn only_verified_pre_start_refusal_releases_coder_capacity() {
+    for interrupted in [false, true] {
+        let fixture = Fixture::new();
+        let hub = fixture.open();
+        let token = coordinator_token(&fixture.data, &fixture.project);
+        let parent = hub.register(&register_req("parent", &fixture.project, Some("coordinator"), Some(token.clone()))).unwrap();
+        let task = fixture.task(&hub);
+        set_status(&hub, &task.id, "working");
+        let mut first = host_request(&token, &parent, "first").request;
+        first.skill = "coder".into();
+        first.brief_file = ".team/runs/check/brief".into();
+        first.task_id = Some(task.id.clone());
+        let fresh = WorkerStartRequest { session_id: "fresh".into(), ..first.clone() };
+        let pause = fixture.data.join("pause");
+        fs::write(&pause, "").unwrap();
+        hub.start_worker(&first).unwrap();
+        fixture.wait_for(&hub, "phase='wrapping'");
+        assert!(hub.start_worker(&fresh).is_err());
+        if interrupted {
+            fs::write(fixture.data.join("interrupt"), "").unwrap();
+        } else {
+            hub.db.board::<_, rusqlite::Error>(|b| b.c.execute("UPDATE tasks SET archived=1 WHERE id=?1", [&task.id])).unwrap();
+        }
+        fs::remove_file(pause).unwrap();
+        fixture.wait_for(&hub, "exited IS NOT NULL AND runner_status IS NOT NULL AND harness_pid IS NULL");
+        assert!(!fixture.data.join("worker-handoff").exists());
+        if interrupted {
+            fixture.wait_for(&hub, "phase='starting' AND failure='supervision_interrupted'");
+            fs::remove_file(fixture.data.join("interrupt")).unwrap();
+            assert!(hub.start_worker(&fresh).is_err());
+        } else {
+            fixture.wait_for(&hub, "phase='execution_refused' AND failure='execution_refused'");
+            hub.db.board::<_, rusqlite::Error>(|b| b.c.execute("UPDATE tasks SET archived=0 WHERE id=?1", [&task.id])).unwrap();
+            hub.start_worker(&fresh).unwrap();
+            fixture.handoff("fresh", false);
+            fixture.finish(&hub);
+        }
+    }
 }
 
 #[test]

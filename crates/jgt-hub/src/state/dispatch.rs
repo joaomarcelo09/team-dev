@@ -8,6 +8,11 @@ use std::{
     process::Child,
 };
 
+enum PhaseAction {
+    Acknowledge,
+    Refuse,
+}
+
 fn denied() -> HubError {
     HubError::Forbidden("dispatch authority is unavailable".into())
 }
@@ -33,7 +38,7 @@ impl Hub {
             let record = b.c.query_row(
                 "SELECT runner_pid,runner_start,owner=?2 AND direct=1 AND failed IS NULL AND exited IS NULL
                  FROM worker_dispatches WHERE launch=?1 AND worker=?3 AND coordinator=?4 AND project=?5
-                 AND failure IS NOT 'supervision_interrupted'", params![launch.id, self.supervision,
+                 AND failure IS NOT 'supervision_interrupted' AND phase!='execution_refused'", params![launch.id, self.supervision,
                     launch.external_id, launch.parent, launch.project.to_str()],
                 |r| Ok((r.get::<_, Option<i64>>(0)?,r.get::<_, Option<i64>>(1)?,r.get::<_, bool>(2)?))).optional()?;
             Ok(match record {
@@ -373,7 +378,12 @@ impl Hub {
                 Err(_) => { interrupted = true; break; }
             }
             let Ok(event) = serde_json::from_str(&line) else { interrupted = true; break; };
-            if self.observe_phase(id, event, expected).is_err() || reader.get_mut().write_all(&[1]).is_err() {
+            match self.observe_phase(id, event, expected) {
+                Ok(PhaseAction::Refuse) => break,
+                Ok(PhaseAction::Acknowledge) => {}
+                Err(_) => { interrupted = true; break; }
+            }
+            if reader.get_mut().write_all(&[1]).is_err() {
                 interrupted = true;
                 break;
             }
@@ -386,8 +396,9 @@ impl Hub {
         let status = child.wait().ok().map(|s| s.into_raw());
         let _ = self.db.board::<_, rusqlite::Error>(|b| b.c.execute(
             "UPDATE worker_dispatches SET runner_status=?2,exited=?3,
-             failure=CASE WHEN ?4 THEN 'supervision_interrupted' ELSE failure END WHERE generation=?1",
-            params![id, status, status.map(|_| now_ms()), interrupted || status.is_none()]));
+             failure=CASE WHEN ?4 THEN 'supervision_interrupted' ELSE failure END
+             WHERE generation=?1 AND owner=?5 AND runner_pid=?6 AND exited IS NULL",
+            params![id, status, status.map(|_| now_ms()), interrupted || status.is_none(), self.supervision, child.id()]));
     }
 
     fn check_execution(&self, b: &Board<'_>, id: &str, expected: Option<&jgt_core::coder_resume::CoderResume>) -> HubResult<()> {
@@ -460,7 +471,17 @@ impl Hub {
         Ok(())
     }
 
-    fn observe_phase(&self, id: &str, event: RunnerObservation, expected: Option<&jgt_core::coder_resume::CoderResume>) -> HubResult<()> {
+    fn refuse_execution(&self, b: &Board<'_>, id: &str) -> HubResult<PhaseAction> {
+        let updated = b.c.execute("UPDATE worker_dispatches SET phase='execution_refused',failure='execution_refused'
+            WHERE generation=?1 AND owner=?2 AND phase='wrapping' AND runner_start IS NOT NULL
+            AND exited IS NULL AND failure IS NULL AND harness_pid IS NULL AND registered IS NULL",
+            params![id, self.supervision])?;
+        if updated != 1 { return Err(denied()); }
+        b.c.execute("INSERT INTO dispatch_phases VALUES (?1,'execution_refused',?2)", params![id, now_ms()])?;
+        Ok(PhaseAction::Refuse)
+    }
+
+    fn observe_phase(&self, id: &str, event: RunnerObservation, expected: Option<&jgt_core::coder_resume::CoderResume>) -> HubResult<PhaseAction> {
         use RunnerObservation::*;
         let mut pid = None;
         let mut status = None;
@@ -480,7 +501,11 @@ impl Hub {
         };
         self.db.board(|b| {
             if phase == "starting" {
-                self.check_execution(b, id, expected)?;
+                match self.check_execution(b, id, expected) {
+                    Ok(()) => {}
+                    Err(error @ HubError::Internal(_)) => return Err(error),
+                    Err(_) => return self.refuse_execution(b, id),
+                }
             }
             let updated = b.c.execute("UPDATE worker_dispatches SET phase=?2,
                 failure=CASE WHEN ?2='start_failed' THEN phase WHEN ?2 IN ('wait_failed','descendants') THEN ?2 ELSE failure END,
@@ -491,7 +516,7 @@ impl Hub {
                 params![id, phase, pid, pid.and_then(procs::start_time), status, self.supervision, now_ms()])?;
             if updated != 1 { return Err(denied()); }
             b.c.execute("INSERT INTO dispatch_phases VALUES (?1,?2,?3)", params![id, phase, now_ms()])?;
-            Ok(())
+            Ok(PhaseAction::Acknowledge)
         })
     }
 }
@@ -727,6 +752,12 @@ fn classify(d: &mut DispatchDiagnostic, same_owner: bool) {
     {
         d.disposition = Completed;
         d.blockers.push("runner completed, detached descendants cannot be excluded".into());
+    } else if d.phase == "execution_refused" && d.failure.as_deref() == Some("execution_refused")
+        && d.exited.is_some() && d.runner_status.is_some() && d.runner_start.is_some()
+        && d.harness_pid.is_none() && d.registered.is_none() && d.group_live == Some(false)
+    {
+        d.disposition = PreStartFailure;
+        d.blockers.push("host withheld permission to start the harness".into());
     } else if d.phase == "start_failed" && d.runner_status.is_some() && d.harness_pid.is_none()
         && d.registered.is_none() && d.group_live == Some(false)
     {

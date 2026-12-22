@@ -975,6 +975,26 @@ pub struct TaskEvent {
     pub created_at: i64,
 }
 
+pub fn active_worker_start<'a>(events: &'a [TaskEvent], task: &str, worker: &str) -> Option<&'a TaskEvent> {
+    let belongs = |event: &TaskEvent| event.task_id == task && event.meta["worker"].as_str() == Some(worker);
+    let start = events.iter().rev().find(|e| belongs(e) && e.kind == TaskEventKind::WorkerStarted)?;
+    let generation = match &start.meta["generation"] {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(id) if !id.is_empty() => Some(id.as_str()),
+        _ => return None,
+    };
+    let finished = events.iter().any(|e| {
+        if !belongs(e) || e.kind != TaskEventKind::WorkerFinished {
+            return false;
+        }
+        match (generation, e.meta["generation"].as_str()) {
+            (Some(current), Some(other)) if !other.is_empty() => current == other,
+            _ => e.id > start.id,
+        }
+    });
+    (!finished).then_some(start)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

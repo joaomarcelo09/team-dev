@@ -769,15 +769,8 @@ impl Hub {
                 && req.depends_on.is_none() && req.dependency_paused.is_none();
             if !allowed { return Err(HubError::Forbidden("only the active task Git worker may register its PR link".into())); }
             let events = self.task_events(&task.id, None)?;
-            let started = events.iter().rev().find(|event| event.kind == TaskEventKind::WorkerStarted
-                && event.meta["worker"].as_str() == Some(caller.external_id.as_str()));
-            if !started.is_some_and(|start| {
-                matches!(&start.actor, Actor::Coordinator { session } if session == parent)
-                    && !events.iter().any(|finish| finish.kind == TaskEventKind::WorkerFinished
-                        && finish.meta["worker"] == start.meta["worker"]
-                        && finish.meta["generation"] == start.meta["generation"]
-                        && (finish.id > start.id || !start.meta["generation"].is_null()))
-            }) {
+            let started = jgt_core::active_worker_start(&events, &task.id, &caller.external_id);
+            if !started.is_some_and(|start| matches!(&start.actor, Actor::Coordinator { session } if session == parent)) {
                 return Err(HubError::Forbidden("Git worker launch does not match this task".into()));
             }
             true

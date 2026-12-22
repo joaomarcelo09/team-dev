@@ -1,7 +1,7 @@
 //! Execute immutable review snapshots without letting hooks move the task branch.
 use anyhow::{Context, Result, bail, ensure};
 use jgt_core::{
-    Session, Task, TaskEventKind, TaskStatus, TestStatus,
+    Session, Task, TaskStatus, TestStatus,
     api::*,
     commit_plan::*,
     config::{GitAuthor, TeamType},
@@ -733,15 +733,8 @@ fn authorized(
             && task.current_worker.as_deref() == Some(worker.external_id.as_str()),
         "requires the task's active Git-coder and Coordinator"
     );
-    let event = events.events.iter().rev().find(|e| {
-        e.task_id == task.id
-            && matches!(
-                e.kind,
-                TaskEventKind::WorkerStarted | TaskEventKind::WorkerFinished
-            )
-            && e.meta["worker"].as_str() == Some(worker.external_id.as_str())
-    });
-    ensure!(event.is_some_and(|e| e.kind == TaskEventKind::WorkerStarted && matches!(&e.actor, jgt_core::Actor::Coordinator { session } if session == &parent.id)), "Git-coder launch does not match this task");
+    let event = jgt_core::active_worker_start(&events.events, &task.id, &worker.external_id);
+    ensure!(event.is_some_and(|e| matches!(&e.actor, jgt_core::Actor::Coordinator { session } if session == &parent.id)), "Git-coder launch does not match this task");
     ensure!(
         task.review_result.is_some(),
         "a completed review is required"
@@ -868,6 +861,7 @@ pub async fn run(args: Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jgt_core::TaskEventKind;
     use std::{
         os::unix::fs::PermissionsExt,
         sync::atomic::{AtomicUsize, Ordering},
@@ -1054,7 +1048,18 @@ mod tests {
         events.events[0].actor = jgt_core::Actor::Coordinator {
             session: parent.id.clone(),
         };
-        events.events[0].kind = TaskEventKind::WorkerFinished;
+        events.events[0].meta["generation"] = "current".into();
+        let mut finish = events.events[0].clone();
+        finish.kind = TaskEventKind::WorkerFinished;
+        finish.id += 1;
+        finish.meta["generation"] = "prior".into();
+        events.events.push(finish);
+        assert!(check(&task, &worker, &parent, &events, &policy, true).is_ok());
+        events.events[1].meta["generation"] = "current".into();
+        assert!(check(&task, &worker, &parent, &events, &policy, true).is_err());
+        events.events[1].meta["generation"] = serde_json::Value::Null;
+        assert!(check(&task, &worker, &parent, &events, &policy, true).is_err());
+        events.events[0].meta["generation"] = serde_json::Value::Null;
         assert!(check(&task, &worker, &parent, &events, &policy, true).is_err());
     }
 

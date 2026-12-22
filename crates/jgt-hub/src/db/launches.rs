@@ -299,6 +299,7 @@ impl Board<'_> {
             "SELECT worker,role,runner_pid,runner_start,harness_pid,harness_start,
                 exited IS NOT NULL AND runner_status IS NOT NULL AND failure IS NOT 'supervision_interrupted'
                 AND ((phase='start_failed' AND harness_pid IS NULL AND registered IS NULL)
+                    OR (phase='execution_refused' AND failure IS 'execution_refused' AND harness_pid IS NULL AND registered IS NULL)
                     OR (phase='finished' AND runner_status=0 AND failure IS NULL AND harness_status IS NOT NULL AND harness_pid IS NOT NULL AND harness_start IS NOT NULL))
              FROM worker_dispatches d WHERE failed IS NULL AND generation IS NOT ?3
              AND (worker=?1 OR coordinator=?2 OR project=(SELECT cwd FROM sessions WHERE id=?2))
