@@ -16,7 +16,7 @@ use jgt_core::{
     client::encode_query,
     config::{Config, EFFORT_LEVELS, SessionSettings},
     harness::{self, WorkerLaunch},
-    paths, procs, sandbox,
+    paths, procs, workspace,
     team::{self, PARENT_ENV, ROLE_ENV, TASK_ENV, WORKER_SKILLS},
 };
 use serde_json::Value;
@@ -88,8 +88,7 @@ pub struct WorkerRunArgs {
     pub session_id: String,
     #[arg(long)]
     pub run_dir: PathBuf,
-    /// For a worker the hub starts for a sandbox: the brief's path inside the project, which the
-    /// sandboxed worker can read (`--brief-file` is then a host-private copy it cannot see).
+    /// Path to the project copy of the worker brief for a hub-supervised launch.
     #[arg(long)]
     pub project_brief: Option<PathBuf>,
     /// The Board task (hub id), handed to the worker as `JGT_TASK`.
@@ -280,24 +279,20 @@ fn running_coder<'a>(
         .find(|s| s.role.as_deref() == Some("coder"))
 }
 
-/// Whether a worker start runs on this host or must be asked of the hub because this process is
-/// inside a team sandbox.
 #[derive(Debug, PartialEq, Eq)]
 enum StartRoute {
     Host,
-    Sandbox { token: String },
+    Hub { token: String },
 }
 
 fn start_route(token: Option<String>) -> StartRoute {
     match token {
-        Some(token) => StartRoute::Sandbox { token },
+        Some(token) => StartRoute::Hub { token },
         None => StartRoute::Host,
     }
 }
 
-/// `jg-team-dev worker`: starts a worker in the background and returns at once. Inside a sandbox
-/// the host starts it (a nested bwrap could not issue a token the hub knows); outside, this
-/// process does, exactly as before.
+/// Supervised turns ask the hub to issue the worker credential and start the runner.
 pub async fn start(args: WorkerArgs) -> Result<()> {
     if !WORKER_SKILLS.contains(&args.skill.as_str()) {
         bail!(
@@ -349,15 +344,15 @@ pub async fn start(args: WorkerArgs) -> Result<()> {
         let guidance = insights.guidance(&args.skill, &format!("{}\n{}", args.task, brief));
         brief.push_str(&guidance);
     }
-    match start_route(jgt_core::sandbox_token::from_env()) {
-        StartRoute::Sandbox { token } => {
+    match start_route(jgt_core::sandbox_token::executor_from_env().or_else(jgt_core::sandbox_token::from_env)) {
+        StartRoute::Hub { token } => {
             // The hub starts worker-run on the host and reads the run files prepared here; give it
             // more than the ordinary request timeout.
             let client = client.with_timeout(Duration::from_secs(120));
             request_worker_start(&client, &args, &brief, &parent, &token).await
         }
         StartRoute::Host if args.skill == "reviewer" && (parent.sandbox_project.is_some()
-            || sandbox::is_independent(&sandbox_project(&parent)?)) => {
+            || workspace::is_independent(&sandbox_project(&parent)?)) => {
             let token = jgt_core::sandbox_token::coordinator_credential()
                 .context("start the reviewer from its registered Coordinator")?;
             request_worker_start(&client, &args, &brief, &parent, &token).await
@@ -1021,7 +1016,7 @@ fn resume_brief(brief: &str, cwd: &Path, read_git: bool) -> String {
     if !read_git {
         return format!(
             "Resume: the previous worker stopped mid-task at the usage limit. Keep what is there; finish the rest; \
-             do not restart.\n\n## What is in the worktree now\n\nThe previous worker ran inside the team sandbox; \
+             do not restart.\n\n## What is in the worktree now\n\nThe previous worker stopped early; \
              check `git status --short` and `git diff --stat` there before continuing.\n\n\
              ## The original brief\n\n{}\n",
             brief.trim()
@@ -1190,8 +1185,6 @@ struct Started {
     adapter: &'static dyn harness::HarnessAdapter,
     brief: String,
     child: tokio::process::Child,
-    /// The sandbox origin token when the worker runs inside bwrap; sent when the host registers
-    /// it on a harness's behalf.
     token: Option<String>,
 }
 
@@ -1252,47 +1245,36 @@ fn start_worker(config: &Config, args: &WorkerRunArgs, title: &str, report_token
     plan.env_remove.push("JGT_WORKER_REPORT".into());
     plan = apply_continuation(plan, &args.skill, settings.harness, args.resume_thread.as_deref())?;
     let forced = forced_project();
-    if (forced.is_some() || sandbox::is_independent(&args.cwd)) && !plan.env.iter().any(|(k,_)| k == team::SESSION_ENV) {
+    if (forced.is_some() || workspace::is_independent(&args.cwd)) && !plan.env.iter().any(|(k,_)| k == team::SESSION_ENV) {
         plan.env.push((team::SESSION_ENV.into(), args.session_id.clone()));
     }
     if let Ok(token) = std::env::var(jgt_core::sandbox_token::WORKER_ENV) {
-        anyhow::ensure!(forced.is_some(), "worker launch requires a sandbox project");
+        anyhow::ensure!(forced.is_some(), "worker launch requires a registered project");
         let credential = jgt_core::sandbox_token::worker_credential(&paths::data_dir(), &token, settings.harness)
             .map_err(anyhow::Error::msg)?;
         *report_token = Some(credential.clone());
         plan.env.push((jgt_core::sandbox_token::ENV.into(), credential));
     }
-    let sandboxed = match forced {
-        // A worker asked for from inside a sandbox stays wrapped in the token's project, whatever
-        // the host registry says now (the hub sets this when it starts the host CLI).
-        Some(project) => {
-            Some(sandbox::wrap_plan_tagged(&plan, config, &project).map_err(anyhow::Error::msg)?)
-        }
-        None => sandbox::wrap_plan(&plan, config, &args.cwd).map_err(anyhow::Error::msg)?,
+    let mut cmd = if args.skill == "git-coder" && forced.is_some() {
+        let mut runner = tokio::process::Command::new(std::env::current_exe()?);
+        runner.arg("scoped-git-run").arg("--").arg(&plan.program);
+        runner
+    } else {
+        tokio::process::Command::new(&plan.program)
     };
-    let mut cmd = match &sandboxed {
-        Some(wrapped) => {
-            let mut cmd = tokio::process::Command::new(&wrapped.program);
-            cmd.args(&wrapped.args);
-            cmd
-        }
-        None => {
-            let mut cmd = tokio::process::Command::new(&plan.program);
-            for key in &plan.env_remove {
-                cmd.env_remove(key);
-            }
-            cmd.args(&plan.args)
-                .envs(plan.env.iter().map(|(k, v)| (k, v)));
-            if let Some(extra) = &plan.path_prepend {
-                let path = std::env::var_os("PATH").unwrap_or_default();
-                let joined = std::env::join_paths(
-                    std::iter::once(extra.clone()).chain(std::env::split_paths(&path)),
-                )?;
-                cmd.env("PATH", joined);
-            }
-            cmd
-        }
-    };
+    cmd.env_remove(jgt_core::sandbox_token::WORKER_ENV);
+    for key in &plan.env_remove {
+        cmd.env_remove(key);
+    }
+    cmd.args(&plan.args)
+        .envs(plan.env.iter().map(|(k, v)| (k, v)));
+    if let Some(extra) = &plan.path_prepend {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let joined = std::env::join_paths(
+            std::iter::once(extra.clone()).chain(std::env::split_paths(&path)),
+        )?;
+        cmd.env("PATH", joined);
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1309,13 +1291,13 @@ fn start_worker(config: &Config, args: &WorkerRunArgs, title: &str, report_token
         adapter,
         brief,
         child,
-        token: sandboxed.map(|wrapped| wrapped.token),
+        token: report_token.clone(),
     })
 }
 
 /// The sandboxed project the hub started this `worker-run` for, if any.
 fn forced_project() -> Option<PathBuf> {
-    std::env::var_os(sandbox::FORCED_PROJECT_ENV)
+    std::env::var_os(workspace::FORCED_PROJECT_ENV)
         .map(PathBuf::from)
         .filter(|project| !project.as_os_str().is_empty())
 }
@@ -1540,7 +1522,7 @@ pub async fn run(args: WorkerRunArgs) -> Result<()> {
             };
             let resumable = match args.skill.as_str() {
                 team::SPEC_BUILDER => true,
-                "coder" => !coder_completed(&result, forced_project().is_some() || sandbox::is_independent(&args.cwd)),
+                "coder" => !coder_completed(&result, forced_project().is_some() || workspace::is_independent(&args.cwd)),
                 _ => final_json(&result).and_then(|v| v["status"].as_str().map(str::to_owned)).as_deref() != Some("completed"),
             };
             let record = worker_resume_record(&args, &settings, task.as_ref(), thread.to_string(), resumable)?;
@@ -2212,7 +2194,7 @@ mod tests {
         assert!(text.trim_end().ends_with("Implement X."));
         // A host-started worker for a sandbox does not run git over the project on the host.
         let text = resume_brief("Implement X.\n", &dir, false);
-        assert!(text.contains("ran inside the team sandbox") && text.contains("Implement X."));
+        assert!(text.contains("stopped early") && text.contains("Implement X."));
         assert!(!text.contains("`git diff --stat`:"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2226,7 +2208,7 @@ mod tests {
         );
         assert_eq!(
             start_route(Some("token".into())),
-            StartRoute::Sandbox {
+            StartRoute::Hub {
                 token: "token".into()
             },
             "a launch token means the host must start the worker"

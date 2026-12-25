@@ -1,6 +1,5 @@
 //! Host-issued session launch credentials. Only the host can create the private records.
 //! The hub stores a separate launch identifier for registration and replay checks.
-//! Bubblewrap mounts a single bearer read-only inside each sandbox.
 
 use std::{
     fs,
@@ -9,10 +8,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Environment variable carrying the token to the process inside the sandbox.
+/// Environment variable carrying the token to the process for a worker.
 pub const ENV: &str = "JGT_SANDBOX_TOKEN";
 
-/// Coordinator credential on the host listener. It never selects the sandbox socket.
+/// Coordinator credential on the host listener.
 pub const HOST_ENV: &str = "JGT_HOST_COORDINATOR";
 pub const RESUME_ENV: &str = "JGT_RESUME_EXTERNAL";
 pub const EXECUTOR_ENV: &str = "JGT_EXECUTOR_CREDENTIAL";
@@ -37,14 +36,11 @@ fn executor_credential(value: Result<String, std::env::VarError>) -> Result<Opti
     }
 }
 
-/// Private handoff from the hub to the host worker runner. Never passed into the sandbox.
+/// Private handoff from the hub to the host worker runner. Consumed before starting the harness.
 pub const WORKER_ENV: &str = "JGT_WORKER_LAUNCH";
 
-/// A single private file is mounted at this fixed location in a new sandbox.
-pub const MOUNT: &str = "/run/jgt-session";
-pub const MOUNT_ENV: &str = "JGT_SESSION_MOUNTED";
 
-/// HTTP header every request on the sandbox hub socket must carry.
+/// HTTP header for authenticated agent requests.
 pub const HEADER: &str = "x-jgt-sandbox-token";
 pub const REQUEST_HEADER: &str = "x-jgt-launch-request";
 
@@ -52,7 +48,7 @@ pub fn request_id() -> Result<String, String> {
     Ok(format!("{}.{}", crate::now_ms(), random_token()?))
 }
 
-/// How long a token stays valid. A sandbox uses its token for every request it makes, so the age
+/// How long a token stays valid. An agent uses its token for every request it makes, so the age
 /// only bounds abandoned entries: old files are pruned instead of growing the folder forever.
 const MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -68,22 +64,17 @@ pub fn file(data_dir: &Path, token: &str) -> PathBuf {
     dir(data_dir).join(format!("sha256-{:x}", Sha256::digest(token.as_bytes())))
 }
 
-/// The token in this process's environment, if this process runs inside a sandbox.
+/// The token in this process's environment, if this process is a registered worker.
 pub fn from_env() -> Option<String> {
-    if std::env::var_os(MOUNT_ENV).is_some() {
-        return fs::read_to_string(MOUNT)
-            .ok()
-            .filter(|value| valid_token(value));
-    }
     std::env::var(ENV)
         .ok()
         .map(|token| token.trim().to_string())
         .filter(|token| !token.is_empty())
 }
 
-/// Whether the current process carries a sandbox capability, without exposing the token value.
+/// Whether the current process carries a worker credential, without exposing the token value.
 pub fn is_present() -> bool {
-    std::env::var_os(ENV).is_some() || std::env::var_os(MOUNT_ENV).is_some()
+    std::env::var_os(ENV).is_some()
 }
 
 /// Host-only launch metadata. The identifier can be persisted without storing the bearer.
@@ -164,7 +155,6 @@ pub fn issue_workspace_supervisor(
     external_id: &str,
     resume: bool,
     harness: crate::Harness,
-    sandboxed: bool,
 ) -> Result<(String, Launch), String> {
     store_launch(data_dir, Launch {
         id: random_token()?,
@@ -173,7 +163,7 @@ pub fn issue_workspace_supervisor(
         parent: None,
         external_id: Some(external_id.into()),
         resume,
-        host: !sandboxed,
+        host: true,
         harness: Some(harness),
         executor_parent: None,
         supervisor: true,
@@ -256,28 +246,6 @@ pub fn launch(data_dir: &Path, token: &str) -> Option<Launch> {
 pub fn project(data_dir: &Path, token: &str) -> Option<PathBuf> {
     let launch = launch(data_dir, token)?;
     (!launch.host).then_some(launch.project)
-}
-
-/// Only this launch's credential is visible in its mount namespace. Neither the host
-/// filename nor bubblewrap's command line contains the bearer.
-pub fn mount_source(data_dir: &Path, token: &str) -> Result<PathBuf, String> {
-    let launch = launch(data_dir, token).ok_or("invalid sandbox launch")?;
-    if launch.supervisor || launch.host {
-        return Err("host credential cannot be mounted".into());
-    }
-    let directory = data_dir.join("sandbox-bearers");
-    create_private_dir(&directory)?;
-    prune(&directory);
-    let path = directory.join(launch.id);
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|_| "could not prepare sandbox credential mount")?;
-    file.write_all(token.as_bytes())
-        .map_err(|_| "could not write sandbox credential mount")?;
-    Ok(path)
 }
 
 fn create_private_dir(directory: &Path) -> Result<(), String> {
@@ -378,17 +346,16 @@ mod tests {
     }
 
     #[test]
-    fn host_grants_are_not_mountable_and_bearers_are_not_in_record_names() {
+    fn bearers_are_not_in_record_names() {
         let temp = TempDir::new();
         let (token, parent) = issue_workspace_supervisor(
-            &temp.0, &temp.0, "coordinator", false, crate::Harness::Codex, false,
+            &temp.0, &temp.0, "coordinator", false, crate::Harness::Codex,
         ).unwrap();
         let (executor, _) = issue_conversation_executor(&temp.0, &parent, "coordinator").unwrap();
         for bearer in [&token, &executor] {
             assert!(!dir(&temp.0).join(bearer).exists());
             assert!(file(&temp.0, bearer).is_file());
             assert!(launch(&temp.0, bearer).is_some());
-            assert!(mount_source(&temp.0, bearer).is_err());
         }
         fs::rename(file(&temp.0, &token), dir(&temp.0).join(&token)).unwrap();
         assert_eq!(launch(&temp.0, &token).unwrap().id, parent.id);

@@ -16,7 +16,7 @@ Once material decisions are settled, produce separate cards for independently de
 changes. For each card include a title, scope, acceptance criteria and validation. Changes that
 ship together can share a card. Create separate cards for unrelated features and fixes even when
 they were requested together. Include checks in the card's acceptance criteria. Describe
-standalone validation as a sandbox check for the Coordinator to perform.
+standalone validation as a workspace check for the Coordinator to perform.
 
 List a prerequisite only if its merged output is needed for the dependent card to proceed.
 Explain that requirement for each dependency. Put preferred sequence in a separate suggested
@@ -26,7 +26,6 @@ scope, card breakdown and material decisions are complete.
 
 Include the complete spec and card descriptions in your final reply. JG Team saves that reply
 in the planning run's `worker-results/` directory and sends the Coordinator its path. The
-project is read-only for this role, and temporary files such as `/tmp` drafts are private to
-your sandbox. If you use a draft for planning, copy its contents into your final reply, using
+project must remain unchanged during planning, and temporary files such as `/tmp` drafts may disappear between turns. If you use a draft for planning, copy its contents into your final reply, using
 the format requested by the Coordinator. A ready result must be usable from the saved reply
 alone.

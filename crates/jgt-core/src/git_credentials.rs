@@ -1,10 +1,9 @@
 //! Host-owned Git credentials for one registered repository.
-//! Never log or display the token; only the independent git-coder receives its mount.
+//! Only the Git worker receives the credential through its launch environment.
 
 use crate::repository_identity::{RepositoryIdentity, RepositoryIdentityStore};
 use std::{fs, io::{self, Write}, os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt}, path::{Path, PathBuf}, process::Command};
 
-pub const MOUNT: &str = "/run/jgt-git-token";
 
 fn invalid(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message) }
 
@@ -32,7 +31,7 @@ fn directory(data: &Path, project: &Path, identity: &RepositoryIdentity) -> io::
     let project = project.canonicalize()?;
     let root = data.join("git-credentials");
     private_dir(&root)?;
-    let dir = root.join(crate::sandbox::team_key(&project));
+    let dir = root.join(crate::workspace::team_key(&project));
     private_dir(&dir)?;
     let binding = dir.join("project");
     let project = project.to_str().ok_or_else(|| invalid("project path is not UTF-8"))?;
@@ -71,7 +70,7 @@ pub fn install(data: &Path, project: &Path, token: &str) -> io::Result<()> {
     result
 }
 
-/// Validate repository binding and private permissions before passing a read-only token mount.
+/// Validate repository binding and private permissions before starting the Git worker.
 pub fn source(data: &Path, project: &Path) -> io::Result<(PathBuf, RepositoryIdentity)> {
     let identity = identity(data, project)?;
     let program = match identity.provider() {

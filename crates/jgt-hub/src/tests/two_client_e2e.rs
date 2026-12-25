@@ -178,13 +178,14 @@ async fn exercise(cli: &Path, harness: &str) {
     config.commands.codex = Some(fixture.to_string_lossy().into_owned());
     config.team.skills.entry("coordinator".into()).or_default().harness = Some(harness.into());
     save_test_config(&hub, config);
-    jgt_core::registry::set_team_type(&data, &project, TeamType::Default).unwrap();
+    jgt_core::registry::enable_independent_only(&data).unwrap();
+    jgt_core::registry::register_terminal_workspace(&data, &project).unwrap();
     let socket = data.join("host.sock");
     let server = serve_hub(routes::router(hub.clone()), &socket).await;
     let client = HubClient::new(socket.clone());
     let (mut master, slave) = pty();
     let terminal = Command::new(cli)
-        .args(["chat", "--allow-unsandboxed"])
+        .arg("chat")
         .current_dir(&project)
         .env_clear()
         .env("HOME", &home)

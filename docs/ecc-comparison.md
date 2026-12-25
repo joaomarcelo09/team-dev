@@ -22,7 +22,7 @@ This is a good fit for supervised work across long-running tasks. The goal is au
 
 | Module | Responsibility | Key dependencies |
 | --- | --- | --- |
-| [Core](../crates/jgt-core/src/lib.rs) | Shared models, policy primitives, sandbox and harness adapters | Configuration, provider evidence, OS and harness capabilities |
+| [Core](../crates/jgt-core/src/lib.rs) | Shared models, policy primitives and harness adapters | Configuration, provider evidence, OS and harness capabilities |
 | [Hub](../crates/jgt-hub/src/state/board.rs) | Task transitions, worker state, durable coordination | Core, SQLite, [provider verification](../crates/jgt-hub/src/state/merge_verification.rs) |
 | [CLI](../crates/jgt-cli/src/main.rs) | Terminal, scheduler, MCP, worker execution and Git operations | Core, hub API, harness binaries, Git |
 | [Desktop](../crates/jgt-desktop/src/app.rs) | Conversations, settings, Board and inspection | iced, core, hub and CLI |
@@ -52,7 +52,7 @@ offers a starting point for choosing the checks.
 
 ### Medium — assurance varies across harnesses
 
-[Capabilities](../crates/jgt-core/src/harness/mod.rs) already model MCP, permission routing and cost reporting. In some [Codex modes](../crates/jgt-core/src/harness/codex.rs), the Git restriction relies on instructions. The outer sandbox limits filesystem exposure, while permission to perform a particular role's actions is a separate concern. Follow [ECC's support matrix approach](https://github.com/affaan-m/ECC#support-status) and show the effective controls for the selected role, harness and mode before launch. Mark each as enforced, instruction-only or unavailable. Require enforceable Git write restrictions for unattended delivery.
+[Capabilities](../crates/jgt-core/src/harness/mod.rs) already model MCP, permission routing and cost reporting. In some [Codex modes](../crates/jgt-core/src/harness/codex.rs), the Git restriction relies on instructions. The VM limits filesystem exposure, while permission to perform a particular role's actions is a separate concern. Follow [ECC's support matrix approach](https://github.com/affaan-m/ECC#support-status) and show the effective controls for the selected role, harness and mode before launch. Mark each as enforced, instruction-only or unavailable. Require enforceable Git write restrictions for unattended delivery.
 
 ### Medium — behavior across models remains unmeasured
 

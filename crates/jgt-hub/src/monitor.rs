@@ -43,7 +43,6 @@ fn check(hub: &SharedHub, slow: bool) -> Result<(), crate::state::HubError> {
                 continue;
             }
             let gone = session.harness == Harness::ClaudeCode
-                && !sandboxed_transcript(&session)
                 && session
                     .transcript_path
                     .as_deref()
@@ -82,26 +81,6 @@ pub(super) fn ready_for_scheduler(hub: &SharedHub, session: &jgt_core::Session) 
         tracing::warn!("could not stop native Coordinator {}: {error}", session.id);
     }
     Ok(false)
-}
-
-/// Whether `session` keeps its transcript inside the sandbox's per-team state folder. The path it
-/// reports is the fake-home path, which does not exist on the host, so a missing transcript there
-/// must not end the session. A session tagged by its launch token is always sandboxed, even if the
-/// host registry changed since.
-fn sandboxed_transcript(session: &jgt_core::Session) -> bool {
-    if session.sandbox_project.is_some() {
-        return true;
-    }
-    let data_dir = jgt_core::paths::data_dir();
-    let Some(cwd) = session.cwd.as_deref() else { return false };
-    let project = match jgt_core::registry::owning_project(&data_dir, std::path::Path::new(cwd)) {
-        Ok(Some(project)) => project,
-        Ok(None) => return false,
-        Err(_) => return true,
-    };
-    jgt_core::registry::team_type(&data_dir, &project)
-        .map(|team_type| team_type == Some(jgt_core::config::TeamType::Independent))
-        .unwrap_or(true)
 }
 
 /// Wakes a sleeping Coordinator after a usage-limit reset or a stalled card. The one place the hub starts an

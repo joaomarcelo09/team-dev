@@ -97,7 +97,7 @@ async fn queued_work_waits_for_an_idle_native_coordinator_to_exit() {
     assert!(ticket.session.listen);
 
     let (token, _) = jgt_core::sandbox_token::issue_workspace_supervisor(
-        hub.data_dir(), &project, &request.external_id, true, Harness::ClaudeCode, false,
+        hub.data_dir(), &project, &request.external_id, true, Harness::ClaudeCode,
     ).unwrap();
     let launch = jgt_core::sandbox_token::launch(hub.data_dir(), &token).unwrap();
     let mut supervisor = request.clone();
@@ -127,7 +127,7 @@ async fn reconnect_rechecks_process_ownership_after_the_ticket() {
     let reconnect = ReconnectRequest { mode: ReconnectMode::Terminal };
     hub.prepare_reconnect(&original.id, &reconnect).unwrap();
     let (token, _) = jgt_core::sandbox_token::issue_workspace_supervisor(
-        hub.data_dir(), &project, &request.external_id, true, Harness::ClaudeCode, false,
+        hub.data_dir(), &project, &request.external_id, true, Harness::ClaudeCode,
     ).unwrap();
     let mut supervisor = request.clone();
     supervisor.pid = Some(i64::from(std::process::id()));
@@ -179,7 +179,6 @@ async fn supervisor_orders_dual_client_input_and_fences_executor_grants() {
 }
 
 async fn exercise_supervisor(harness: Harness, mode: TeamType) {
-    let sandboxed = mode == TeamType::Independent;
     let (hub, data) = token_test_hub("conversation-executor");
     let project = data.join("project");
     std::fs::create_dir_all(&project).unwrap();
@@ -189,7 +188,7 @@ async fn exercise_supervisor(harness: Harness, mode: TeamType) {
         .set_team_type_in(&data, &project, mode)
         .unwrap();
     let (token, _) = jgt_core::sandbox_token::issue_workspace_supervisor(
-        &data, &project, "owner", false, harness, sandboxed,
+        &data, &project, "owner", false, harness,
     )
     .unwrap();
     let socket = jgt_core::paths::sandbox_socket_path(&data);
@@ -212,22 +211,12 @@ async fn exercise_supervisor(harness: Harness, mode: TeamType) {
         .await
         .unwrap();
     let session_path = format!("/v1/sessions/{}", session.id);
-    let mut open = OpenConversationRequest {
+    let open = OpenConversationRequest {
         workspace: project.to_string_lossy().into_owned(),
         kind: "terminal".into(),
-        allow_unsandboxed: false,
     };
     let operator = HubClient::new(host_socket.clone());
     let attach = format!("{session_path}/terminal-attach");
-    if !sandboxed {
-        assert!(
-            operator
-                .post::<_, Conversation>(&attach, &open)
-                .await
-                .is_err()
-        );
-        open.allow_unsandboxed = true;
-    }
     let conversation: Conversation = operator.post(&attach, &open).await.unwrap();
     let task: jgt_core::Task = operator.post("/v1/tasks", &CreateTaskRequest {
         actor: ActorRequest::User,
@@ -276,11 +265,7 @@ async fn exercise_supervisor(harness: Harness, mode: TeamType) {
         .await
         .unwrap();
     let token = grant["token"].as_str().unwrap().to_string();
-    let (executor_socket, wrong_socket) = if sandboxed {
-        (socket, host_socket)
-    } else {
-        (host_socket, socket)
-    };
+    let (executor_socket, wrong_socket) = (host_socket, socket);
     let child = HubClient::new(executor_socket).with_token(Some(token.clone()));
     let wrong_client = HubClient::new(wrong_socket).with_token(Some(token));
     assert!(
@@ -453,7 +438,7 @@ async fn terminal_aliases_share_history_and_foreign_launches_are_denied() {
     let client = HubClient::new(socket.clone()).with_token(Some(token));
     let foreign = HubClient::new(socket.clone()).with_token(Some(other_token));
     let open_path = format!("/v1/sessions/{}/conversations", session.id);
-    let open = |path: &std::path::Path| OpenConversationRequest { workspace: path.to_string_lossy().into_owned(), kind: "terminal".into(), allow_unsandboxed: false };
+    let open = |path: &std::path::Path| OpenConversationRequest { workspace: path.to_string_lossy().into_owned(), kind: "terminal".into() };
     let conversation: Conversation = client.post(&open_path, &open(&project)).await.unwrap();
     let from_alias: Conversation = client.post(&open_path, &open(&alias)).await.unwrap();
     assert_eq!(conversation.id, from_alias.id);

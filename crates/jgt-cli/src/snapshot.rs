@@ -760,8 +760,7 @@ fn refresh_base(dir: &Path, key: &str, branch: &str, requested: &str, keep_draft
 
 async fn refresh_task_base(board: &Board, task: &Task, task_dir: &Path, repo: &Path, requested: &str, keep_draft: bool) -> Result<()> {
     if matches!(board.actor, ActorRequest::User) {
-        ensure!(!jgt_core::sandbox_token::is_present()
-            && !Path::new(jgt_core::sandbox::SANDBOX_MARKER).exists(),
+        ensure!(!jgt_core::sandbox_token::is_present(),
             "a sandboxed base refresh requires its registered Coordinator");
     }
     if let ActorRequest::Session { session } = &board.actor {

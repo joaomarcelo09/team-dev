@@ -93,7 +93,7 @@ fn register_is_idempotent_and_keeps_the_same_chat() {
 }
 
 #[test]
-fn independent_upgrade_preserves_cards_and_releases_retired_workers() {
+fn workflow_migration_preserves_cards_and_live_workers() {
     use crate::db::NewTask;
     use jgt_core::{Actor, TaskEventKind, TaskPriority, TaskStatus};
     use serde_json::json;
@@ -121,16 +121,16 @@ fn independent_upgrade_preserves_cards_and_releases_retired_workers() {
         hub.db.migrate_independent_workflow().unwrap();
     }
 
-    assert_eq!(hub.session(&worker.id).unwrap().status, SessionStatus::Ended);
+    assert_ne!(hub.session(&worker.id).unwrap().status, SessionStatus::Ended);
     assert_eq!(hub.task(&testing.id, None).unwrap().status, TaskStatus::Working);
     assert_eq!(hub.task(&merging.id, None).unwrap().status, TaskStatus::ToMerge);
     let migrated = hub.task(&pushing.id, None).unwrap();
     assert_eq!(migrated.status, TaskStatus::Review);
     assert_eq!(migrated.run_id, pushing.run_id);
     assert_eq!(migrated.worktree, pushing.worktree);
-    assert_eq!(migrated.current_worker, None);
+    assert!(migrated.current_worker.is_some());
     let events = hub.db.board::<_, rusqlite::Error>(|b| b.events(&pushing.id)).unwrap();
-    assert_eq!(events.iter().filter(|event| event.kind == TaskEventKind::WorkerFinished).count(), 1);
+    assert_eq!(events.iter().filter(|event| event.kind == TaskEventKind::WorkerFinished).count(), 0);
     assert_eq!(events.iter().filter(|event| event.kind == TaskEventKind::Moved).count(), 1);
 }
 
@@ -828,7 +828,7 @@ fn a_sandboxed_reset_plans_the_replacement_in_the_tokens_project() {
         prepared.plan.log.is_some(),
         "the replacement keeps the team's log"
     );
-    assert!(prepared.plan.args.iter().any(|arg| arg == "--sandboxed"));
+    assert!(!prepared.plan.args.iter().any(|arg| arg == "--sandboxed"));
     let prompt = prepared.plan.args.windows(2).find(|pair| pair[0] == "--prompt").unwrap()[1].as_str();
     assert!(prompt.contains(".team/tasks/task-1.md"), "{prompt}");
     let _ = std::fs::remove_dir_all(&data_dir);
@@ -1003,7 +1003,7 @@ fn a_sandboxed_worker_start_plans_the_host_run_in_the_tokens_project() {
             .map(|(_, value)| value.as_str())
     };
     assert_eq!(
-        env(jgt_core::sandbox::FORCED_PROJECT_ENV),
+        env(jgt_core::workspace::FORCED_PROJECT_ENV),
         Some(project.to_string_lossy().as_ref())
     );
     assert_eq!(

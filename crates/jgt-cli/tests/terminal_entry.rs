@@ -2,7 +2,7 @@ use std::process::{Command, Stdio};
 
 #[test]
 fn non_tty_chat_points_to_script_commands() {
-    for args in [vec![], vec!["chat"], vec!["chat", "--allow-unsandboxed"]] {
+    for args in [vec![], vec!["chat"]] {
         let output = Command::new(env!("CARGO_BIN_EXE_jg-team-dev"))
             .env_clear()
             .args(args)

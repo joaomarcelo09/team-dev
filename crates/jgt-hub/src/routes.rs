@@ -3,7 +3,9 @@
 mod launch_auth;
 mod conversations;
 pub(crate) use launch_auth::SandboxPeer;
-use launch_auth::{RequestSession, SandboxOrigin, authorize_host, check_actor, denied, require_sandbox_token};
+use launch_auth::{RequestSession, SandboxOrigin, authorize_host, check_actor, denied};
+#[cfg(test)]
+use launch_auth::require_sandbox_token;
 
 use crate::state::{HubError, SharedHub};
 use axum::{
@@ -108,10 +110,12 @@ fn shared_routes(hub: SharedHub) -> Router {
         .with_state(hub)
 }
 
+#[cfg(test)]
 pub fn sandbox_router(hub: SharedHub) -> Router {
     shared_routes(hub.clone()).route("/v1/sandbox/git-policy", get(sandbox_git_policy).with_state(hub.clone())).layer(axum::middleware::from_fn_with_state(hub, require_sandbox_token))
 }
 
+#[cfg(test)]
 async fn sandbox_git_policy(
     State(hub): State<SharedHub>,
     Extension(SandboxOrigin(launch, _)): Extension<SandboxOrigin>,
@@ -776,7 +780,7 @@ async fn set_review_boundary(
     Query(q): Query<TaskQuery>, Json(req): Json<ReviewBoundaryRequest>,
 ) -> ApiResult<ReviewBoundaryResponse> {
     let task = hub.task(&id, q.workspace.as_deref())?;
-    if jgt_core::sandbox::is_independent_in(hub.data_dir(), std::path::Path::new(&task.workspace))
+    if jgt_core::workspace::is_independent_in(hub.data_dir(), std::path::Path::new(&task.workspace))
         && !session.as_ref().is_some_and(|Extension(s)| s.is_coordinator()) {
         return Err(denied());
     }
@@ -796,7 +800,7 @@ async fn task_results(
 ) -> ApiResult<jgt_core::Task> {
     if req.review.is_some() {
         let task = hub.task(&id, q.workspace.as_deref())?;
-        if jgt_core::sandbox::is_independent_in(
+        if jgt_core::workspace::is_independent_in(
             hub.data_dir(),
             std::path::Path::new(&task.workspace),
         ) && !session

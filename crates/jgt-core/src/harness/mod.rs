@@ -448,7 +448,7 @@ mod tests {
 }
 
 
-/// Advertised adapter capabilities. The sandbox and role policy still apply.
+/// Advertised adapter capabilities. Role policy still applies.
 pub fn capability_summary(harness: Harness) -> String {
     let Some(adapter) = adapter(harness) else { return "No worker adapter".into() };
     let caps = adapter.caps();

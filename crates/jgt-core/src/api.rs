@@ -97,8 +97,6 @@ pub struct ConversationMessage {
 pub struct OpenConversationRequest {
     pub workspace: String,
     pub kind: String,
-    #[serde(default)]
-    pub allow_unsandboxed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

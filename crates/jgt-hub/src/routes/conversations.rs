@@ -82,11 +82,8 @@ fn workspace(hub: &SharedHub, session_id: &str) -> Result<String, HubError> {
     let cwd = session.cwd.as_deref().ok_or_else(denied)?;
     let path = FilePath::new(cwd).canonicalize().map_err(|_| denied())?;
     let project = jgt_core::registry::project_root(hub.data_dir(), &path).map_err(|_| denied())?;
-    let mode = jgt_core::registry::registered_team_type(hub.data_dir(), &project).map_err(|_| denied())?;
     if let Some(origin) = session.sandbox_project.as_deref() {
         if FilePath::new(origin) != project { return Err(denied()); }
-    } else if mode == Some(TeamType::Independent) {
-        return Err(denied());
     }
     let mut current = None;
     for candidate in hub.db.sessions(true)? {
@@ -142,14 +139,6 @@ fn open_conversation(hub: &SharedHub, id: &str, req: OpenRequest) -> Result<(Con
     let requested = jgt_core::registry::project_root(hub.data_dir(), &requested).map_err(|_| denied())?;
     if requested != FilePath::new(&owner) { return Err(denied()); }
     let mode = jgt_core::registry::registered_team_type(hub.data_dir(), &requested).map_err(|_| denied())?;
-    if req.kind == "terminal" && mode != Some(TeamType::Independent)
-        && jgt_core::registry::independent_only(hub.data_dir()).map_err(|_| denied())?
-    {
-        return Err(HubError::Forbidden("terminal chat requires an Independent workspace".into()));
-    }
-    if req.kind == "terminal" && !req.allow_unsandboxed && mode != Some(TeamType::Independent) {
-        return Err(HubError::Forbidden("pass --allow-unsandboxed to attach to a Default team".into()));
-    }
     Ok((hub.db.open_conversation(&owner, id, &req.kind)?, mode))
 }
 

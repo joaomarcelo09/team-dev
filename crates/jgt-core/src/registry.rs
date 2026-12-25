@@ -1,10 +1,5 @@
-//! Host-side team registry: which projects are independent teams.
-//!
-//! The registry lives in jg-team-dev's data directory (`<data dir>/teams.toml`), outside the
-//! project folder and never mounted into the sandbox. The project folder, including its
-//! `.team/config.toml`, is writable by the sandbox, so that file is never the authority for the
-//! sandbox decision. It is read once, on the host, to adopt an existing independent team (see
-//! [`crate::config::Team::team_type`]).
+//! Canonical workspace ownership and workflow settings live in `<data dir>/teams.toml`.
+//! Existing project settings are adopted on first registration.
 
 use crate::config::TeamType;
 use serde::{Deserialize, Serialize};
@@ -753,7 +748,7 @@ mod tests {
         );
         // This is the host launch's sandbox decision; errors fail closed and cannot produce an
         // unwrapped default launch for the nested path.
-        assert!(crate::sandbox::try_is_independent_in(data_dir, nested).unwrap());
+        assert!(crate::workspace::try_is_independent_in(data_dir, nested).unwrap());
         assert_eq!(registered_team_type(data_dir, nested).unwrap(), Some(TeamType::Independent));
         assert_eq!(
             team.try_team_type_in(data_dir, unrelated).unwrap(),

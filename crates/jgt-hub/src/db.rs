@@ -903,7 +903,7 @@ impl Db {
                                 transcript_path = COALESCE(?6, transcript_path),
                                 status = ?7, ended_reason = NULL, updated_at = ?8, last_seen_at = ?8,
                                 role = COALESCE(?9, role), parent_id = COALESCE(?10, parent_id),
-                                sandbox_project = COALESCE(?12, sandbox_project)
+                                sandbox_project = CASE WHEN ?13 THEN ?12 ELSE COALESCE(?12, sandbox_project) END
                              WHERE id = ?1",
                             params![
                                 s.id,
@@ -1017,32 +1017,6 @@ impl Db {
 
     pub(crate) fn migrate_independent_workflow(&self) -> Result<()> {
         self.board(|board| {
-            let now = now_ms();
-            let workers = {
-                let mut stmt = board.c.prepare("SELECT id, external_id FROM sessions
-                    WHERE sandbox_project IS NULL AND role IS NOT NULL AND role != ''
-                    AND role != 'coordinator' AND status != 'ended'")?;
-                stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            for (session, external_id) in workers {
-                let tasks = {
-                    let mut stmt = board.c.prepare("SELECT DISTINCT started.task_id FROM task_events started
-                        WHERE started.kind = 'worker_started' AND json_extract(started.meta, '$.worker') = ?1
-                        AND NOT EXISTS (SELECT 1 FROM task_events finished WHERE finished.task_id = started.task_id
-                            AND finished.kind = 'worker_finished' AND finished.id > started.id
-                            AND json_extract(finished.meta, '$.worker') = ?1)")?;
-                    stmt.query_map([&external_id], |row| row.get::<_, String>(0))?
-                        .collect::<rusqlite::Result<Vec<_>>>()?
-                };
-                for task in tasks {
-                    board.insert_event(&task, jgt_core::TaskEventKind::WorkerFinished,
-                        &jgt_core::Actor::Hub, "Unsandboxed Git or agent session retired during upgrade",
-                        &serde_json::json!({"worker": external_id, "session": session}))?;
-                }
-            }
-            board.c.execute("UPDATE sessions SET status = 'ended', ended_reason = 'Independent-only upgrade', updated_at = ?1
-                WHERE sandbox_project IS NULL AND role IS NOT NULL AND role != '' AND status != 'ended'", [now])?;
             let tasks = {
                 let mut stmt = board.c.prepare("SELECT id, workspace, status FROM tasks WHERE archived = 0
                     AND status IN ('testing', 'to_commit', 'to_push', 'to_open_pr')

@@ -66,7 +66,7 @@ explicitly asks for planning only, deliver the spec and finish the planning run 
    existing cards only when they were explicitly included in the plan. Set `depends_on` only
    when a card requires the merged output of a specific prerequisite. Sequence by queue position.
    Put validation on its implementation card. For standalone validation, run the check yourself
-   inside the sandbox and record the evidence in the plan or on an existing implementation card.
+   in the workspace and record the evidence in the plan or on an existing implementation card.
 3. Finish the Spec-builder's planning run with
    `jg-team-dev run finish --run <planning-run> --report-file <spec>`. If validation was the
    only work needed, record the result and finish there. For planned code changes, activate the
@@ -95,7 +95,7 @@ explicitly asks for planning only, deliver the spec and finish the planning run 
    round and fix boundary. A worker continuation is tied to its original run.
 
 For questions, explanations and requests to check existing behavior, answer from evidence.
-You may run a read-only check or execute tests yourself inside the sandbox. Record what was
+You may run a read-only check or execute tests yourself in the workspace. Record what was
 checked in the relevant task or plan. Any resulting code change follows the plan workflow.
 
 ## Keep your context small
@@ -279,7 +279,7 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
   2. Read the task and its agreed defaults and acceptance criteria. Put them in the coder brief.
      The completed plan authorizes execution. Record implementation notes and routine decisions
      on the card and continue through the required review and Git gates.
-  3. If no implementation change is needed, run the validation yourself in the sandbox and
+  3. If no implementation change is needed, run the validation yourself in the workspace and
      record the result. Include evidence and limits in the plan summary.
   4. Coder: `jg-team-dev worker coder --task-id JGT-n --task "…" --brief-file …`. Its worktree
      is `.team/worktrees/jgt-n` on `jgt/jgt-n`. Pass the same `--task-id` to the reviewer and

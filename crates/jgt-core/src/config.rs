@@ -374,7 +374,7 @@ impl Team {
             settings.model = saved.model;
             settings.effort = effort;
         }
-        // The sandbox is the boundary for an independent team, so its sessions never prompt.
+        // The dedicated VM provides isolation for unattended team sessions.
         // The type comes from the host registry, never from the project file.
         if self.team_type_in(data_dir, folder) == TeamType::Independent {
             settings.permission_mode = "bypassPermissions".into();
@@ -417,7 +417,7 @@ impl Team {
     /// The team type for `folder`, from the host-side registry. A project with no registry entry
     /// adopts its project root's `[team] type` once when that type is `independent` (the one-time
     /// migration for teams created before the registry); after that the project config cannot
-    /// change the type (the sandbox can write it). Registry errors fail closed to independent.
+    /// change the type. Registry errors fail closed to independent.
     pub fn team_type(&self, folder: &Path) -> TeamType {
         match self.try_team_type(folder) {
             Ok(team_type) => team_type,
@@ -475,7 +475,7 @@ impl Team {
     pub fn set_team_type_in(&self, data_dir: &Path, folder: &Path, team_type: TeamType) -> std::io::Result<()> {
         let project =
             crate::registry::set_team_type_for_path(data_dir, folder, team_type, project_type)?;
-        // The project config is only a display copy now. Its write cannot change the sandbox
+        // The project config is only a display copy now. Its write cannot change the workflow
         // decision, so a read-only project folder does not fail the switch.
         if let Err(error) = write_project_type(&project, team_type) {
             eprintln!(
@@ -848,7 +848,7 @@ impl Default for GitCaps {
 }
 
 impl Git {
-    /// The switches a team of `team_type` works with: an independent team (sandbox on) does every
+    /// The switches a team of `team_type` works with: an independent team does every
     /// pre-merge Git steps automatically; the branch pattern and auto-merge preference are kept. A legacy Default team uses
     /// `[git]` as it is.
     pub fn for_team(&self, team_type: TeamType) -> Git {
@@ -1438,7 +1438,7 @@ mod tests {
         // the sandbox decision.
         std::fs::write(&config_path, "[team]\ntype = \"default\"\npermission_mode = \"bypassPermissions\"\n").unwrap();
         assert_eq!(team.team_type_in(&data_dir, &root), TeamType::Independent);
-        assert!(crate::sandbox::is_independent_in(&data_dir, &root));
+        assert!(crate::workspace::is_independent_in(&data_dir, &root));
         assert_eq!(team.for_skill_in(&data_dir, "coder", &root).permission_mode, "bypassPermissions");
 
         // A project with no team config, or with a default type, reads as default. It is not
@@ -1486,7 +1486,7 @@ mod tests {
             team.try_team_type_in(&data_dir, &project).unwrap_err().kind(),
             std::io::ErrorKind::InvalidData
         );
-        assert!(crate::sandbox::try_is_independent_in(&data_dir, &project).is_err());
+        assert!(crate::workspace::try_is_independent_in(&data_dir, &project).is_err());
     }
 
     #[test]
@@ -1519,7 +1519,7 @@ mod tests {
             Config::default().team.try_team_type_in(&data_dir, &project).unwrap_err().kind(),
             std::io::ErrorKind::InvalidData
         );
-        assert!(crate::sandbox::try_is_independent_in(&data_dir, &project).is_err());
+        assert!(crate::workspace::try_is_independent_in(&data_dir, &project).is_err());
     }
 
     #[test]

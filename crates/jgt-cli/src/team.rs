@@ -1,6 +1,4 @@
-//! `jg-team-dev start [folder]`: starts the folder's Coordinator, a Claude Code session that loads
-//! jg-team-dev's hooks, MCP server and skills for this session only. A default team starts it in
-//! the background (`--bg`); an independent team runs it in the foreground under bwrap.
+//! Start and reset the workspace Coordinator through the local scheduler.
 
 use crate::settings;
 use anyhow::{Context, Result, bail};
@@ -298,7 +296,7 @@ fn report_repository_identity_registration(result: RepositoryIdentityRegistratio
             return;
         }
         RepositoryIdentityRegistration::SkippedSandbox => {
-            "trusted repository identity cannot be registered from a sandbox; run `jg-team-dev start` on the host"
+            "trusted repository identity cannot be registered by a worker; run `jg-team-dev start` on the host"
         }
         RepositoryIdentityRegistration::UntrustedHost => {
             "the host data directory could not be verified; repository identity registration was skipped"
@@ -307,7 +305,7 @@ fn report_repository_identity_registration(result: RepositoryIdentityRegistratio
             "trusted Hub session state is unavailable; repository identity registration was skipped"
         }
         RepositoryIdentityRegistration::ActiveSandboxSession => {
-            "a sandboxed session can still write this project; repository identity was not read or registered"
+            "a running worker can still write this project; repository identity was not read or registered"
         }
         RepositoryIdentityRegistration::AmbiguousHubState => {
             "the Hub could not establish session provenance for this project; repository identity registration was skipped"
@@ -804,8 +802,8 @@ async fn start_inner(folder: Option<PathBuf>, quiet: bool) -> Result<()> {
     // The host records the project before any launch, so a later reconnect knows it even when the
     // team is a default (unwrapped) team.
     let config = Config::load();
-    let sandboxed = register_host_team(&config, &paths::data_dir(), &folder)? == TeamType::Independent;
-    let preflight = if sandboxed {
+    let independent = register_host_team(&config, &paths::data_dir(), &folder)? == TeamType::Independent;
+    let preflight = if independent {
         let data_dir = paths::data_dir();
         let project = jgt_core::registry::project_root(&data_dir, &folder)?;
         let (coordinator, sessions_checked, result) = repository_identity_preflight(
@@ -857,7 +855,7 @@ async fn start_inner(folder: Option<PathBuf>, quiet: bool) -> Result<()> {
         .with_context(|| format!("writing .team/agents.json for {}", folder.display()))?;
     if !quiet { println!("{}", agents.describe()); }
 
-    let plan = launch::start_coordinator_plan(&folder, &files, &config, None, sandboxed)
+    let plan = launch::start_coordinator_plan(&folder, &files, &config, None)
         .map_err(anyhow::Error::msg)?;
     let config_for_spawn = config.clone();
     let folder_for_spawn = folder.clone();
@@ -882,7 +880,7 @@ async fn start_inner(folder: Option<PathBuf>, quiet: bool) -> Result<()> {
         let relaunch_output = relaunch_output_for_spawn.clone();
         async move {
             trust(&claude_json, &folder)?;
-            let plan = launch::start_coordinator_plan(&folder, &files, &config, None, sandboxed)
+            let plan = launch::start_coordinator_plan(&folder, &files, &config, None)
                 .map_err(anyhow::Error::msg)?;
             let out = tokio::task::spawn_blocking(move || launch::spawn_in_team(&plan, &config, &folder))
                 .await?
@@ -946,24 +944,22 @@ pub async fn claim_coordinator() -> Result<()> {
     Ok(())
 }
 
-/// Whether a reset runs on this host or must be asked of the hub because this process is inside a
-/// team sandbox.
+/// A supervised turn requests its replacement through the hub.
 #[derive(Debug, PartialEq, Eq)]
 enum ResetRoute {
     Host,
-    Sandbox { token: String },
+    Hub { token: String },
 }
 
 fn reset_route(token: Option<String>) -> ResetRoute {
     match token {
-        Some(token) => ResetRoute::Sandbox { token },
+        Some(token) => ResetRoute::Hub { token },
         None => ResetRoute::Host,
     }
 }
 
 /// `jg-team-dev reset` (run by a Coordinator): a fresh Coordinator takes over the folder; this one
-/// is retired (its chat archived and read-only) and its process stops shortly after. Inside a
-/// sandbox the hub starts the replacement on the host; outside, this process starts it itself.
+/// is retired after the replacement starts.
 pub async fn reset(summary: Option<PathBuf>) -> Result<()> {
     let client = HubClient::default();
     let path = team::caller_resolve_path().context("run `jg-team-dev reset` from the Coordinator's session")?;
@@ -972,7 +968,7 @@ pub async fn reset(summary: Option<PathBuf>) -> Result<()> {
         bail!("only a Coordinator can reset");
     }
     match reset_route(jgt_core::sandbox_token::executor_from_env().or_else(jgt_core::sandbox_token::from_env)) {
-        ResetRoute::Sandbox { token } => reset_in_sandbox(&client, &old, &token, summary).await,
+        ResetRoute::Hub { token } => reset_through_hub(&client, &old, &token, summary).await,
         ResetRoute::Host => reset_on_host(&client, &old, summary).await,
     }
 }
@@ -990,10 +986,8 @@ fn summary_path(folder: &Path, summary: Option<PathBuf>) -> Result<Option<PathBu
     ))
 }
 
-/// A reset asked from inside bwrap: the hub (on the host) validates the launch token, takes the
-/// project from it and starts the replacement in a new sandbox. Starting it here would die with
-/// the old sandbox, or need a nested bwrap.
-async fn reset_in_sandbox(
+/// The hub validates the launch credential and starts the replacement in the same project.
+async fn reset_through_hub(
     client: &HubClient,
     old: &Session,
     token: &str,
@@ -1008,7 +1002,7 @@ async fn reset_in_sandbox(
     } else {
         retired_stopper(old)?
     };
-    let response = request_sandbox_reset(client, old, token, &folder, summary).await?;
+    let response = request_hub_reset(client, old, token, &folder, summary).await?;
     if let Some(claude) = &claude {
         stop_retired(claude, &old.external_id)?;
     }
@@ -1022,7 +1016,7 @@ async fn reset_in_sandbox(
 }
 
 /// Sends the reset to the hub; nothing is started in this process.
-async fn request_sandbox_reset(
+async fn request_hub_reset(
     client: &HubClient,
     old: &Session,
     token: &str,
@@ -1087,15 +1081,12 @@ async fn start_host_replacement(
     let summary = summary_path(&folder, summary)?;
 
     // Start the fresh Coordinator first: if that fails, the current one stays in charge.
-    let sandboxed = reset_team_type(config, &paths::data_dir(), &folder, tagged_project.as_deref())? == TeamType::Independent;
+    reset_team_type(config, &paths::data_dir(), &folder, tagged_project.as_deref())?;
     let note = handover_note(summary.as_deref());
-    let plan = launch::start_coordinator_plan(&folder, files, config, Some(&note), sandboxed).map_err(anyhow::Error::msg)?;
+    let plan = launch::start_coordinator_plan(&folder, files, config, Some(&note)).map_err(anyhow::Error::msg)?;
     let config_for_spawn = config.clone();
     let folder_for_spawn = folder.clone();
-    let output = tokio::task::spawn_blocking(move || match tagged_project {
-        Some(project) => launch::spawn_in_team_tagged(&plan, &config_for_spawn, &project),
-        None => launch::spawn_in_team(&plan, &config_for_spawn, &folder_for_spawn),
-    })
+    let output = tokio::task::spawn_blocking(move || launch::spawn_in_team(&plan, &config_for_spawn, &folder_for_spawn))
     .await?
     .map_err(anyhow::Error::msg)?;
     Ok((folder, output))
@@ -1826,7 +1817,6 @@ mod tests {
             Path::new("/d"),
             &config,
             Some("Hi."),
-            false,
         );
         assert_eq!(plan.args[1], "/jg-team-dev:coordinator Hi.");
     }
@@ -1850,7 +1840,6 @@ mod tests {
             Path::new("/data/claude"),
             &config,
             None,
-            false,
         );
         let args = plan.args.join(" ");
         assert!(args.starts_with("--bg /jg-team-dev:coordinator "));
@@ -1870,38 +1859,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sandboxed_coordinator_plan_has_no_background_handoff() {
-        let config = Config::default();
-        let plan = coordinator_plan(
-            PathBuf::from("/usr/bin/claude"),
-            Path::new("/work/app"),
-            Path::new("/data/claude"),
-            &config,
-            None,
-            true,
-        );
-        let args = plan.args.join(" ");
-
-        // `--bg` would leave a daemon in bwrap's PID namespace; the foreground `-p` session keeps
-        // bwrap as its parent until the Stop hook parks or ends it.
-        assert!(!plan.args.iter().any(|arg| arg == "--bg"));
-        assert_eq!(plan.args.first().map(String::as_str), Some("-p"));
-        assert!(args.starts_with("-p /jg-team-dev:coordinator "));
-        assert!(args.contains("--settings /data/claude/settings-coordinator.json"));
-        assert!(!plan.wait);
-        assert!(
-            plan.log
-                .as_deref()
-                .is_some_and(|log| log.to_string_lossy().ends_with(".log")),
-            "{:?}",
-            plan.log
-        );
-        assert_eq!(
-            plan.env,
-            vec![("JGT_ROLE".to_string(), "coordinator".to_string())]
-        );
-    }
 
     fn dummy_session(id: &str, created_at: i64) -> Session {
         serde_json::from_value(serde_json::json!({
@@ -2151,7 +2108,7 @@ mod tests {
         );
         assert_eq!(
             reset_route(Some("token".into())),
-            ResetRoute::Sandbox {
+            ResetRoute::Hub {
                 token: "token".into()
             },
             "a launch token means the replacement must be started by the host"
@@ -2178,7 +2135,7 @@ mod tests {
         let mut old = dummy_session("c1", 0);
         old.cwd = Some(project.to_string_lossy().into_owned());
         old.sandbox_project = Some(project.to_string_lossy().into_owned());
-        let answer = request_sandbox_reset(&client, &old, "the-token", &project, Some(summary))
+        let answer = request_hub_reset(&client, &old, "the-token", &project, Some(summary))
             .await
             .unwrap();
         assert_eq!(answer.project, project.display().to_string());
@@ -2211,7 +2168,7 @@ mod tests {
         old.sandbox_project = None;
         let folder = reset_folder(&old).unwrap();
         let note = handover_note(None);
-        let plan = launch::start_coordinator_plan(&folder, &dir, &Config::default(), Some(&note), false).unwrap();
+        let plan = launch::start_coordinator_plan(&folder, &dir, &Config::default(), Some(&note)).unwrap();
         assert_eq!(plan.cwd.as_ref(), Some(&dir));
         assert_eq!(plan.args[0], "workspace-scheduler");
         assert!(plan.args.windows(2).any(|a| a[0] == "--prompt" && a[1] == note));

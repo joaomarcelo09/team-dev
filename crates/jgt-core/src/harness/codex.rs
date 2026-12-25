@@ -25,8 +25,7 @@
 //! `~/.codex`). Its own sandbox enforces the rule instead: in `workspace-write` a worker writes
 //! only its folder (a worktree's git dir is outside it, and `.git` folders stay read-only) and
 //! has no network, so it cannot commit, push or run `gh`. The git-coder runs with
-//! `danger-full-access`. With `bypassPermissions` (an independent team, inside our bwrap
-//! sandbox) nothing is enforced by Codex, and the prompt carries the rule.
+//! `danger-full-access`. With `bypassPermissions` on the VM nothing is enforced by Codex, and the prompt carries the rule.
 
 use super::{Caps, HarnessAdapter, Outcome, WorkerLaunch, brief_prompt, effort_levels, nearest_effort, skill_text};
 use crate::{
@@ -75,7 +74,6 @@ const MCP_FORWARDED_ENV: &[&str] = &[
     "JGT_CONFIG_DIR",
     crate::sandbox_token::ENV,
     crate::sandbox_token::HOST_ENV,
-    crate::sandbox_token::MOUNT_ENV,
     crate::sandbox_token::EXECUTOR_ENV,
     crate::team::ROLE_ENV,
     crate::team::PARENT_ENV,
@@ -183,22 +181,9 @@ fn git_permission_note(skill: &str) -> &'static str {
     }
 }
 
-const SPEC_BUILDER_SANDBOX: &str = "sandbox_mode=\"read-only\"";
-
-/// The outer sandbox's read-only project mount replaces Codex's nested sandbox.
-pub(crate) fn use_outer_spec_builder_sandbox(args: &mut [String]) -> Result<(), String> {
-    let prompt = args.iter().position(|arg| arg == "--").ok_or("missing Codex prompt separator")?;
-    let sandbox = args[..prompt].windows(2)
-        .position(|pair| pair == ["-c", SPEC_BUILDER_SANDBOX])
-        .ok_or("missing Codex spec-builder sandbox configuration")?;
-    args[sandbox + 1] = "sandbox_mode=\"danger-full-access\"".into();
-    Ok(())
-}
-
 /// The sandbox flags for a worker's permission mode (see the module docs).
 fn sandbox_args(permission_mode: &str, skill: &str) -> Vec<String> {
     let args: &[&str] = match permission_mode {
-        _ if skill == crate::team::SPEC_BUILDER => &["-c", SPEC_BUILDER_SANDBOX],
         "bypassPermissions" => &["--dangerously-bypass-approvals-and-sandbox"],
         "plan" => &["-s", "read-only"],
         // The git-coder must write the repository's git dir and reach the remote.
@@ -215,7 +200,7 @@ fn sandbox_args(permission_mode: &str, skill: &str) -> Vec<String> {
 ///
 /// The Coordinator starts workers (processes that must not inherit a Codex sandbox) and talks to
 /// the hub's socket, so it runs with `danger-full-access`, or with the sandbox off in an
-/// independent team (already inside ours). Its git rule is carried by the skill and the prompt.
+/// independent team. Its git rule is carried by the skill and the prompt.
 pub fn coordinator_turn_args(
     exe: &Path,
     settings: &crate::config::SessionSettings,
@@ -641,15 +626,12 @@ mod tests {
     }
 
     #[test]
-    fn spec_builder_uses_the_outer_sandbox_for_fresh_and_resumed_turns() {
+    fn spec_builder_runs_directly_for_fresh_and_resumed_turns() {
         let files = files_with_skills("spec-builder-sandbox");
         let fresh = plan(&files, crate::team::SPEC_BUILDER, "gpt-5.5", "medium", "bypassPermissions");
         let resumed = resume_worker_plan(fresh.clone(), "original-thread").unwrap();
-        for mut launch in [fresh, resumed] {
-            assert!(launch.args.contains(&SPEC_BUILDER_SANDBOX.to_string()));
-            use_outer_spec_builder_sandbox(&mut launch.args).unwrap();
-            assert!(!launch.args.contains(&SPEC_BUILDER_SANDBOX.to_string()));
-            assert!(launch.args.contains(&"sandbox_mode=\"danger-full-access\"".into()));
+        for launch in [fresh, resumed] {
+            assert!(launch.args.iter().any(|arg| arg == "--dangerously-bypass-approvals-and-sandbox"));
         }
         let _ = std::fs::remove_dir_all(&files);
     }
@@ -695,7 +677,6 @@ mod tests {
         assert!(forwarded.contains(crate::sandbox_token::EXECUTOR_ENV));
         assert!(!forwarded.contains(crate::sandbox_token::ENV));
         assert!(!forwarded.contains(crate::sandbox_token::HOST_ENV));
-        assert!(forwarded.contains(crate::sandbox_token::MOUNT_ENV));
         assert_eq!(&args[args.len() - 3..args.len() - 1], ["--", "thread"]);
         assert!(args.last().unwrap().ends_with("\n\nprompt"));
         assert_eq!(&args[..2], ["exec", "resume"]);

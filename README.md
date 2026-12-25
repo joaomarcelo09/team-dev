@@ -18,7 +18,7 @@ The Coordinator owns Board updates for the active plan, including queueing, paus
 and deleting its cards. Each card has its own run. A genuine prerequisite waits for the required
 merge, while unrelated tasks proceed in queue order. When a blocker remains, the Coordinator
 moves that card to Blocked with a reason. The hub closes the card's run and releases its WIP
-slot. The Coordinator records standalone sandbox checks in the plan or an existing card.
+slot. The Coordinator records standalone checks in the plan or an existing card.
 
 The Coordinator writes the brief into the task, then coder, reviewer and git-coder take each task in
 turn, each in its own chat. Only the git-coder commits, pushes, opens the pull request and merges it.
@@ -33,30 +33,24 @@ you ⇄ jg-team-dev app ⇄ jg-team-dev-hub (SQLite, unix socket) ⇄ MCP + hook
 
 The messaging layer consists of a background hub daemon (`jg-team-dev-hub`), an MCP server, session hooks, and an iced desktop application (`jg-team-dev-desktop`). The system operates with its own unix socket, SQLite database, and configuration, and passes its hooks to sessions with `--settings` instead of modifying `~/.claude/settings.json`. These generated settings also turn commit and PR attribution off for every team session and set `worktree.bgIsolation` to `none`, so the Coordinator, a Claude background job, is not isolated into its own `.claude/worktrees` checkout (the team creates its own worktrees under `.team/worktrees`). Claude Code workers (every role except the Coordinator) also launch with `--disallowedTools` for the Board, inbox and chat-title MCP tools only the Coordinator uses (`task_list`, `task_update`, `task_move`, `task_create`, `task_log`, `chat_inbox`, `chat_wait`, `chat_set_title`), so their tool list stays small; they keep `chat_status`, `chat_send`, `chat_notify`, `chat_ask` and `task_get`.
 
-## Docker container mode
+## Running on a dedicated VM
 
-Set `JGT_CONTAINER_MODE=1` on both the CLI and hub in a dedicated Docker container.
-Leave it unset on the host. The launch requires the Docker marker at `/.dockerenv`.
-The marker guards against accidental use. It cannot establish that a container is trustworthy.
+Run the hub and CLI as the same user in a dedicated agent VM. Coordinators and workers
+run directly as that user. The VM provides isolation. Agents can access the user's files,
+environment, credentials and network, including resources outside the project. Use trusted
+projects and give the VM only the credentials and mounts the team needs.
 
-Use this mode only with trusted projects under one operator. The container is the trust
-boundary. Bubblewrap still creates a temporary home and mounts the selected project,
-session credentials and hub socket. It reuses the container's protected /proc read-only
-and leaves nested user namespaces available. Process information and same-user resources
-can be visible across teams. Keep the container's PID namespace private from the host,
-drop capabilities, and avoid sharing host credentials or the Docker socket.
-
-The default Independent launch still requires a private /proc and disables nested user
-namespaces. A failed probe never switches modes automatically.
+No container flag or Bubblewrap installation is required. Restart the hub after upgrading.
+Harnesses use their native session directories. Old transcripts stored in isolated home
+directories are not copied automatically.
 
 ## Features
 
 - **Terminal chat**: run `jg-team-dev` in a terminal to chat in the current workspace, or use
   `jg-team-dev chat [folder]` to select a folder. Both stdin and stdout must be TTYs; for scripts,
   use the explicit `jg-team-dev send` and `jg-team-dev messages` commands. Nested folders and
-  managed team worktrees resolve to their canonical owning workspace. All workspaces use the
-  Independent sandbox. The hub converts registered legacy workspaces when it starts.
-  Workspace startup stops if the sandbox cannot start.
+  managed team worktrees resolve to their canonical owning workspace. The hub applies the same
+  board workflow to all registered workspaces at startup.
 
   The terminal and desktop have separate transcripts and model memory, but share the workspace's
   Coordinator, Board and team facts. Record decisions needed by both in shared team state. Multiple
@@ -315,12 +309,9 @@ skill, not by the harness.
 A Codex worker runs `codex exec --json --ignore-user-config`: it uses your Codex login
 (`~/.codex/auth.json`) but never your `~/.codex/config.toml`, and gets jg-team-dev's MCP server
 through `-c mcp_servers.…` overrides, so its chat and task tools work. Its skill goes inline in
-the prompt. Codex has no per-run command deny list, so its own sandbox keeps the git rule: every
-role but the git-coder runs in `workspace-write` (it writes only its folder, `.git` stays
-read-only, and it has no network, so it cannot commit, push or run `gh`; builds that download
-dependencies fail there), the git-coder runs in `danger-full-access`, `plan` runs `read-only`, and
-`bypassPermissions` (an independent team, already inside the team sandbox) runs
-`--dangerously-bypass-approvals-and-sandbox`, where the prompt carries the git rule. Codex
+the prompt. Team workers use `--dangerously-bypass-approvals-and-sandbox`. The Spec-builder
+is instructed to keep the project read-only during planning. The Git rule relies on role instructions when the
+harness allows unrestricted commands. Codex
 reasoning levels are low to xhigh (`max` runs as `xhigh`), listed per model from `codex debug
 models`. A failed Codex turn exits 0, so jg-team-dev reads `turn.failed` from its events.
 

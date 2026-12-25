@@ -36,7 +36,6 @@ enum Command {
     #[command(about = "Open the workspace terminal interface")]
     Chat {
         folder: Option<std::path::PathBuf>,
-        #[arg(long, hide = true)] allow_unsandboxed: bool,
         /// Override the desktop color style for this invocation.
         #[arg(long, value_enum)] theme: Option<terminal_ui::ThemeName>,
     },
@@ -79,22 +78,10 @@ enum Command {
         #[arg(long)]
         project: Option<std::path::PathBuf>,
     },
-    /// Internal sandbox entry point for a Git worker.
+    /// Internal entry point for a Git worker.
     #[command(hide = true)]
     ScopedGitRun {
-        #[arg(long)] host: String,
-        #[arg(long)] repository: String,
-        #[arg(long)] provider: String,
         #[arg(last = true, required = true)] command: Vec<std::ffi::OsString>,
-    },
-    /// Run a command in the project's bubblewrap sandbox.
-    Sandbox {
-        /// Project folder. Defaults to the current folder's team folder.
-        #[arg(long)]
-        project: Option<std::path::PathBuf>,
-        /// Command and arguments to run after `--`.
-        #[arg(last = true, required = true)]
-        command: Vec<std::ffi::OsString>,
     },
     /// Hand the Coordinator's folder to a fresh Coordinator (run by the Coordinator after the user
     /// agreed); this one is retired.
@@ -202,8 +189,8 @@ async fn main() {
     let cli = Cli::parse();
     let terminal = matches!(&cli.command, None | Some(Command::Chat { .. }));
     let result = match cli.command {
-        None => terminal_chat::run(None, false, None).await,
-        Some(Command::Chat { folder, allow_unsandboxed, theme }) => terminal_chat::run(folder, allow_unsandboxed, theme).await,
+        None => terminal_chat::run(None, None).await,
+        Some(Command::Chat { folder, theme }) => terminal_chat::run(folder, theme).await,
         Some(Command::Agents(args)) => agents::run(args).await,
         Some(Command::Mcp { harness }) => mcp::run(harness).await,
         Some(Command::ClaimCoordinator) => team::claim_coordinator().await,
@@ -220,13 +207,12 @@ async fn main() {
         Some(Command::CodexCoordinator(args)) => codex_coordinator::run(args).await,
         Some(Command::WorkspaceScheduler(args)) => workspace_scheduler::run(args).await,
         Some(Command::GitToken { project }) => scoped_git::install(project),
-        Some(Command::ScopedGitRun { host, repository, provider, command }) => scoped_git::run(host, repository, provider, command),
+        Some(Command::ScopedGitRun { command }) => scoped_git::run(command),
         Some(Command::Snapshot(args)) => snapshot::run(args).await,
         Some(Command::CommitBoundary(args)) => boundary_commit::run(args).await,
         Some(Command::GitFlow) => git_flow::run(),
         Some(Command::Run(cmd)) => runs::command(cmd).await,
         Some(Command::Task(args)) => tasks::command(args).await,
-        Some(Command::Sandbox { project, command }) => commands::sandbox(project, command),
         Some(Command::Reset { summary }) => team::reset(summary).await,
         Some(Command::Settings { mcp }) => settings::print(mcp),
         Some(Command::Status { json }) => commands::status(json).await,
@@ -252,7 +238,9 @@ mod cli_tests {
     #[test]
     fn chat_entry_points_keep_explicit_commands() {
         assert!(matches!(Cli::try_parse_from(["jg-team-dev"]).unwrap().command, None));
-        assert!(matches!(Cli::try_parse_from(["jg-team-dev", "chat", "folder", "--allow-unsandboxed"]).unwrap().command, Some(Command::Chat { folder: Some(_), allow_unsandboxed: true, .. })));
+        assert!(Cli::try_parse_from(["jg-team-dev", "chat", "folder"]).is_ok());
+        assert!(Cli::try_parse_from(["jg-team-dev", "chat", "--allow-unsandboxed"]).is_err());
+        assert!(Cli::try_parse_from(["jg-team-dev", "sandbox", "--", "true"]).is_err());
         assert!(matches!(Cli::try_parse_from(["jg-team-dev", "status"]).unwrap().command, Some(Command::Status { json: false })));
         assert!(matches!(Cli::try_parse_from(["jg-team-dev", "workers", "--parent", "c1"]).unwrap().command,
             Some(Command::Workers { parent: Some(_), command: None })));

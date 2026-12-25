@@ -8,48 +8,10 @@ use jgt_core::{
     api::*,
     config::{Config, Git, GitAuthor, TeamType},
     launch, procs,
-    sandbox::{self as core_sandbox, SandboxSpec},
 };
 use std::{
-    ffi::OsString,
-    os::unix::process::CommandExt,
-    path::{Path, PathBuf},
-    process::Command,
     time::Duration,
 };
-
-pub fn sandbox(project: Option<PathBuf>, command: Vec<OsString>) -> Result<()> {
-    let project = crate::agents::resolve_folder(project)?;
-    if !project.is_dir() {
-        bail!("{} is not a folder", project.display());
-    }
-
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|home| home.is_absolute() && home != Path::new("/"))
-        .unwrap_or_else(|| PathBuf::from("/home/sandbox"));
-    // Validate before check(), which starts bwrap.
-    let project = core_sandbox::validate_project(&project, &home).map_err(anyhow::Error::msg)?;
-    let mut allowed_env = vec![(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))];
-    for name in ["LANG", "TERM"] {
-        if let Some(value) = std::env::var_os(name) {
-            allowed_env.push((OsString::from(name), value));
-        }
-    }
-
-    let spec = SandboxSpec {
-        project,
-        home,
-        command,
-        allowed_env,
-        ..SandboxSpec::default()
-    };
-    core_sandbox::validate_mounts(&spec).map_err(anyhow::Error::msg)?;
-    core_sandbox::check().map_err(anyhow::Error::msg)?;
-    let mut bwrap = Command::new("bwrap");
-    bwrap.args(core_sandbox::launch_args(&spec).map_err(anyhow::Error::msg)?);
-    Err(bwrap.exec()).context("executing bwrap")
-}
 
 fn client() -> HubClient {
     HubClient::default()
@@ -365,12 +327,7 @@ pub async fn git_policy() -> Result<()> {
 }
 
 pub(crate) async fn current_git_policy(project: Option<&std::path::Path>) -> Result<SandboxGitPolicyResponse> {
-    let (git, team_type, author) = if in_team_sandbox() {
-        let token = jgt_core::sandbox_token::from_env()
-            .ok_or_else(|| anyhow::anyhow!("sandbox git policy authentication failed; check the sandbox token"))?;
-        let policy = sandbox_git_policy(PathBuf::from(core_sandbox::SANDBOX_HUB_SOCKET), token).await?;
-        (policy.git, policy.team_type, policy.author)
-    } else {
+    let (git, team_type, author) = {
         let config = Config::try_load_from(&jgt_core::paths::config_path())
             .context("host settings are missing or invalid; refusing to authorize git steps")?;
         let folder = project.map(std::path::Path::to_path_buf).unwrap_or(std::env::current_dir().context("reading the current folder")?);
@@ -386,40 +343,6 @@ fn independent_author_text(author: &GitAuthor) -> String {
         return "Independent Git author missing or invalid: set name and email under [independent_git_author] in ~/.config/jg-team-dev/config.toml before committing.".into();
     }
     format!("Independent Git author (JSON): {}", serde_json::to_string(author).expect("author serialization"))
-}
-
-async fn sandbox_git_policy(socket: PathBuf, token: String) -> Result<SandboxGitPolicyResponse> {
-    let policy = HubClient::new(socket)
-        .with_token(Some(token))
-        .get("/v1/sandbox/git-policy")
-        .await
-        .map_err(|error| match error {
-            jgt_core::ClientError::Status { status, .. } if matches!(status.as_u16(), 401 | 403) => {
-                anyhow::anyhow!("sandbox git policy authentication failed; check the sandbox token")
-            }
-            jgt_core::ClientError::Unavailable(_) => {
-                anyhow::anyhow!("could not contact the sandbox hub for git policy")
-            }
-            _ => anyhow::anyhow!("could not get sandbox git policy from the hub"),
-        })?;
-    Ok(policy)
-}
-
-fn in_team_sandbox() -> bool {
-    // Inspecting the reserved mount also identifies children that cleared their environment.
-    sandbox_marker_present(Path::new(core_sandbox::SANDBOX_MARKER))
-        || std::env::var_os(jgt_core::sandbox_token::ENV).is_some()
-        || std::env::var_os(core_sandbox::FORCED_PROJECT_ENV).is_some()
-        || std::env::var_os("JGT_SOCKET").is_some_and(|socket| {
-            Path::new(&socket) == Path::new(core_sandbox::SANDBOX_HUB_SOCKET)
-        })
-}
-
-fn sandbox_marker_present(path: &Path) -> bool {
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => true,
-        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-    }
 }
 
 /// Formats the effective git settings and explains the independent team's override.
@@ -440,12 +363,6 @@ pub fn git_policy_text(git: &Git, team_type: TeamType) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        io::{Read, Write},
-        os::unix::net::UnixListener,
-        sync::atomic::{AtomicU64, Ordering},
-        thread,
-    };
 
     #[test]
     fn independent_author_policy_reports_configured_and_missing_identity() {
@@ -455,21 +372,6 @@ mod tests {
         let output = independent_author_text(&author);
         let json = output.strip_prefix("Independent Git author (JSON): ").unwrap();
         assert_eq!(serde_json::from_str::<GitAuthor>(json).unwrap(), author);
-    }
-
-    #[test]
-    fn sandbox_marker_detection_fails_closed_on_invalid_paths() {
-        let root = std::env::temp_dir().join(format!("jgt-marker-test-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let marker = root.join("marker");
-        assert!(!sandbox_marker_present(&marker));
-        std::fs::write(&marker, "").unwrap();
-        assert!(sandbox_marker_present(&marker));
-        assert!(sandbox_marker_present(&marker.join("child")));
-        std::fs::remove_file(&marker).unwrap();
-        std::os::unix::fs::symlink("missing", &marker).unwrap();
-        assert!(sandbox_marker_present(&marker));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -511,57 +413,4 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn sandbox_git_policy_accepts_the_scoped_hub_response() {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "jgt-policy-client-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let socket = root.join("hub.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
-        let response = serde_json::to_string(&SandboxGitPolicyResponse {
-            team_type: TeamType::Independent,
-            author: GitAuthor { name: "Ada Example".into(), email: "ada@example.com".into() },
-            git: Git {
-                auto_commit: true,
-                branch_pattern: "scoped/{key}".into(),
-                auto_push: true,
-                auto_open_pr: true,
-                auto_merge_pr: true,
-            },
-        })
-        .unwrap();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0; 1024];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                let count = stream.read(&mut chunk).unwrap();
-                assert!(count > 0);
-                request.extend_from_slice(&chunk[..count]);
-            }
-            let request = String::from_utf8(request).unwrap();
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
-                response.len()
-            );
-            stream.write_all(response.as_bytes()).unwrap();
-            request
-        });
-
-        let policy = sandbox_git_policy(socket, "fixture-sandbox-token".into())
-            .await
-            .unwrap();
-        assert_eq!(policy.team_type, TeamType::Independent);
-        assert_eq!(policy.git.branch_pattern, "scoped/{key}");
-        assert_eq!(policy.author.name, "Ada Example");
-        assert_eq!(policy.author.email, "ada@example.com");
-        let request = server.join().unwrap().to_ascii_lowercase();
-        assert!(request.starts_with("get /v1/sandbox/git-policy http/1.1\r\n"));
-        assert!(request.contains("x-jgt-sandbox-token: fixture-sandbox-token\r\n"));
-        std::fs::remove_dir_all(root).unwrap();
-    }
 }

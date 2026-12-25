@@ -10,7 +10,7 @@ mod tray;
 
 use anyhow::{Context, Result};
 use jgt_core::{config::Config, paths};
-use std::{future::IntoFuture, os::unix::fs::{MetadataExt, PermissionsExt}};
+use std::os::unix::fs::PermissionsExt;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -37,24 +37,6 @@ async fn main() -> Result<()> {
         std::fs::remove_file(&socket)?;
     }
 
-    // The second listener authenticates sandboxed processes. The host socket serves the UI and CLI.
-    let sandbox_socket = paths::sandbox_socket_path(&paths::data_dir());
-    if let Some(dir) = sandbox_socket.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        let metadata = std::fs::symlink_metadata(dir)?;
-        let uid = std::fs::metadata("/proc/self")?.uid();
-        if !metadata.file_type().is_dir() || metadata.uid() != uid {
-            anyhow::bail!("sandbox hub directory must be a user-owned real directory");
-        }
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    if sandbox_socket.exists() {
-        if tokio::net::UnixStream::connect(&sandbox_socket).await.is_ok() {
-            anyhow::bail!("another jg-team-dev-hub is already listening on {}", sandbox_socket.display());
-        }
-        std::fs::remove_file(&sandbox_socket)?;
-    }
-
     let db_path = paths::db_path();
     let new_install = !db_path.exists() && !jgt_core::registry::file(&paths::data_dir()).exists();
     jgt_core::registry::prepare_new_install(&paths::data_dir(), &db_path)
@@ -79,15 +61,7 @@ async fn main() -> Result<()> {
 
     let listener = tokio::net::UnixListener::bind(&socket).with_context(|| format!("binding {}", socket.display()))?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
-    let sandbox_listener = tokio::net::UnixListener::bind(&sandbox_socket)
-        .with_context(|| format!("binding {}", sandbox_socket.display()))?;
-    std::fs::set_permissions(&sandbox_socket, std::fs::Permissions::from_mode(0o600))?;
-    tracing::info!(
-        "listening on {} and {} (db: {})",
-        socket.display(),
-        sandbox_socket.display(),
-        db_path.display()
-    );
+    tracing::info!("listening on {} (db: {})", socket.display(), db_path.display());
 
     // `watch` keeps the stop signal even if it is sent before a server polls it.
     let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -100,15 +74,11 @@ async fn main() -> Result<()> {
     };
     let server = axum::serve(listener, routes::router(hub.clone()).into_make_service_with_connect_info::<routes::SandboxPeer>())
         .with_graceful_shutdown(wait_stop(stopped.clone()));
-    let sandbox_server = axum::serve(sandbox_listener, routes::sandbox_router(hub).into_make_service_with_connect_info::<routes::SandboxPeer>())
-        .with_graceful_shutdown(wait_stop(stopped.clone()));
     let mut stopped = stopped;
     // Long-polls (parked agents, the app's event stream) never finish on their own: give
     // in-flight requests a moment, then exit. Their clients reconnect to the next hub.
     tokio::select! {
-        result = async {
-            tokio::try_join!(server.into_future(), sandbox_server.into_future())
-        } => {
+        result = server => {
             result?;
         },
         _ = async {
@@ -117,7 +87,6 @@ async fn main() -> Result<()> {
         } => {}
     }
     let _ = std::fs::remove_file(&socket);
-    let _ = std::fs::remove_file(&sandbox_socket);
     tracing::info!("stopped");
     Ok(())
 }

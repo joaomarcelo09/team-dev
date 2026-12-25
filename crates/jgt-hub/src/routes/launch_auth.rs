@@ -1,4 +1,4 @@
-//! Authentication for agent requests arriving on the host and sandbox listeners.
+//! Authentication for agent requests arriving on the local hub socket.
 use crate::state::{HubError, SharedHub};
 use axum::{
     extract::{Extension, Request, State},
@@ -64,6 +64,7 @@ impl SandboxPeer {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn require_sandbox_token(
     State(hub): State<SharedHub>,
     request: Request,
@@ -108,7 +109,7 @@ pub(super) async fn authorize_host(
                 request.uri().path(),
                 "/v1/sessions/register" | "/v1/workers/start"
             )
-            || jgt_core::sandbox::is_independent_in(hub.data_dir(), &launch.project)
+            || jgt_core::workspace::is_independent_in(hub.data_dir(), &launch.project)
         {
             return authorize_launch(hub, request, next, false).await;
         }
@@ -362,7 +363,7 @@ pub(super) fn requires_credential(hub: &SharedHub, session: &jgt_core::Session) 
         || session.sandbox_project.is_some()
         || (session.is_coordinator()
             && session.cwd.as_deref().is_some_and(|cwd| {
-                jgt_core::sandbox::is_independent_in(hub.data_dir(), std::path::Path::new(cwd))
+                jgt_core::workspace::is_independent_in(hub.data_dir(), std::path::Path::new(cwd))
             }))
 }
 

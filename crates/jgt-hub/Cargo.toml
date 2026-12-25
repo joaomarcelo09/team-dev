@@ -17,7 +17,6 @@ serde_json.workspace = true
 sha1 = "0.10"
 tokio.workspace = true
 tokio-stream.workspace = true
-futures.workspace = true
 bytes.workspace = true
 axum.workspace = true
 rusqlite.workspace = true

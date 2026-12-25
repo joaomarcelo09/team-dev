@@ -7,7 +7,7 @@ fn credential_helper(host: &str, repository: &str, username: &str) -> String {
 }
 
 pub fn install(project: Option<PathBuf>) -> Result<()> {
-    if jgt_core::sandbox_token::is_present() || std::path::Path::new(jgt_core::sandbox::SANDBOX_MARKER).exists() {
+    if jgt_core::sandbox_token::is_present() {
         bail!("configure a Git token only from the host");
     }
     let project = project.unwrap_or(std::env::current_dir()?).canonicalize()?;
@@ -19,18 +19,13 @@ pub fn install(project: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// Called inside the Git worker's sandbox. The token is mounted as a file, never in argv.
-pub fn run(host: String, repository: String, provider: String, command: Vec<OsString>) -> Result<()> {
-    if !std::path::Path::new(jgt_core::sandbox::SANDBOX_MARKER).exists() || command.is_empty() {
-        bail!("scoped Git runner requires an independent sandbox and a command");
-    }
-    let provider = match provider.as_str() {
-        "github" => jgt_core::repository_identity::RepositoryProvider::GitHub,
-        "gitlab" => jgt_core::repository_identity::RepositoryProvider::GitLab,
-        _ => bail!("unsupported Git provider"),
-    };
-    jgt_core::repository_identity::RepositoryIdentity::new(&std::env::current_dir()?, provider, &host, &repository)?;
-    let token = std::fs::read_to_string(jgt_core::git_credentials::MOUNT).context("reading the scoped Git credential")?;
+/// Resolve the repository credential from the registered workspace.
+pub fn run(command: Vec<OsString>) -> Result<()> {
+    let data = jgt_core::paths::data_dir();
+    let project = jgt_core::registry::project_root(&data, &std::env::current_dir()?)?;
+    let (source, identity) = jgt_core::git_credentials::source(&data, &project)?;
+    let (host, repository, provider) = (identity.hostname(), identity.repository(), identity.provider());
+    let token = std::fs::read_to_string(source).context("reading the scoped Git credential")?;
     let token = token.trim();
     if token.len() < 8 || token.len() > 512 || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
         bail!("invalid scoped Git credential");
@@ -43,8 +38,6 @@ pub fn run(host: String, repository: String, provider: String, command: Vec<OsSt
     if std::env::var(jgt_core::team::HARNESS_ENV).as_deref() == Ok("codex")
         && command.get(1).is_some_and(|arg| arg == "exec")
     {
-        // Codex normally strips *TOKEN* variables from shell commands. This sandbox has a
-        // cleared host environment and contains only the explicitly scoped Git credential.
         child.arg("exec").args(["-c", "shell_environment_policy.ignore_default_excludes=true"]);
         child.args(&command[2..]);
     } else {

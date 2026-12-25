@@ -105,7 +105,7 @@ review-fix and CI-fix commit, use the subject `type(scope): description`; fix su
 `fix(pipeline): round 2 - handle failed checks`.
 Create the subjects file in the worker's own filesystem before invoking the command. Prefer
 `<project>/.team/runs/<run-id>/commit-subjects/<repository>.json` so it survives a continuation;
-`/tmp` is private to each sandbox launch. A path in a brief does not create the file. For example,
+Temporary files can disappear between worker runs. A path in a brief does not create the file. For example,
 for a plan containing only round 2:
 
 ```sh

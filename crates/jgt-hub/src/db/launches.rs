@@ -172,11 +172,14 @@ impl Board<'_> {
                     && r.role == Some("coordinator") && !launch.host
                     && r.sandbox_project.is_some()
                     && session.cwd.as_deref().map(jgt_core::team::project_folder) == r.sandbox_project;
+                // A legacy Coordinator may reconnect directly only in its original project.
+                let legacy_resume = launch.supervisor && launch.host && r.role == Some("coordinator")
+                    && session.sandbox_project.as_deref() == launch.project.to_str();
                 if launch.external_id.as_deref() != Some(r.external_id)
                     || session.status == SessionStatus::Ended
                     || session.role.as_deref() != r.role
                     || session.parent_id.as_deref() != r.parent_id
-                    || (session.sandbox_project.as_deref() != r.sandbox_project && !entering_own_sandbox)
+                    || (session.sandbox_project.as_deref() != r.sandbox_project && !entering_own_sandbox && !legacy_resume)
                 {
                     return Err(denied());
                 }

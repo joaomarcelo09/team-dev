@@ -18,7 +18,7 @@ pub mod pipeline;
 pub mod procs;
 pub mod registry;
 pub mod repository_identity;
-pub mod sandbox;
+pub mod workspace;
 pub mod sandbox_token;
 pub mod task_branch;
 pub mod team;

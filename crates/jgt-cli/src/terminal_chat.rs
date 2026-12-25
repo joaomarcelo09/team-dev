@@ -5,7 +5,6 @@ use jgt_core::{
         AnswerRequest, Conversation, ConversationHistory, ConversationMessage, ConversationTurn,
         ConversationTurns, OpenConversationRequest, SendRequest, SessionsResponse, TasksResponse,
     },
-    config::TeamType,
     paths, registry,
 };
 use std::{
@@ -25,30 +24,20 @@ fn require_tty(input: bool, output: bool) -> Result<()> {
     Ok(())
 }
 
-pub async fn run(folder: Option<PathBuf>, allow_unsandboxed: bool, theme: Option<crate::terminal_ui::ThemeName>) -> Result<()> {
+pub async fn run(folder: Option<PathBuf>, theme: Option<crate::terminal_ui::ThemeName>) -> Result<()> {
     require_tty(io::stdin().is_terminal(), io::stdout().is_terminal())?;
-    if jgt_core::sandbox_token::is_present()
-        || Path::new(jgt_core::sandbox::SANDBOX_MARKER).exists()
-    {
-        bail!("terminal chat must run on the host, outside the team sandbox");
-    }
     let folder = folder.map(Ok).unwrap_or_else(std::env::current_dir)?;
     let (workspace, mode) = registry::register_terminal_workspace(&paths::data_dir(), &folder)
-        .context("resolving the workspace and its sandbox mode")?;
-    if mode == TeamType::Default && !allow_unsandboxed {
-        bail!(
-            "this Default team runs without a sandbox; use `jg-team-dev chat --allow-unsandboxed` to attach for this invocation"
-        );
-    }
+        .context("resolving the workspace")?;
     let client = HubClient::new(paths::socket_path()).with_timeout(Duration::from_secs(3));
     crate::team::start_for_terminal(workspace.clone()).await?;
     let session = coordinator(&client, &workspace).await?;
-    let conversation = attach(&client, &workspace, &session.id, allow_unsandboxed).await?;
+    let conversation = attach(&client, &workspace, &session.id).await?;
     let (command_tx, command_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let network_task = tokio::spawn(network(
         client.clone(), workspace.clone(), session.id.clone(), conversation.id,
-        allow_unsandboxed, command_rx, event_tx,
+        command_rx, event_tx,
     ));
     let final_notice = crate::terminal_ui::run(client, workspace, session, mode, theme, command_tx, event_rx).await;
     network_task.await.context("terminal network task failed")?;
@@ -71,7 +60,6 @@ async fn attach(
     client: &HubClient,
     workspace: &Path,
     session: &str,
-    allow_unsandboxed: bool,
 ) -> Result<Conversation> {
     Ok(client
         .post(
@@ -79,7 +67,6 @@ async fn attach(
             &OpenConversationRequest {
                 workspace: workspace.to_string_lossy().into_owned(),
                 kind: "terminal".into(),
-                allow_unsandboxed,
             },
         )
         .await?)
@@ -149,7 +136,6 @@ async fn network(
     workspace: PathBuf,
     mut session: String,
     mut conversation: String,
-    allow_unsandboxed: bool,
     mut commands: mpsc::UnboundedReceiver<UiCommand>,
     events: mpsc::UnboundedSender<UiEvent>,
 ) {
@@ -190,7 +176,7 @@ async fn network(
             _ = interval.tick() => {
                 if !connected {
                     if let Ok(found) = coordinator(&client, &workspace).await {
-                        if let Ok(attached) = attach(&client, &workspace, &found.id, allow_unsandboxed).await {
+                        if let Ok(attached) = attach(&client, &workspace, &found.id).await {
                             if conversation != attached.id {
                                 cursor = 0;
                                 activity = TurnActivity::default();
@@ -552,7 +538,7 @@ mod tests {
         });
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (events, mut received) = mpsc::unbounded_channel();
-        let task = tokio::spawn(network(HubClient::new(socket.clone()), PathBuf::from("/workspace"), "s".into(), "c".into(), false, command_rx, events));
+        let task = tokio::spawn(network(HubClient::new(socket.clone()), PathBuf::from("/workspace"), "s".into(), "c".into(), command_rx, events));
         loop {
             if let Some(UiEvent::Activity(ChatActivity::Approval, text)) = received.recv().await {
                 if text.starts_with("Question [q1]") { break; }
@@ -581,7 +567,7 @@ mod tests {
         let (events, mut received) = mpsc::unbounded_channel();
         commands.send(UiCommand::Coordinator("/answer missing yes".into())).unwrap();
         drop(commands);
-        let task = tokio::spawn(network(HubClient::new(PathBuf::from("/nonexistent")), PathBuf::from("/workspace"), "s".into(), "c".into(), false, command_rx, events));
+        let task = tokio::spawn(network(HubClient::new(PathBuf::from("/nonexistent")), PathBuf::from("/workspace"), "s".into(), "c".into(), command_rx, events));
         let mut notices = Vec::new();
         while let Some(event) = received.recv().await {
             if let UiEvent::Notice(text) | UiEvent::Activity(_, text) = event { notices.push(text); }

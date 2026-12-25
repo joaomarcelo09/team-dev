@@ -381,6 +381,7 @@ impl Hub {
     }
 
     /// The git settings and team type both come from host-owned files, never project config.
+    #[cfg(test)]
     pub(crate) fn git_policy(&self, project: &Path) -> HubResult<SandboxGitPolicyResponse> {
         self.git_policy_if_registered(project)?
             .ok_or_else(|| HubError::Internal(anyhow::anyhow!("team is not registered on the host")))
@@ -593,18 +594,11 @@ impl Hub {
                     .ok_or_else(|| HubError::Forbidden("invalid sandbox launch".into()))
             })
             .transpose()?;
-        if launch.as_ref().is_none_or(|launch| launch.host)
-            && req.role.as_deref().is_some_and(|role| !role.is_empty())
-            && jgt_core::registry::independent_only(&self.data_dir)
-                .map_err(|_| HubError::Forbidden("host team policy is unavailable".into()))?
-        {
-            return Err(HubError::Forbidden("team agents require an authorized sandbox launch".into()));
-        }
         let sandbox_project = launch
             .as_ref()
             .filter(|l| !l.host)
             .map(|l| l.project.as_path());
-        // Host-side registration for hookless harnesses and registration from inside bwrap
+        // Hookless harnesses and workers that register themselves
         // both participate in the repository identity preflight.
         let _registration_lock = sandbox_project
             .map(|_| {
@@ -617,7 +611,7 @@ impl Hub {
             .transpose()?;
         if launch.is_none() && req.role.as_deref() == Some("reviewer") {
             let independent = |cwd: &str| {
-                jgt_core::sandbox::is_independent_in(
+                jgt_core::workspace::is_independent_in(
                     &self.data_dir,
                     Path::new(jgt_core::team::project_folder(cwd)),
                 )
@@ -701,11 +695,8 @@ impl Hub {
         let folder = jgt_core::team::project_folder(cwd);
 
         if session.sandbox_project.is_none() {
-            let mode = self.config().team.register_in(&self.data_dir, Path::new(folder))
+            self.config().team.register_in(&self.data_dir, Path::new(folder))
                 .map_err(|e| HubError::Internal(anyhow::anyhow!("could not register host team: {e}")))?;
-            if mode != jgt_core::config::TeamType::Default {
-                return Err(HubError::Forbidden("an independent coordinator must start inside its sandbox".into()));
-            }
         }
 
         // Refuse if another live (connected) Coordinator already exists on the same folder.
@@ -1500,7 +1491,7 @@ impl Hub {
         let config = self.config();
         let files = jgt_core::team::files_dir_in(&self.data_dir);
         let note = jgt_core::launch::handover_note(summary.as_deref());
-        let plan = jgt_core::launch::start_coordinator_plan(&project, &files, &config, Some(&note), !launch.host)
+        let plan = jgt_core::launch::start_coordinator_plan(&project, &files, &config, Some(&note))
             .map_err(|e| HubError::Internal(anyhow::anyhow!(e)))?;
         Ok(ResetPlan { old, project, plan })
     }
@@ -1512,20 +1503,9 @@ impl Hub {
         let ResetPlan { old, project, plan } = self.reset_plan(id, req)?;
         let config = self.config();
         let data_dir = self.data_dir.clone();
-        let exe = cli_exe()?;
         let project_for_spawn = project.clone();
-        let tagged = old.sandbox_project.is_some();
         tokio::task::spawn_blocking(move || {
-            if !tagged {
-                return jgt_core::launch::spawn_in_team(&plan, &config, &project_for_spawn);
-            }
-            jgt_core::launch::spawn_in_team_tagged_from(
-                &plan,
-                &config,
-                &project_for_spawn,
-                &data_dir,
-                &exe,
-            )
+            jgt_core::launch::spawn_in_team_in(&plan, &config, &project_for_spawn, &data_dir)
         })
         .await
         .map_err(|e| HubError::Internal(anyhow::anyhow!("starting the fresh Coordinator: {e}")))?
@@ -1773,11 +1753,10 @@ impl Hub {
             brief.to_string_lossy().into_owned(),
         ]);
         plan.env.push((
-            jgt_core::sandbox::FORCED_PROJECT_ENV.into(),
+            jgt_core::workspace::FORCED_PROJECT_ENV.into(),
             project.to_string_lossy().into_owned(),
         ));
-        // `worker-run` runs on the host, so it must read and write the host's data directory even
-        // though the request came from a sandbox with its own fake one.
+        // Use the same launch records as the hub.
         plan.env.push((
             "JGT_DATA_DIR".into(),
             self.data_dir.to_string_lossy().into_owned(),
@@ -1792,9 +1771,7 @@ impl Hub {
         })
     }
 
-    /// Starts a sandbox-requested worker on the host. The `worker-run` process wraps the worker
-    /// itself with a host-issued launch token, so it registers through the sandbox socket; nothing
-    /// is nested inside the requesting sandbox and the hub does not wait for the worker.
+    /// The runner exchanges a single-use grant for a worker credential before launch.
     pub fn start_worker(&self, req: &WorkerStartRequest) -> HubResult<WorkerStartResponse> {
         let prepared = self.worker_start_plan(req)?;
         self.spawn_worker(req, prepared)

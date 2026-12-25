@@ -2,7 +2,7 @@ use std::{
     fs::{File, OpenOptions},
     os::{
         fd::AsRawFd,
-        unix::{fs::OpenOptionsExt, net::UnixStream},
+        unix::fs::OpenOptionsExt,
     },
     path::{Path, PathBuf},
     process::Stdio,
@@ -21,7 +21,7 @@ use jgt_core::{
     config::Config,
     harness::Outcome,
     launch::LaunchPlan,
-    paths, registry, sandbox, sandbox_token, team,
+    paths, registry, workspace, sandbox_token, team,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -42,8 +42,6 @@ pub(crate) struct Args {
     external_id: Option<String>,
     #[arg(long)]
     prompt: Option<String>,
-    #[arg(long)]
-    sandboxed: bool,
 }
 
 struct Scheduler {
@@ -53,7 +51,7 @@ struct Scheduler {
     data: PathBuf,
     exe: PathBuf,
     program: PathBuf,
-    lock: File,
+    _lock: File,
     executor_record: PathBuf,
     session: Session,
 }
@@ -148,15 +146,14 @@ async fn settle_executor(path: &Path) -> Result<()> {
 
 pub(crate) async fn run(args: Args) -> Result<()> {
     ensure!(
-        !sandbox_token::is_present() && !Path::new(sandbox::SANDBOX_MARKER).exists(),
+        !sandbox_token::is_present(),
         "workspace supervision requires an authorized host launch"
     );
     let data = paths::data_dir();
     let folder = registry::project_root(&data, &args.folder.canonicalize()?)?;
-    let sandboxed = args.sandboxed || sandbox::try_is_independent_in(&data, &folder)?;
     let lock_path = data
         .join("workspace-schedulers")
-        .join(sandbox::team_key(&folder));
+        .join(workspace::team_key(&folder));
     let lock = lock_workspace(&lock_path).await?;
     let executor_record = lock_path.with_extension("executor");
     terminate_previous_host_executor(&executor_record)?;
@@ -206,7 +203,6 @@ pub(crate) async fn run(args: Args) -> Result<()> {
         &external_id,
         resume,
         args.harness,
-        sandboxed,
     )
     .map_err(anyhow::Error::msg)?;
     let client = host.with_token(Some(token.clone()));
@@ -234,7 +230,7 @@ pub(crate) async fn run(args: Args) -> Result<()> {
             data: data.clone(),
             exe,
             program,
-            lock,
+            _lock: lock,
             executor_record,
             session,
         };
@@ -259,7 +255,6 @@ impl Scheduler {
                 &OpenConversationRequest {
                     workspace: self.folder.to_string_lossy().into_owned(),
                     kind: "desktop".into(),
-                    allow_unsandboxed: false,
                 },
             )
             .await?;
@@ -399,7 +394,6 @@ impl Scheduler {
                 turn,
                 path,
                 &grant.token,
-                terminal,
                 thread.as_deref(),
                 resume,
                 &prompt,
@@ -453,13 +447,7 @@ impl Scheduler {
         let measured = match self.session.harness {
             Harness::ClaudeCode => thread
                 .and_then(|thread| {
-                    sandbox::claude_executor_transcript(
-                        &self.data,
-                        &self.folder,
-                        thread,
-                        terminal,
-                        self.session.sandbox_project.is_some(),
-                    )
+                    workspace::claude_executor_transcript(thread)
                 })
                 .and_then(|path| auto_reset::context_tokens(&path)),
             _ => reported_tokens.and_then(|tokens| u64::try_from(tokens).ok()),
@@ -518,13 +506,7 @@ impl Scheduler {
             None if !terminal => self.session.external_id.clone(),
             None => crate::workers::new_uuid()?,
         };
-        let resume = sandbox::claude_executor_transcript(
-            &self.data,
-            &self.folder,
-            &thread,
-            terminal,
-            self.session.sandbox_project.is_some(),
-        )
+        let resume = workspace::claude_executor_transcript(&thread)
         .is_some();
         save_thread(&self.client, path, &thread).await?;
         Ok((Some(thread), resume))
@@ -553,7 +535,6 @@ impl Scheduler {
         turn: &ConversationTurn,
         path: &str,
         token: &str,
-        terminal: bool,
         thread: Option<&str>,
         resume: bool,
         prompt: &str,
@@ -604,17 +585,8 @@ impl Scheduler {
         };
         let credential =
             sandbox_token::launch(&self.data, token).context("executor launch expired")?;
-        ensure!(
-            credential.host == self.session.sandbox_project.is_none(),
-            "executor origin disagrees with the Coordinator launch"
-        );
-        let result = if credential.host {
-            self.run_host_executor(&plan, path, token).await
-        } else {
-            self.run_isolated_executor(&plan, path, token, terminal)
-                .await
-        };
-        let _ = std::fs::remove_file(self.data.join("sandbox-bearers").join(&credential.id));
+        ensure!(credential.host, "invalid executor origin");
+        let result = self.run_host_executor(&plan, path, token).await;
         let _ = std::fs::remove_file(sandbox_token::file(&self.data, token));
         let (status, stdout, stderr) = result?;
         let adapter = jgt_core::harness::adapter(self.session.harness)
@@ -642,70 +614,6 @@ impl Scheduler {
             .map(i64::from)
             .context("host executor process identity is missing")?;
         self.run_process(child, pid, true, path).await
-    }
-
-    async fn run_isolated_executor(
-        &self,
-        plan: &LaunchPlan,
-        path: &str,
-        token: &str,
-        terminal: bool,
-    ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
-        let wrapped = sandbox::wrap_workspace_executor(
-            plan,
-            &self.config,
-            &self.folder,
-            &self.data,
-            &self.exe,
-            token,
-            terminal,
-        )
-        .map_err(anyhow::Error::msg)?;
-        let program = jgt_core::launch::which("bwrap").context("bubblewrap is unavailable")?;
-        let fd = self.lock.as_raw_fd();
-        let (reader, writer) = UnixStream::pair()?;
-        reader.set_nonblocking(true)?;
-        let info_fd = writer.as_raw_fd();
-        let mut cmd = Command::new(program);
-        let mut args = wrapped.args;
-        let command = args
-            .iter()
-            .position(|arg| arg == "--")
-            .context("executor command is missing")?
-            + 1;
-        args.splice(
-            command..command,
-            ["/bin/sh", "-c", START_GATE, "jg-workspace-executor"].map(std::ffi::OsString::from),
-        );
-        cmd.env_clear()
-            .args([
-                "--sync-fd",
-                &fd.to_string(),
-                "--info-fd",
-                &info_fd.to_string(),
-            ])
-            .args(args);
-        executor_stdio(&mut cmd);
-        unsafe {
-            cmd.pre_exec(move || {
-                for fd in [fd, info_fd] {
-                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
-        let child = cmd
-            .spawn()
-            .context("starting the isolated Coordinator executor")?;
-        drop(writer);
-        let info = timeout(Duration::from_secs(10), read_process_info(reader)).await??;
-        let pid = info["child-pid"]
-            .as_i64()
-            .filter(|pid| *pid > 0)
-            .context("executor process identity is missing")?;
-        self.run_process(child, pid, false, path).await
     }
 
     async fn run_process(
@@ -808,10 +716,9 @@ fn host_executor_command(plan: &LaunchPlan, token: &str, socket: &Path, data: &P
     for key in [
         sandbox_token::ENV,
         sandbox_token::HOST_ENV,
-        sandbox_token::MOUNT_ENV,
         sandbox_token::WORKER_ENV,
         sandbox_token::RESUME_ENV,
-        sandbox::FORCED_PROJECT_ENV,
+        workspace::FORCED_PROJECT_ENV,
         team::PARENT_ENV,
         team::TASK_ENV,
     ] {
@@ -836,23 +743,6 @@ fn executor_stdio(command: &mut Command) -> &mut Command {
 #[derive(serde::Deserialize)]
 struct Grant {
     token: String,
-}
-
-async fn read_process_info(reader: UnixStream) -> Result<serde_json::Value> {
-    let mut reader = tokio::net::UnixStream::from_std(reader)?;
-    let mut info = Vec::new();
-    let mut chunk = [0; 256];
-    loop {
-        let n = reader.read(&mut chunk).await?;
-        ensure!(
-            n > 0 && info.len() < 4096,
-            "executor process identity is unavailable"
-        );
-        info.extend_from_slice(&chunk[..n]);
-        if let Ok(info) = serde_json::from_slice(&info) {
-            return Ok(info);
-        }
-    }
 }
 
 async fn save_thread(client: &HubClient, path: &str, thread: &str) -> Result<()> {
@@ -989,12 +879,11 @@ mod tests {
             let names = [
                 sandbox_token::ENV,
                 sandbox_token::HOST_ENV,
-                sandbox_token::MOUNT_ENV,
                 sandbox_token::WORKER_ENV,
             ];
             let mut args = vec![
                 "-c".into(),
-                "test -z \"${JGT_HOST_COORDINATOR+x}${JGT_SANDBOX_TOKEN+x}${JGT_SESSION_MOUNTED+x}${JGT_WORKER_LAUNCH+x}\" && test \"$JGT_EXECUTOR_CREDENTIAL\" = scoped-placeholder && test \"$JGT_SOCKET\" = /tmp/host.sock && printf '%s' \"$1\"".into(),
+                "test -z \"${JGT_HOST_COORDINATOR+x}${JGT_SANDBOX_TOKEN+x}${JGT_WORKER_LAUNCH+x}\" && test \"$JGT_EXECUTOR_CREDENTIAL\" = scoped-placeholder && test \"$JGT_SOCKET\" = /tmp/host.sock && printf '%s' \"$1\"".into(),
                 "harness".into(),
             ];
             args.extend(harness_args);

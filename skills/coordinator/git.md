@@ -70,7 +70,7 @@ Git-coder can bind the worktree before a coder runs. In the brief list the affec
 and instruct the Git-coder to run `jg-team-dev snapshot --task JGT-n --fetch-base`.
 Use one `--worktree "<repository worktree>"` per affected repository for a multi-repository task.
 This uses the Git-coder's trusted repository access even when SSH fails in the Coordinator or
-coder sandbox. Wait for the fetch result and verify the prerequisite merge commits are ancestors
+coder session. Wait for the fetch result and verify the prerequisite merge commits are ancestors
 of the returned full base commit ID in each repository. If a prerequisite has not merged yet,
 follow the Board prerequisite flow. Report access failures from the Git-coder if the scoped fetch
 also fails.
