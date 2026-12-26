@@ -852,11 +852,12 @@ pub async fn run(args: SnapshotArgs) -> Result<()> {
         ensure!(matches!(board.actor, ActorRequest::User) && !jgt_core::sandbox_token::is_present(),
             "merge recovery requires the local user");
         let task = task.as_ref().context("merge recovery requires a Board task")?;
+        // A changes-requested review also needs a local two-parent boundary
+        // for the correction diff. This does not route or publish the task.
         ensure!(task.workspace == board.workspace && !task.archived && task.status == TaskStatus::Review
             && task.current_worker.is_none() && task.waiting.is_none() && task.pr_url.is_some()
-            && task.snapshot_round() == 1 && task.review_result.as_ref().is_some_and(|review|
-                review.round == 1 && review.decision == jgt_core::ReviewDecision::Approved),
-            "expected an idle approved first review of a task with a PR");
+            && task.snapshot_round() == 1 && task.review_result.as_ref().is_some_and(|review| review.round == 1),
+            "expected an idle completed first review of a task with a PR");
         let workspace = Path::new(&board.workspace);
         let repo = review_repository(workspace, &dir, &dir)?;
         let name = dir.file_name().and_then(|n| n.to_str()).context("missing worktree name")?;
