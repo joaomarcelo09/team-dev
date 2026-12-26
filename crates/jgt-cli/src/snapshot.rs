@@ -210,6 +210,34 @@ fn begin_in_epoch(
     Ok(next_number)
 }
 
+/// A fresh review can reopen the exact last committed tree before requesting
+/// a correction. Record that unchanged starting round without planning another
+/// commit. A matching tree alone does not establish the previous commit.
+fn repeats_recorded_commit(
+    dir: &Path,
+    key: &str,
+    epoch: i64,
+    round: &jgt_core::commit_plan::RoundRefs,
+    base: &str,
+    snapshot: &str,
+) -> Result<bool> {
+    if epoch <= 1 || round.source_round != 1 || round.merge_parent.is_some() {
+        return Ok(false);
+    }
+    let prior = epoch_rounds(dir, key, epoch - 1)?;
+    let Some((number, last)) = prior.last_key_value() else {
+        return Ok(false);
+    };
+    if number.checked_add(1) != Some(round.number)
+        || last.end.as_deref() != Some(snapshot)
+        || commit_tree(dir, base)? != snapshot
+    {
+        return Ok(false);
+    }
+    let receipt = format!("{}commits/{number:06}", epoch_prefix(key, epoch - 1));
+    Ok(target(dir, &receipt)?.as_deref() == Some(base))
+}
+
 /// Begin or resume a source round. A second coder in the same unfinished round gets the same
 /// boundary; a reset after a committed plan starts a new epoch and a new commit number.
 pub(crate) fn begin_round(dir: &Path, key: &str, source_round: i64) -> Result<i64> {
@@ -425,7 +453,11 @@ pub(crate) fn save_verified_round(dir: &Path, key: &str, source_round: i64, allo
         create_ref(dir, &parent_ref, parent)?;
     }
     let snapshot = tree(dir)?;
-    if !allow_empty && merge.is_none() && round.start.as_deref() == Some(snapshot.as_str()) {
+    if !allow_empty
+        && merge.is_none()
+        && round.start.as_deref() == Some(snapshot.as_str())
+        && !repeats_recorded_commit(dir, key, epoch, round, &base, &snapshot)?
+    {
         bail!(
             "task cycle {source_round} has no changes from its start boundary; no separate commit can be planned"
         );
@@ -1000,6 +1032,42 @@ mod tests {
     fn commit(dir: &Path, message: &str) {
         sh(dir, &["add", "-A"]);
         sh(dir, &["commit", "-qm", message]);
+    }
+
+    #[test]
+    fn reopened_review_preserves_the_recorded_commit_without_an_empty_commit() {
+        let dir = repo("reopened-review");
+        let key = "JGT-30";
+        std::fs::write(dir.join("tracked"), "base").unwrap();
+        commit(&dir, "base");
+        begin_round(&dir, key, 1).unwrap();
+        assert!(save(&dir, key, 1).is_err());
+        std::fs::write(dir.join("tracked"), "reviewed").unwrap();
+        save(&dir, key, 1).unwrap();
+        commit(&dir, "reviewed");
+        let head = head_commit(&dir).unwrap();
+        let receipt = format!("{}commits/000001", epoch_prefix(key, 1));
+        assert_eq!(begin_round(&dir, key, 1).unwrap(), 2);
+        // Neither a missing receipt nor another commit with identical files suffices.
+        assert!(save(&dir, key, 1).is_err());
+        sh(&dir, &["commit", "-q", "--allow-empty", "-m", "other"]);
+        let other = head_commit(&dir).unwrap();
+        sh(&dir, &["checkout", "-q", "--detach", &head]);
+        sh(&dir, &["update-ref", &receipt, &other]);
+        assert!(save(&dir, key, 1).is_err());
+        sh(&dir, &["update-ref", &receipt, &head, &other]);
+        save(&dir, key, 1).unwrap();
+        assert!(commit_plan(&dir, key).unwrap().rounds.is_empty());
+        assert_eq!(head_commit(&dir).unwrap(), head);
+        assert_eq!(begin_round(&dir, key, 2).unwrap(), 3);
+        assert!(save(&dir, key, 2).is_err());
+        std::fs::write(dir.join("tracked"), "correction").unwrap();
+        save(&dir, key, 2).unwrap();
+        let plan = commit_plan(&dir, key).unwrap();
+        assert_eq!(plan.base_commit, head);
+        assert_eq!(plan.rounds.len(), 1);
+        assert_eq!(plan.rounds[0].source_round, 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn refresh_fixture(name: &str) -> (PathBuf, String, String) {
