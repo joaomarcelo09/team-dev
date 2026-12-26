@@ -277,8 +277,28 @@ fn boundary_matches_worktree(task: &Task, boundary: &ReviewBoundary) -> HubResul
             let last = rounds.values().last().ok_or_else(|| HubError::Conflict("reviewed snapshot is missing".into()))?;
             let tree = std::process::Command::new("git").arg("-C").arg(&path).args(["rev-parse", "HEAD^{tree}"]).output()
                 .map_err(|_| HubError::Conflict("cannot check review tree".into()))?;
-            if !tree.status.success() || last.source_round != task.snapshot_round()
-                || last.end.as_deref() != Some(String::from_utf8_lossy(&tree.stdout).trim()) {
+            let tree_id = String::from_utf8_lossy(&tree.stdout);
+            let current = last.source_round == task.snapshot_round()
+                && last.end.as_deref() == Some(tree_id.trim());
+            // A user can request a fix immediately after re-reviewing an unchanged
+            // commit. Recover only that latest completed review for the next reviewer.
+            // A completed correction review still requires its own matching HEAD.
+            let repeated = || {
+                if boundary.cycle <= 1 || boundary.round != 1 || task.snapshot_round() != 2
+                    || task.review_result.is_some() || task.pipeline_fix_rounds != 0
+                    || last.source_round != 2 || rounds.len() != 2 || base != *commit {
+                    return false;
+                }
+                let Some((_, first)) = rounds.first_key_value() else { return false; };
+                let id = Some(tree_id.trim());
+                first.start.as_deref() == id && first.end.as_deref() == id
+                    && last.start.as_deref() == id && last.merge_parent.is_none()
+                    && first.number.checked_add(1) == Some(last.number)
+                    && jgt_core::commit_plan::repeats_recorded_commit(
+                        &path, &task.key, epoch, first, &base, tree_id.trim(),
+                    ).unwrap_or(false)
+            };
+            if !tree.status.success() || (!current && !repeated()) {
                 return Err(HubError::Conflict("review commit does not match the reviewed snapshot".into()));
             }
         } else { return Err(HubError::Conflict("review commit must be the current HEAD of its task repository".into())); }

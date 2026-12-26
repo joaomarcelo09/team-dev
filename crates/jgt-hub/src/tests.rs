@@ -5394,6 +5394,50 @@ mod board {
     }
 
     #[test]
+    fn review_boundary_recovers_only_a_receipted_repeat_before_an_unreviewed_fix() {
+        use jgt_core::commit_plan::{commit_tree, epoch_prefix, tree};
+        let dir = temp_project("repeat-review");
+        let t = team_in(dir.to_str().unwrap());
+        let task = t.working("repeat review");
+        let head = boundary_fixture(&task, 1);
+        t.pass(&task, ReviewDecision::Approved, vec![]);
+        t.user_move(&task, Done);
+        t.user_move(&task, OnQueue);
+        t.user_move(&task, Working);
+        t.pass(&task, ReviewDecision::Approved, vec![]);
+        t.user_move(&task, Working);
+        t.user_move(&task, Review);
+        let path = dir.join(".team/worktrees").join(task.key.to_lowercase());
+        let save = |name: &str, value: &str| {
+            assert!(std::process::Command::new("git").current_dir(&path)
+                .args(["update-ref", name, value]).status().unwrap().success());
+        };
+        let old = commit_tree(&path, &head).unwrap();
+        let prefix = epoch_prefix(&task.key, 2);
+        save(&format!("{prefix}base"), &head);
+        for field in ["000002-000001/start", "000002-000001/end", "000003-000002/start"] {
+            save(&format!("{prefix}rounds/{field}"), &old);
+        }
+        std::fs::write(path.join("fix"), "pending").unwrap();
+        let changed = tree(&path).unwrap();
+        assert_ne!(old, changed);
+        save(&format!("{prefix}rounds/000003-000002/end"), &changed);
+        let boundary = jgt_core::ReviewBoundary {
+            task_id: task.id.clone(), cycle: 2, round: 1,
+            branch: t.hub.config().git.branch_name(&task.key, &task.title),
+            commit_id: head.clone(), repositories: Default::default(),
+        };
+        let record = || t.hub.record_review_boundary(&task.id, None, &t.coordinator(), &boundary);
+        assert!(record().is_err());
+        save(&format!("{}commits/000001", epoch_prefix(&task.key, 1)), &head);
+        record().unwrap();
+        assert!(t.mv(&task, Done).is_err());
+        t.review(&task, ReviewDecision::Approved, vec![]).unwrap();
+        assert!(record().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn review_boundary_migrates_legacy_tasks() {
         let dir = temp_project("boundary-legacy");
         let path = dir.join("hub.db");

@@ -210,34 +210,6 @@ fn begin_in_epoch(
     Ok(next_number)
 }
 
-/// A fresh review can reopen the exact last committed tree before requesting
-/// a correction. Record that unchanged starting round without planning another
-/// commit. A matching tree alone does not establish the previous commit.
-fn repeats_recorded_commit(
-    dir: &Path,
-    key: &str,
-    epoch: i64,
-    round: &jgt_core::commit_plan::RoundRefs,
-    base: &str,
-    snapshot: &str,
-) -> Result<bool> {
-    if epoch <= 1 || round.source_round != 1 || round.merge_parent.is_some() {
-        return Ok(false);
-    }
-    let prior = epoch_rounds(dir, key, epoch - 1)?;
-    let Some((number, last)) = prior.last_key_value() else {
-        return Ok(false);
-    };
-    if number.checked_add(1) != Some(round.number)
-        || last.end.as_deref() != Some(snapshot)
-        || commit_tree(dir, base)? != snapshot
-    {
-        return Ok(false);
-    }
-    let receipt = format!("{}commits/{number:06}", epoch_prefix(key, epoch - 1));
-    Ok(target(dir, &receipt)?.as_deref() == Some(base))
-}
-
 /// Begin or resume a source round. A second coder in the same unfinished round gets the same
 /// boundary; a reset after a committed plan starts a new epoch and a new commit number.
 pub(crate) fn begin_round(dir: &Path, key: &str, source_round: i64) -> Result<i64> {
@@ -456,7 +428,7 @@ pub(crate) fn save_verified_round(dir: &Path, key: &str, source_round: i64, allo
     if !allow_empty
         && merge.is_none()
         && round.start.as_deref() == Some(snapshot.as_str())
-        && !repeats_recorded_commit(dir, key, epoch, round, &base, &snapshot)?
+        && !jgt_core::commit_plan::repeats_recorded_commit(dir, key, epoch, round, &base, &snapshot)?
     {
         bail!(
             "task cycle {source_round} has no changes from its start boundary; no separate commit can be planned"

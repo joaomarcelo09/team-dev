@@ -333,6 +333,34 @@ pub fn epochs(dir: &Path, key: &str) -> Result<Vec<i64>> {
     Ok(values)
 }
 
+/// A fresh review can reopen the exact last committed tree before requesting
+/// a correction. Record that unchanged starting round without planning another
+/// commit. A matching tree alone does not establish the previous commit.
+pub fn repeats_recorded_commit(
+    dir: &Path,
+    key: &str,
+    epoch: i64,
+    round: &RoundRefs,
+    base: &str,
+    snapshot: &str,
+) -> Result<bool> {
+    if epoch <= 1 || round.source_round != 1 || round.merge_parent.is_some() {
+        return Ok(false);
+    }
+    let prior = epoch_rounds(dir, key, epoch - 1)?;
+    let Some((number, last)) = prior.last_key_value() else {
+        return Ok(false);
+    };
+    if number.checked_add(1) != Some(round.number)
+        || last.end.as_deref() != Some(snapshot)
+        || commit_tree(dir, base)? != snapshot
+    {
+        return Ok(false);
+    }
+    let receipt = format!("{}commits/{number:06}", epoch_prefix(key, epoch - 1));
+    Ok(target(dir, &receipt)?.as_deref() == Some(base))
+}
+
 pub fn epoch_rounds(dir: &Path, key: &str, epoch: i64) -> Result<BTreeMap<i64, RoundRefs>> {
     let root = format!("{}rounds/", epoch_prefix(key, epoch));
     let mut rounds = BTreeMap::new();
