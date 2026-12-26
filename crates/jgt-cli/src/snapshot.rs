@@ -45,6 +45,9 @@ pub struct SnapshotArgs {
     /// Fast-forward a first round to a full commit ID on the fetched default branch.
     #[arg(long, conflicts_with_all = ["round", "diff", "begin", "plan", "verify_commits", "base_commit"])]
     pub refresh_base: Option<String>,
+    /// As the local user, bind a reviewed staged merge to the full fetched default commit ID.
+    #[arg(long, conflicts_with_all = ["round", "diff", "begin", "plan", "verify_commits", "refresh_base", "fetch_base", "worktree"])]
+    pub recover_merge_parent: Option<String>,
     /// Fetch the task repository's origin default branch as its Git-coder and print the commit ID.
     #[arg(long, conflicts_with_all = ["round", "diff", "begin", "plan", "verify_commits", "refresh_base"])]
     pub fetch_base: bool,
@@ -801,6 +804,33 @@ async fn refresh_task_base(board: &Board, task: &Task, task_dir: &Path, repo: &P
     Ok(())
 }
 
+// When the local user reopens a conflict manually the move carries no parent.
+// Only add metadata to a single sealed round. Never change its reviewed tree.
+fn recover_merge_parent(dir: &Path, key: &str, branch: &str, parent: &str) -> Result<()> {
+    let _lock = crate::boundary_commit::RepoLock::take(dir)?;
+    let epoch = *epochs(dir, key)?.last().context("no saved epoch")?;
+    let head = epoch_base(dir, key, epoch)?;
+    let rounds = epoch_rounds(dir, key, epoch)?;
+    let round = rounds.values().next().context("no saved round")?;
+    ensure!(rounds.len() == 1 && round.source_round == 1
+        && head_commit(dir)? == head && git(dir, None, &["branch", "--show-current"])? == branch
+        && round.start.as_deref() == Some(commit_tree(dir, &head)?.as_str()),
+        "unexpected branch, head or review round");
+    let default = origin_default_branch(dir)?;
+    ensure!(branch != default && parent == git(dir, None, &["rev-parse", "refs/remotes/origin/HEAD^{commit}"])?
+        && parent == git(dir, None, &["rev-parse", "MERGE_HEAD^{commit}"])?,
+        "requested parent must be the fetched default tip and live merge parent");
+    let path = git(dir, None, &["rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"])?;
+    let base = git(dir, None, &["merge-base", &head, parent])?;
+    ensure!(std::fs::read_to_string(path)?.trim() == parent && base != parent && base != head,
+        "expected a single non-fast-forward merge");
+    let end = round.end.as_deref().context("review snapshot is missing")?;
+    ensure!(tree(dir)? == end && git(dir, None, &["write-tree"])? == end,
+        "worktree and staged resolution must match the saved review");
+    git(dir, None, &["diff", "--cached", "--check", &head, "--"])?;
+    create_ref(dir, &format!("{}merge-parent", round_prefix(key, epoch, round.number, 1)), parent)
+}
+
 pub async fn run(args: SnapshotArgs) -> Result<()> {
     let board = Board::new(args.workspace.clone()).await?;
     let task: Option<Task> = board.client.get(&board.path(&args.task, "")).await.ok();
@@ -817,6 +847,24 @@ pub async fn run(args: SnapshotArgs) -> Result<()> {
         .unwrap_or_else(|| task_worktree(Path::new(&board.workspace), task.as_ref(), &key));
     if !dir.is_dir() {
         bail!("{} does not exist; pass --worktree", dir.display());
+    }
+    if let Some(parent) = &args.recover_merge_parent {
+        ensure!(matches!(board.actor, ActorRequest::User) && !jgt_core::sandbox_token::is_present(),
+            "merge recovery requires the local user");
+        let task = task.as_ref().context("merge recovery requires a Board task")?;
+        ensure!(task.workspace == board.workspace && !task.archived && task.status == TaskStatus::Review
+            && task.current_worker.is_none() && task.waiting.is_none() && task.pr_url.is_some()
+            && task.snapshot_round() == 1 && task.review_result.as_ref().is_some_and(|review|
+                review.round == 1 && review.decision == jgt_core::ReviewDecision::Approved),
+            "expected an idle approved first review of a task with a PR");
+        let workspace = Path::new(&board.workspace);
+        let repo = review_repository(workspace, &dir, &dir)?;
+        let name = dir.file_name().and_then(|n| n.to_str()).context("missing worktree name")?;
+        let branch = jgt_core::task_branch::resolve(workspace, workspace, &repo, name, &task.id, None)
+            .map_err(anyhow::Error::msg)?;
+        recover_merge_parent(&repo, &key, &branch, parent)?;
+        println!("Verified the saved resolution for {key} with merge parent {parent}.");
+        return Ok(());
     }
     if args.fetch_base || args.refresh_base.is_some() {
         let task = task.as_ref().context("a Board task is required to fetch or refresh its base")?;
@@ -1004,6 +1052,41 @@ mod tests {
     fn commit(dir: &Path, message: &str) {
         sh(dir, &["add", "-A"]);
         sh(dir, &["commit", "-qm", message]);
+    }
+
+    #[test]
+    fn reviewed_merge_recovery_checks_both_parents_and_the_saved_tree() {
+        let dir = repo("recover-merge");
+        std::fs::write(dir.join("base"), "common").unwrap();
+        let key = "JGT-12";
+        commit(&dir, "base");
+        sh(&dir, &["checkout", "-qb", "main"]);
+        std::fs::write(dir.join("upstream"), "default").unwrap();
+        commit(&dir, "default");
+        let parent = head_commit(&dir).unwrap();
+        sh(&dir, &["update-ref", "refs/remotes/origin/main", &parent]);
+        sh(&dir, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+        sh(&dir, &["checkout", "-q", "task"]);
+        std::fs::write(dir.join("local"), "task").unwrap();
+        commit(&dir, "task");
+        let head = head_commit(&dir).unwrap();
+        begin_round(&dir, key, 1).unwrap();
+        sh(&dir, &["merge", "--no-commit", "main"]);
+        save(&dir, key, 1).unwrap();
+        let recover = || recover_merge_parent(&dir, key, "task", &parent);
+        assert!(recover_merge_parent(&dir, key, "task", &head).is_err());
+        assert!(recover_merge_parent(&dir, key, "wrong", &parent).is_err());
+        std::fs::write(dir.join("local"), "unexpected").unwrap();
+        assert!(recover().is_err());
+        sh(&dir, &["add", "local"]);
+        assert!(recover().is_err());
+        sh(&dir, &["restore", "--staged", "--worktree", "local"]);
+        assert!(commit_plan(&dir, key).unwrap().rounds[0].merge_parent.is_none());
+        recover().unwrap();
+        recover().unwrap();
+        assert_eq!(commit_plan(&dir, key).unwrap().rounds[0].merge_parent, Some(parent));
+        assert_eq!(head_commit(&dir).unwrap(), head);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
