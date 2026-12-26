@@ -312,6 +312,31 @@ fn thread_started_id(event: &Value) -> Option<&str> {
     event.get("thread_id")?.as_str()
 }
 
+fn completed_reply(event: &Value) -> Option<&str> {
+    if event.get("type")?.as_str()? != "item.completed" {
+        return None;
+    }
+    let item = event.get("item")?;
+    if !matches!(item.get("type")?.as_str()?, "agent_message" | "assistant_message") {
+        return None;
+    }
+    item.get("text")?.as_str().filter(|text| !text.trim().is_empty())
+}
+
+// Codex emits reconnect notices as errors. Only a fresh reply followed by
+// completion in this same turn confirms that the stream recovered.
+fn replied_before_turn_end(events: &[Value]) -> bool {
+    let mut replied = false;
+    for event in events {
+        match event.get("type").and_then(Value::as_str) {
+            Some("turn.completed") => return replied,
+            Some("turn.failed" | "turn.started" | "thread.started") => return false,
+            _ => replied |= completed_reply(event).is_some(),
+        }
+    }
+    false
+}
+
 impl HarnessAdapter for Codex {
     fn harness(&self) -> Harness {
         Harness::Codex
@@ -397,28 +422,30 @@ impl HarnessAdapter for Codex {
         Err("Codex workers are not resumed; start a fresh worker".into())
     }
 
-    /// The last agent message, the tokens of the turn, and the first error, if any.
+    /// The last agent message, the tokens of the turn, and any unrecovered error.
     fn parse_result(&self, stdout: &str, stderr: &str, ok: bool) -> Outcome {
         let events: Vec<Value> = stdout.lines().filter_map(|l| serde_json::from_str(l.trim()).ok()).collect();
         if events.is_empty() {
             let text = if stdout.trim().is_empty() { stderr.trim() } else { stdout.trim() };
             return Outcome { ok: false, text: text.to_string(), ..Outcome::default() };
         }
-        let kind = |e: &Value| e.get("type").and_then(Value::as_str).unwrap_or("").to_string();
-        let text = events
-            .iter()
-            .filter(|e| kind(e) == "item.completed")
-            .filter_map(|e| e.get("item"))
-            .filter(|i| matches!(i.get("type").and_then(Value::as_str), Some("agent_message" | "assistant_message")))
-            .filter_map(|i| i.get("text").and_then(Value::as_str))
-            .rfind(|t| !t.trim().is_empty())
-            .map(str::to_owned);
+        fn kind(event: &Value) -> &str {
+            event.get("type").and_then(Value::as_str).unwrap_or("")
+        }
+        let text = events.iter().rev().find_map(completed_reply).map(str::to_owned);
         // `turn.failed` carries the reason; a bare `error` event may come before it.
-        let error = events
-            .iter()
-            .find(|e| kind(e) == "turn.failed")
-            .and_then(|e| e.pointer("/error/message").and_then(Value::as_str))
-            .or_else(|| events.iter().find(|e| kind(e) == "error").and_then(|e| e.get("message").and_then(Value::as_str)))
+        let failed = events.iter().find(|e| kind(e) == "turn.failed");
+        let error = failed.and_then(|e| e.pointer("/error/message").and_then(Value::as_str))
+            .or_else(|| events.iter().enumerate().find_map(|(i, event)| {
+                if kind(event) != "error" {
+                    return None;
+                }
+                let message = event.get("message").and_then(Value::as_str).unwrap_or("Codex reported an error");
+                let recovered = ok && failed.is_none() && message.starts_with("Reconnecting... ")
+                    && replied_before_turn_end(&events[i + 1..]);
+                (!recovered).then_some(message)
+            }))
+            .or_else(|| failed.map(|_| "Codex turn failed"))
             .map(str::to_owned);
         let usage: Vec<&Value> = events.iter().filter(|e| kind(e) == "turn.completed").filter_map(|e| e.get("usage")).collect();
         let sum = |k: &str| {
@@ -711,6 +738,50 @@ mod tests {
         let o = Codex.parse_result(out, "", true);
         assert_eq!((o.ok, o.text.as_str(), o.tokens_in, o.tokens_out), (true, "ok", Some(29979), Some(57)));
         assert_eq!(o.conversation.as_deref(), Some("01a238b7-a58d-7942-ab6a-a24ad471d9e2"));
+    }
+
+    #[test]
+    fn reconnect_before_a_completed_reply_preserves_the_result() {
+        let out = r#"{"type":"thread.started","thread_id":"thread-retry"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"type":"agent_message","text":"Checking the model"}}
+{"type":"error","message":"Reconnecting... 1/5 (Selected model is at capacity. Please try a different model.)"}
+{"type":"error","message":"Reconnecting... 2/5"}
+{"type":"item.completed","item":{"type":"assistant_message","text":"Model verified"}}
+{"type":"turn.completed","usage":{"input_tokens":126,"output_tokens":35}}"#;
+        let result = Codex.parse_result(out, "", true);
+        assert_eq!((result.ok, result.text.as_str()), (true, "Model verified"));
+        assert_eq!(result.conversation.as_deref(), Some("thread-retry"));
+        assert_eq!((result.tokens_in, result.tokens_out), (Some(126), Some(35)));
+        assert!(!Codex.parse_result(out, "", false).ok);
+    }
+
+    #[test]
+    fn reconnect_requires_a_new_reply_and_completion_in_the_same_turn() {
+        let retry = r#"{"type":"error","message":"Reconnecting... 1/5"}"#;
+        let reply = r#"{"type":"item.completed","item":{"type":"agent_message","text":"Done"}}"#;
+        let completed = r#"{"type":"turn.completed"}"#;
+        let started = r#"{"type":"turn.started"}"#;
+        let blank = r#"{"type":"item.completed","item":{"type":"agent_message","text":" "}}"#;
+        let other = r#"{"type":"error","message":"Service unavailable"}"#;
+        let failed = r#"{"type":"turn.failed","error":{"message":"Retries exhausted"}}"#;
+        for stream in [
+            vec![retry, reply],
+            vec![reply, retry, completed],
+            vec![retry, blank, completed],
+            vec![reply, completed, retry],
+            vec![retry, started, reply, completed],
+            vec![retry, completed, reply, completed],
+            vec![retry, reply, completed, r#"{"type":"turn.failed"}"#],
+            vec![retry, reply, completed, r#"{"type":"error"}"#],
+            vec![other, reply, completed],
+            vec![retry, reply, other, completed],
+            vec![retry, reply, completed, failed],
+        ] {
+            assert!(!Codex.parse_result(&stream.join("\n"), "", true).ok, "{stream:?}");
+        }
+        let result = Codex.parse_result(&[retry, failed].join("\n"), "", true);
+        assert_eq!((result.ok, result.text.as_str()), (false, "Retries exhausted"));
     }
 
     #[test]
