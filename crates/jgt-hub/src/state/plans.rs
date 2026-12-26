@@ -58,6 +58,15 @@ fn run_events(workspace: &str, dir: &Path) -> HubResult<Vec<Value>> {
         .collect())
 }
 
+// A closed execution is necessary but not sufficient: the exact worker must
+// also have a registered, explicitly exited session.
+fn exited_workers(db: &rusqlite::Connection, task_id: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id = ?1 AND e.kind = 'worker_started'          AND NOT EXISTS (SELECT 1 FROM task_events f WHERE f.task_id = e.task_id AND f.kind = 'worker_finished'          AND f.id > e.id AND json_extract(f.meta, '$.worker') = json_extract(e.meta, '$.worker'))          AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.external_id = json_extract(e.meta, '$.worker')          AND s.status = 'disconnected' AND s.ended_reason = 'process exited'))",
+        params![task_id], |row| row.get(0),
+    )
+}
+
 fn finished(events: &[Value]) -> bool {
     events.iter().any(|event| event["event"] == "run_finished")
 }
@@ -315,7 +324,18 @@ impl Hub {
                         let cancelled = task.status == TaskStatus::Backlog && board.events(&task.id)?
                             .iter().rev().find(|event| event.kind == jgt_core::TaskEventKind::Moved)
                             .is_some_and(|event| event.meta["cancelled"] == true);
-                        if task.current_worker.is_some()
+                        // A finished run can retain a start event for an interrupted worker even
+                        // after a replacement delivered the task. Accept that historical record
+                        // only when the task is Done, its run is closed, and the exact worker's
+                        // registered session has exited. Never infer completion from idle alone.
+                        let retired_worker = if let (Some(_worker), Some(task_run)) =
+                            (&task.current_worker, &task.run_id)
+                        {
+                            task.status == TaskStatus::Done
+                                && finished(&run_events(&workspace, &run_path(task_run)?)?)
+                                && exited_workers(board.c, &task.id)?
+                        } else { false };
+                        if (task.current_worker.is_some() && !retired_worker)
                             || !(awaiting || cancelled || matches!(task.status, TaskStatus::Done | TaskStatus::Blocked))
                         {
                             return Err(HubError::Conflict(format!("{} still needs a disposition before the plan can finish", task.key)));
@@ -335,5 +355,26 @@ impl Hub {
             };
             Ok(ExecutionPlan { tasks: plan_tasks(board, &workspace, &run)?, run, summary })
         })
+    }
+}
+
+#[cfg(test)]
+mod retired_worker_tests {
+    use super::exited_workers;
+    #[test]
+    fn every_unfinished_worker_must_have_exited() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE sessions (external_id TEXT, status TEXT, ended_reason TEXT); CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id TEXT, kind TEXT, meta TEXT);").unwrap();
+        db.execute("INSERT INTO task_events VALUES (1, 't', 'worker_started', '{\"worker\":\"a\"}')", []).unwrap();
+        assert!(!exited_workers(&db, "t").unwrap());
+        db.execute("INSERT INTO sessions VALUES ('a', 'disconnected', 'process exited')", []).unwrap();
+        assert!(exited_workers(&db, "t").unwrap());
+        db.execute("INSERT INTO task_events VALUES (2, 't', 'worker_started', '{\"worker\":\"b\"}')", []).unwrap();
+        db.execute("INSERT INTO sessions VALUES ('b', 'idle', NULL)", []).unwrap();
+        assert!(!exited_workers(&db, "t").unwrap());
+        db.execute("UPDATE sessions SET status = 'disconnected', ended_reason = 'network lost' WHERE external_id = 'b'", []).unwrap();
+        assert!(!exited_workers(&db, "t").unwrap());
+        db.execute("UPDATE sessions SET ended_reason = 'process exited' WHERE external_id = 'b'", []).unwrap();
+        assert!(exited_workers(&db, "t").unwrap());
     }
 }
