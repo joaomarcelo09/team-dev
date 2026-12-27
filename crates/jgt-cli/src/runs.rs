@@ -50,6 +50,9 @@ pub enum RunCommand {
     PlanActivate {
         #[arg(long)]
         run: String,
+        /// JSON mapping every listed card to its implementation.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
         #[arg(required = true, num_args = 1..)]
         tasks: Vec<String>,
     },
@@ -334,7 +337,11 @@ fn create_run(project: &Path, title: &str, request: &str, coordinator: &str, pla
     let dir = root.join(&id);
     std::fs::create_dir_all(dir.join(RESULTS))?;
     std::fs::write(dir.join("request.md"), format!("# {}\n\n{}\n", title.trim(), request.trim()))?;
-    append(&dir, json!({"event": "run_started", "title": title.trim(), "coordinator": coordinator, "planning": planning}))?;
+    let mut started = json!({"event": "run_started", "title": title.trim(), "coordinator": coordinator, "planning": planning});
+    if planning {
+        started["implementation_manifest"] = json!(1);
+    }
+    append(&dir, started)?;
     load(&dir).context("writing the run record")
 }
 
@@ -591,7 +598,14 @@ pub async fn command(cmd: RunCommand) -> Result<()> {
                 );
             }
         }
-        RunCommand::PlanActivate { run, tasks } => execution_plan(ExecutionPlanAction::Activate { run, tasks }).await?,
+        RunCommand::PlanActivate { run, tasks, manifest } => {
+            let action = if let Some(path) = manifest {
+                let manifest = serde_json::from_slice(&std::fs::read(&path).context("reading group manifest")?)
+                    .context("invalid group manifest")?;
+                ExecutionPlanAction::ActivateGrouped { run, tasks, manifest }
+            } else { ExecutionPlanAction::Activate { run, tasks } };
+            execution_plan(action).await?;
+        }
         RunCommand::PlanAddFollowUp { run, task } => execution_plan(ExecutionPlanAction::AddFollowUp { run, task }).await?,
         RunCommand::PlanShow { run } => execution_plan(ExecutionPlanAction::Show { run }).await?,
         RunCommand::PlanFinish { run, report_file } => {
@@ -615,7 +629,8 @@ async fn execution_plan(action: ExecutionPlanAction) -> Result<()> {
     println!("Plan {}", plan.run);
     for task in plan.tasks {
         let run = task.run_id.as_deref().unwrap_or("—");
-        println!("{}  {}  {}  {run}", task.key, task.status.label(), task.title);
+        let pr = task.pr_url.as_deref().unwrap_or("");
+        println!("{}  {}  {}  {run}  {pr}", task.card_label(), task.status.label(), task.title);
     }
     if let Some(summary) = plan.summary {
         if write_report {

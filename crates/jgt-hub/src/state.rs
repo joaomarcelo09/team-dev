@@ -25,6 +25,7 @@ use tokio::sync::{broadcast, watch};
 pub(crate) mod board;
 pub(crate) mod merge_verification;
 mod existing_head;
+mod groups;
 mod plans;
 
 use merge_verification::{CliMergeVerifier, HostRepositoryResolver, MergeVerifier};
@@ -1665,6 +1666,15 @@ impl Hub {
             }
             let actor = jgt_core::Actor::Coordinator { session: parent.id.clone() };
             self.db.board(|b| self.require_plan_task(b, &task, &actor))?;
+            if task.group_member() || task.integration() {
+                let name = task.worktree.as_deref().ok_or_else(|| HubError::Conflict("missing shared worktree".into()))?;
+                if req.worktree.as_deref() != Some(name) || cwd != project.join(".team/worktrees").join(name) {
+                    return Err(HubError::Conflict("worker must use the shared implementation worktree".into()));
+                }
+                if !matches!(task.status, jgt_core::TaskStatus::Working | jgt_core::TaskStatus::Review | jgt_core::TaskStatus::ToMerge) {
+                    return Err(HubError::Conflict("group card is not active".into()));
+                }
+            }
             if scoped_plan && task.run_id.as_deref() != Some(run.as_str()) {
                 return Err(HubError::Conflict("worker must participate in the run linked to its card".into()));
             }

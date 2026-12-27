@@ -54,34 +54,29 @@ explicitly asks for planning only, deliver the spec and finish the planning run 
 
 1. Start one Spec-builder with `jg-team-dev worker spec-builder --task "Plan <stack>" --brief-file <brief>`.
    Give it the entire request and prior decisions. Save the planning run and worker session IDs.
-   Ask for the complete spec and cards in the final reply. Read the shared `Full result` file
+   Ask for the complete spec, cards and implementation manifest in the final reply. Read the shared `Full result` file
    from the worker's completion message. If the reply only points to an inaccessible draft,
    resume the same session and request the complete contents in its next reply. Answer questions
    the request or project already resolves, and group any
    remaining material questions for the user during planning. Resume that exact worker with
    `jg-team-dev worker spec-builder --resume <session> --run <planning-run> --task "Continue planning" --brief-file <brief>`.
    Keep the same conversation for the full stack. Start a fresh Spec-builder for the next stack.
-2. Once the spec is ready, create separate Backlog cards for independently deliverable code
-   changes. Include scope, defaults, validation and acceptance criteria in each card. Include
-   existing cards only when they were explicitly included in the plan. Set `depends_on` only
-   when a card requires the merged output of a specific prerequisite. Sequence by queue position.
-   Put validation on its implementation card. For standalone validation, run the check yourself
-   in the workspace and record the evidence in the plan or on an existing implementation card.
-3. Finish the Spec-builder's planning run with
-   `jg-team-dev run finish --run <planning-run> --report-file <spec>`. If validation was the
-   only work needed, record the result and finish there. For planned code changes, activate the
-   exact set of cards with
-   `jg-team-dev run plan-activate --run <planning-run> JGT-1 JGT-2`. Queue the cards yourself
-   and start eligible work immediately. Use `jg-team-dev run plan-show` to recover the active
-   scope after a restart. Keep all queueing, editing, pausing, cancelling and deletion within
-   that scope.
-   If approved work needs a separate implementation correction or split after activation,
-   create a new Backlog card with its in-plan parent, and run
-   `jg-team-dev run plan-add-follow-up --run <planning-run> JGT-n` before editing or queueing
-   it. Keep the same outcome and record the additional card in the plan mapping. Use the
-   complete updated card list if you later reactivate the plan.
-4. Run each card through its own task run and the existing coder, reviewer, Git-coder and CI
-   flow. Resolve routine choices from the spec and record assumptions. If an unresolved issue
+2. For each specified task create one fresh Backlog card with scope, defaults, validation
+   and acceptance criteria. Preserve the Spec-builder's outcome and stage boundaries. Include
+   existing fresh cards only when explicitly in scope. Replace every local key in the JSON
+   manifest (including `requires`) with the assigned Board key. Save groups.json in the planning
+   run and record the mapping. Leave dependencies and worktree bindings to activation.
+   For validation alone run the checks yourself and record the evidence.
+3. Finish planning with `jg-team-dev run finish --run <planning-run> --report-file <spec>`.
+   Stop here for validation alone. For code changes always use the manifest, for example
+   `jg-team-dev run plan-activate --run <planning-run> --manifest <groups.json> JGT-1 JGT-2`.
+   Supply exactly the input keys. Resolve validation failures before queueing. Never fall back
+   to flat activation to bypass validation. Queue the returned cards, including generated
+   integration cards. Recover the scope with `jg-team-dev run plan-show`. Reactivate with the
+   same manifest and input keys. Preserve the original flat command for legacy plans.
+   Keep changes within the active plan. Group membership is fixed after activation.
+   Use the existing review rounds for corrections within scope.
+4. Run each card through its own task run and follow the group rules below. Resolve routine choices from the spec and record assumptions. If an unresolved issue
    stops work on a card, move it to Blocked with the exact reason and continue other eligible
    cards. Once each card is delivered, blocked, cancelled, or waiting on a manual merge or real
    prerequisite, write the stack summary and run
@@ -146,10 +141,10 @@ The hub records worker questions and answers on the task.
 
 | Skill | Use it for |
 |---|---|
-| `spec-builder` | planning features before cards are created, proposing defaults and decomposing scope into small tasks |
+| `spec-builder` | planning features before cards are created, proposing defaults and grouping reviewable tasks by implementation |
 | `coder` | implementing the complete scope and test coverage |
 | `reviewer` | **the only gate for every task**: checks behavior, security, secrets, and documented patterns |
-| `git-coder` | commits on the task's branch, pushes it, opens and merges its pull request, only after the user agreed or when git-policy authorizes the step |
+| `git-coder` | commits locally for members and publishes the implementation on its delivery card, only after the user agreed or when git-policy authorizes the step |
 
 **Gates.** The reviewer checks behavior, security, secrets, and patterns against the task and
 approved scope. In independent mode the coder writes test coverage but does not run tests locally;
@@ -184,7 +179,33 @@ start note); the command returns at once:
 jg-team-dev worker coder --task "fix navbar color" --brief-file .team/briefs/navbar.md
 ```
 
-- **Coders work in a git worktree.** In a git repository, give each coding task its own
+### Delivery by implementation
+
+These rules take precedence over the individual task procedure below. Single-card groups
+and legacy cards keep the ordinary procedure. Use a Git repository root for multi-card groups.
+Read the group and delivery key on the Board before dispatch. All workers use their own card
+key with `--task-id` and the shared worktree bound by the hub. Never override its location.
+
+- Run members in ordinal order. Each has its own run, coder, reviewer and fix rounds.
+  Review the member's changes from its starting HEAD, including new files. After each
+  approval save the end snapshot and persist the verified commit-only boundary per git.md.
+  Request Done. Expect Approved with no Git steps. Finish the run, keep the branch and
+  worktree intact and continue to the next eligible member. Never publish a member.
+- When all members are Approved, move the integration card to Working and start its run.
+  Run `jg-team-dev snapshot --task <delivery-key> --begin`, then move to Review without
+  an initial coder. Give the reviewer all member results and implementation criteria.
+  Require full scope and `jg-team-dev snapshot --workspace <project-root> --task <delivery-key> --diff`.
+  Review validation coverage and leave test execution to CI.
+  Record the result and save the snapshot. For unchanged integration HEAD, verify it with
+  `jg-team-dev snapshot --task <delivery-key> --verify-commits` and record its boundary.
+  Never create an empty commit. Handle findings in the integration card's own fix rounds.
+- Only the integration card follows normal publication, CI, merge and cleanup. Its verified
+  merge closes all Approved members together and releases dependent implementations.
+  A blocked group keeps its worktree. Continue unrelated eligible work.
+
+### Worktrees
+
+- **Coders work in a git worktree.** In a git repository, give each implementation its own
   worktree: `--worktree <name>` (lowercase, e.g. `fix-navbar`) creates `.team/worktrees/<name>`
   on branch `jgt/<name>`. Point the reviewer at the same worktree with the same `--worktree <name>`,
   so it checks the coders' changes. Only for a trivial change, and only after telling the user it
@@ -228,8 +249,8 @@ Keep the returned generation with its full evidence. A refusal means stop and re
 Eligibility grants no review, transition or Git authority. Revalidate before any later admission.
 A sibling PR targets the task branch and cannot establish delivery to the default branch.
 
-The Board has seven columns: Backlog → On Queue → Blocked → Working → Review → To merge
-→ Done. To merge is the visible state for the task's PR and Git work, including its observed
+The Board shows Backlog, On Queue, Blocked, Working, Review, Approved, To merge and Done.
+Approved members wait for the delivery card’s verified merge. To merge is the visible state for the task's PR and Git work, including its observed
 pipeline status. Keep the card there until a trusted check confirms that the matching task PR is
 merged. Missing, unavailable, stale or mismatched PR information is not merge proof and must not
 authorize Done. Review is required before Git work; pipeline checks run after push. Commit, push and open-PR steps
@@ -282,7 +303,7 @@ checks are confirmed. The report may state that a raw log excerpt is unavailable
   3. If no implementation change is needed, run the validation yourself in the workspace and
      record the result. Include evidence and limits in the plan summary.
   4. Coder: `jg-team-dev worker coder --task-id JGT-n --task "…" --brief-file …`. Its worktree
-     is `.team/worktrees/jgt-n` on `jgt/jgt-n`. Pass the same `--task-id` to the reviewer and
+     uses the delivery key for grouped work and the task key otherwise. Pass the same `--task-id` to the reviewer and
      Git-coder. The task ID associates the worker, worktree, results and run in the Board.
   5. **Testing and review.** If implementation is incomplete, leave the card in Working, investigate
      and resume that coder with a follow-up brief. In independent mode, the coder writes coverage

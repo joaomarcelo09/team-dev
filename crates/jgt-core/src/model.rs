@@ -399,6 +399,7 @@ string_enum! {
         Working => "working",
         Testing => "testing",
         Review => "review",
+        Approved => "approved",
         ToCommit => "to_commit",
         ToPush => "to_push",
         ToOpenPr => "to_open_pr",
@@ -417,6 +418,7 @@ impl TaskStatus {
             TaskStatus::Working => "Working",
             TaskStatus::Testing => "Testing",
             TaskStatus::Review => "Review",
+            TaskStatus::Approved => "Approved",
             TaskStatus::ToCommit => "To commit",
             TaskStatus::ToPush => "To push",
             TaskStatus::ToOpenPr => "To open PR",
@@ -660,6 +662,8 @@ pub struct RepositoryPrMetadata {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Task {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<crate::groups::Membership>,
     pub id: String,
     /// The Coordinator's folder (its `cwd`, without a trailing slash).
     pub workspace: String,
@@ -745,6 +749,33 @@ pub struct Task {
 }
 
 impl Task {
+    pub fn branch_owner(&self) -> &str {
+        self.group.as_ref().map_or(&self.id, |g| &g.delivery_id)
+    }
+
+    pub fn group_member(&self) -> bool {
+        self.group.as_ref().is_some_and(|g| g.member())
+    }
+
+    pub fn integration(&self) -> bool {
+        self.group.as_ref().is_some_and(|g| g.integration())
+    }
+
+    pub fn card_label(&self) -> String {
+        match &self.group {
+            Some(g) if g.integration() => format!("{} · {} integration", self.key, g.implementation),
+            Some(g) if g.member() => format!("{} · {} {}/{} → {}", self.key, g.implementation, g.ordinal, g.size, g.delivery_key),
+            _ => self.key.clone(),
+        }
+    }
+
+    pub fn configured_branch(&self, git: &crate::config::Git) -> String {
+        match &self.group {
+            Some(g) if g.size > 1 => git.branch_name(&g.delivery_key, &g.outcome),
+            _ => git.branch_name(&self.key, &self.title),
+        }
+    }
+
     /// The verification cycle the task is in, `(round, limit)`: `review_rounds` counts fix rounds,
     /// so the current cycle is one more (the round the next or latest review gets). After the
     /// second verification it reads 2/2. The card, `task list` and `task show` all show this.
@@ -801,6 +832,7 @@ impl Task {
             worktree: None,
             depends_on: Vec::new(),
             blocked_by: Vec::new(),
+            group: None,
             dependency_paused: false,
             parent_id: None,
             created_at: 0,
@@ -1020,7 +1052,9 @@ mod tests {
         assert_eq!(TaskStatus::Done.next(), None);
         assert_eq!(TaskStatus::Review.prev(), Some(TaskStatus::Testing));
         assert!(TaskStatus::Testing.in_progress() && !TaskStatus::OnQueue.in_progress());
-        assert_eq!(TaskStatus::Review.next(), Some(TaskStatus::ToCommit));
+        assert_eq!(TaskStatus::Review.next(), Some(TaskStatus::Approved));
+        assert_eq!(TaskStatus::Approved.next(), Some(TaskStatus::ToCommit));
+        assert!(!TaskStatus::Approved.in_progress());
         assert_eq!(TaskStatus::ToCommit.next(), Some(TaskStatus::ToPush));
         assert_eq!(TaskStatus::ToPush.next(), Some(TaskStatus::ToOpenPr));
         assert_eq!(TaskStatus::ToOpenPr.next(), Some(TaskStatus::ToMerge));
@@ -1050,7 +1084,7 @@ mod tests {
         assert!(TaskStatus::ToOpenPr.is_past_review());
         assert!(TaskStatus::Done.is_past_review());
         assert!(!TaskStatus::Review.is_past_review());
-        assert_eq!(TaskStatus::ALL.len(), 11);
+        assert_eq!(TaskStatus::ALL.len(), 12);
     }
 
     #[test]

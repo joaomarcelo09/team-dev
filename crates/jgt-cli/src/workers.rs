@@ -394,6 +394,12 @@ async fn prepare_worker_start(
             "move the coder's Board card to Working first");
     }
     if let Some(task) = &task {
+        if task.group_member() || task.integration() {
+            anyhow::ensure!(args.cwd.is_none() && !args.main_worktree && task.worktree.is_some(),
+                "use --task-id with the shared implementation worktree");
+            anyhow::ensure!(matches!(task.status, jgt_core::TaskStatus::Working | jgt_core::TaskStatus::Review | jgt_core::TaskStatus::ToMerge),
+                "group card is not active");
+        }
         anyhow::ensure!(task.blocked_by.is_empty(), "{} is blocked by {}", task.key, task.blocked_by.join(", "));
         anyhow::ensure!(!task.dependency_paused, "{} must reacquire a WIP slot before continuing", task.key);
         if args.skill == "reviewer" {
@@ -444,7 +450,7 @@ async fn prepare_worker_start(
             Some(task) => {
                 if task.worktree.as_deref().is_some_and(|bound| bound != name) { bail!("worktree does not match the task"); }
                 let config: Config = client.get("/v1/config").await.context("reading Git settings")?;
-                worktree::ensure_task(&cwd, name, task, &config.git.branch_name(&task.key, &task.title))?
+                worktree::ensure_task(&cwd, name, task, &task.configured_branch(&config.git))?
             }
             None => worktree::ensure(&cwd, name)?,
         },

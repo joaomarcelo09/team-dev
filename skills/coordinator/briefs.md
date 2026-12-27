@@ -17,6 +17,6 @@
   - Add the line "Do not re-read: <the PRD, the full plan>; they are summarized above."
   - Be concise, but never omit requirements or context to meet a line limit.
   - End implementation and review briefs with "Report once when done, short: no progress messages."
-    For a Spec-builder, ask for a final reply containing the full spec and card breakdown or
+    For a Spec-builder, ask for a final reply containing the full spec, card breakdown and implementation JSON manifest or
     the material questions. JG Team keeps the completion notification short and saves the full
     reply in the planning run. A temporary file path cannot carry a planning result across worker runs.

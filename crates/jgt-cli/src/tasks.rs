@@ -510,7 +510,7 @@ pub async fn command(args: TaskArgs) -> Result<()> {
                 }
                 println!(
                     "{:<8} {:<9} {:<7} {:<6} {:<8}  {}",
-                    t.key,
+                    t.card_label(),
                     t.status.as_str(),
                     t.priority.as_str(),
                     round,
@@ -700,7 +700,14 @@ fn print_task(t: &Task) {
 pub(crate) fn show(t: &Task) -> String {
     use std::fmt::Write;
     let mut out = String::new();
-    let _ = writeln!(out, "{} · {}", t.key, t.title);
+    let _ = writeln!(out, "{} · {}", t.card_label(), t.title);
+    if let Some(group) = &t.group {
+        let _ = writeln!(out, "outcome    {}", group.outcome);
+        if !group.stage.is_empty() {
+            let _ = writeln!(out, "stage      {}", group.stage);
+        }
+        let _ = writeln!(out, "delivery   {} ({})", group.delivery_key, group.implementation);
+    }
     let _ = writeln!(out, "status     {}", t.status.label());
     let _ = writeln!(out, "priority   {}", t.priority);
     let _ = writeln!(out, "pr_url     {}", t.pr_url.as_deref().unwrap_or("(not recorded)"));

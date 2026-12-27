@@ -2,13 +2,16 @@
 
 ## Git and pull requests
 
-Each task gets its own branch, and its work reaches the default branch only through a pull
+Each implementation gets one branch. For a member, stop after the verified local review
+boundary, request Done and confirm Approved. Preserve the worktree. Only the delivery card
+may push, open a PR, run the merge flow or clean up. For an unchanged first integration
+snapshot record the verified existing HEAD without a commit. The implementation reaches the default branch only through a pull
 request: commit on the task branch → push that branch → open a pull request → merge the pull
 request. **The team never writes directly to the default branch** or merges a task branch into it
 locally; no setting changes that. After the PR merge, leave the local default branch unchanged.
 
-The Board has seven columns: Backlog, On Queue, Blocked, Working, Review, To merge and Done. After review,
-the Review-to-To-merge move returns the authorized commit, push and open-PR steps. To merge
+The Board has eight columns including Approved between Review and To merge. After review,
+the Review-to-To-merge move returns the authorized Git steps for delivery. To merge
 holds the task's Git work and PR until the hub verifies the merge.
 
 For a card, the Coordinator may set `task_update` display fields: `pr_url` records the
@@ -19,7 +22,8 @@ not proof of merge. Done requires a trusted check that the matching task PR is m
 unavailable, stale or mismatched PR information cannot authorize Done.
 
 Run `jg-team-dev git-policy` before dispatching Git work. Use the `git_steps` and `branch`
-returned by the gated Review-to-To-merge move for commit, push and open PR. Announce the steps
+returned by the gated Review-to-To-merge move. A verified integration boundary already
+has its commits, so expect push and open PR. Announce the steps
 and use the bound task worktree. Merge requires the current `auto-merge-PR` policy to be ON or
 the user's explicit approval. The reviewed head and required pipeline checks still apply.
 

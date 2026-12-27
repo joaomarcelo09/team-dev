@@ -388,7 +388,7 @@ fn move_to_options(status: TaskStatus, team_type: TeamType) -> Vec<Column> {
     TaskStatus::ALL
         .iter()
         .copied()
-        .filter(|other| *other != status && !is_hidden_column(team_type, *other))
+        .filter(|other| *other != status && *other != TaskStatus::Approved && !is_hidden_column(team_type, *other))
         .map(Column)
         .collect()
 }
@@ -400,7 +400,7 @@ fn adjacent_visible_status(
 ) -> Option<TaskStatus> {
     let mut next = if right { status.next() } else { status.prev() };
     while let Some(candidate) = next {
-        if !is_hidden_column(team_type, candidate) {
+        if candidate != TaskStatus::Approved && !is_hidden_column(team_type, candidate) {
             return Some(candidate);
         }
         next = if right {
@@ -672,7 +672,7 @@ fn card<'a>(
     let mut info = column![
         row![
             handle,
-            muted(task.key.as_str()).size(style::fs(11)).font(bold()),
+            muted(task.card_label()).size(style::fs(11)).font(bold()),
             space::horizontal(),
             tip(
                 dot(style::priority_color(theme, task.priority), 8.0),
@@ -899,7 +899,7 @@ pub fn task_modal<'a>(app: &'a App, task: &'a Task, theme: &Theme) -> Element<'a
 fn task_body<'a>(app: &'a App, task: &'a Task, theme: &Theme) -> iced::widget::Column<'a, Msg> {
     let p = theme.extended_palette();
     let mut header = row![
-        text(task.key.as_str()).size(style::fs(13)).font(bold()),
+        text(task.card_label()).size(style::fs(13)).font(bold()),
         muted(format!("· {}", task.status.label())).size(style::fs(12)),
         space::horizontal(),
     ]
@@ -1364,6 +1364,7 @@ mod tests {
             worktree: None,
             depends_on: Vec::new(),
             blocked_by: Vec::new(),
+            group: None,
             dependency_paused: false,
             parent_id: None,
             created_at: number,
@@ -1582,11 +1583,10 @@ mod tests {
     #[test]
     fn move_to_lists_the_other_columns() {
         for status in TaskStatus::ALL.iter().copied() {
-            assert_eq!(move_to_options(status, TeamType::Default).len(), TaskStatus::ALL.len() - 1);
             let expected: Vec<Column> = TaskStatus::ALL
                 .iter()
                 .copied()
-                .filter(|s| *s != status)
+                .filter(|s| *s != status && *s != TaskStatus::Approved)
                 .map(Column)
                 .collect();
             assert_eq!(move_to_options(status, TeamType::Default), expected);
@@ -1599,7 +1599,7 @@ mod tests {
         assert_eq!(visible_columns(TeamType::Default), TaskStatus::ALL.to_vec());
         assert_eq!(
             visible_columns(TeamType::Independent),
-            [Backlog, OnQueue, Blocked, Working, Review, ToMerge, Done]
+            [Backlog, OnQueue, Blocked, Working, Review, Approved, ToMerge, Done]
         );
 
         let board = Board::new(vec![
@@ -1632,7 +1632,7 @@ mod tests {
         assert_eq!(choices, [Backlog, OnQueue, Blocked, Working, ToMerge, Done]);
         assert_eq!(
             move_to_options(Review, TeamType::Default),
-            TaskStatus::ALL.iter().copied().filter(|status| *status != Review).map(Column).collect::<Vec<_>>()
+            TaskStatus::ALL.iter().copied().filter(|status| !matches!(status, Review | Approved)).map(Column).collect::<Vec<_>>()
         );
         assert_eq!(
             adjacent_visible_status(Review, true, TeamType::Independent),

@@ -2768,6 +2768,121 @@ mod board {
     }
 
     #[test]
+    fn grouped_plan_delivers_two_approved_cards_with_one_verified_pr() {
+        let folder = temp_project("grouped-delivery");
+        assert!(std::process::Command::new("git").current_dir(&folder)
+            .args(["init", "-q", "-b", "main"]).status().unwrap().success());
+        let t = team_in(folder.to_str().unwrap());
+        let api = t.create(t.coordinator(), "API", None).unwrap();
+        let ui = t.create(t.coordinator(), "UI", None).unwrap();
+        let next = t.create(t.coordinator(), "Dependent feature", None).unwrap();
+        jgt_core::registry::enable_independent_only(t.hub.data_dir()).unwrap();
+        let dir = folder.join(".team/runs/grouped");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("events.jsonl"), "{\"event\":\"run_started\",\"planning\":true,\"implementation_manifest\":1}\n{\"event\":\"run_finished\"}\n").unwrap();
+        assert!(t.hub.execution_plan(ExecutionPlanRequest {
+            actor: t.coordinator(), workspace: t.ws.clone(),
+            action: ExecutionPlanAction::Activate {
+                run: "grouped".into(), tasks: vec![api.key.clone(), ui.key.clone()],
+            },
+        }).is_err());
+        let activate = |keys: Vec<String>| t.hub.execution_plan(ExecutionPlanRequest {
+            actor: t.coordinator(), workspace: t.ws.clone(),
+            action: ExecutionPlanAction::ActivateGrouped {
+                run:"grouped".into(), tasks: keys,
+                manifest: serde_json::from_value(serde_json::json!({"implementations":[
+                    {"id":"feature","type":"feature","outcome":"Deliver feature","acceptance":["works"],"validation":["check"],
+                     "tasks":[{"key":ui.key,"kind":"frontend","requires":[api.key]}, {"key":api.key,"kind":"backend"}]},
+                    {"id":"other","type":"fix","outcome":"Next","acceptance":["works"],"validation":["check"],
+                     "depends_on":["feature"],"tasks":[{"key":next.key,"kind":"code"}]}
+                ]})).unwrap()
+            },
+        });
+        assert!(activate(vec![api.key.clone(),ui.key.clone()]).is_err());
+        assert!(t.get(&api).group.is_none(), "partial activation must roll back");
+        let keys = vec![api.key.clone(),ui.key.clone(),next.key.clone()];
+        let plan = activate(keys.clone()).unwrap();
+        let owner = plan.tasks.iter().find(|x| x.integration()).unwrap();
+        assert_eq!(plan.tasks.iter().map(|x| &x.id).collect::<Vec<_>>(),
+            [&api.id, &ui.id, &owner.id, &next.id]);
+        assert_eq!(activate(keys).unwrap().tasks.len(), 4);
+        for card in &plan.tasks { t.mv(card, OnQueue).unwrap(); }
+        assert!(t.mv(&ui, Working).is_err());
+        assert!(t.mv(owner, Working).is_err());
+        assert!(t.mv(&api, ToMerge).is_err());
+        assert!(t.hub.delete_task(&ui.id, None, &t.coordinator()).is_err());
+        let mut change = PatchTaskRequest::new(t.coordinator());
+        change.depends_on = Some(vec![]);
+        assert!(t.hub.patch_task(&ui.id, None, &change).is_err());
+        let branch = owner.configured_branch(&t.hub.config().git);
+        let path = bound_worktree(owner, &branch);
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&path).args(args).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        for card in [&api, &ui, owner] {
+            let working = t.mv(card, Working).unwrap();
+            assert_eq!(working.branch_owner(), owner.id);
+            assert_eq!(working.configured_branch(&t.hub.config().git), branch);
+            let base = git(&["rev-parse","HEAD"]);
+            let start = git(&["rev-parse","HEAD^{tree}"]);
+            if !working.integration() {
+                std::fs::write(path.join(&card.key), &card.title).unwrap();
+                git(&["add", &card.key]);
+                git(&["-c","user.name=Test","-c","user.email=test@example.test","commit","-qm",&card.title]);
+            }
+            let end = git(&["rev-parse","HEAD^{tree}"]);
+            let prefix = jgt_core::commit_plan::epoch_prefix(&card.key, 1);
+            for (suffix, value) in [("base",base), ("rounds/000001-000001/start",start), ("rounds/000001-000001/end",end)] {
+                git(&["update-ref", &format!("{prefix}{suffix}"), &value]);
+            }
+            t.mv(card, Review).unwrap();
+            t.review_with_scope(card, ReviewDecision::Approved, vec![], Some(jgt_core::ReviewScope {
+                kind: jgt_core::ReviewScopeKind::Full, reviewed:"complete diff".into(), limitations:String::new()
+            })).unwrap();
+            assert!(t.mv(card, Done).is_err(), "missing boundary");
+            let boundary = jgt_core::ReviewBoundary {
+                task_id:card.id.clone(),cycle:1,round:1,branch:branch.clone(),
+                commit_id:git(&["rev-parse","HEAD"]),repositories:Default::default(),
+            };
+            t.hub.record_review_boundary(&card.id, None, &t.coordinator(), &boundary).unwrap();
+            std::fs::write(path.join("extra"), "unreviewed").unwrap();
+            assert!(t.mv(card, Done).is_err());
+            std::fs::remove_file(path.join("extra")).unwrap();
+            let result = t.mv_full(card, Done).unwrap();
+            if working.integration() {
+                assert_eq!(result.task.status, ToMerge);
+                assert!(result.git_steps.iter().any(|s| s == "open_pr"));
+                assert!(!result.git_steps.iter().any(|s| s == "commit"));
+            } else {
+                assert_eq!(result.task.status, TaskStatus::Approved);
+                assert!(result.git_steps.is_empty());
+            }
+            assert!(t.mv(&next, Working).is_err());
+        }
+        let mut patch = PatchTaskRequest::new(t.coordinator());
+        patch.pr_url = Some(Some("https://example.test/org/project/pull/42".into()));
+        assert!(t.hub.patch_task(&api.id, None, &patch).is_err());
+        let published = t.hub.patch_task(&owner.id, None, &patch).unwrap();
+        let expected = expected_merge_identity(&t, &published);
+        let verifier = std::sync::Arc::new(FakeMergeVerifier::new(&t.ws, Ok(Some(expected.repository.clone())),
+            Ok(Some(PullRequestVerification { verified_for: expected.clone(), pull_request: observed_merge(&expected) }))));
+        t.hub.set_merge_verifier_for_test(verifier.clone());
+        assert!(t.mv(owner, Done).is_err());
+        assert_eq!(t.get(&api).status, TaskStatus::Approved);
+        *verifier.tree.lock().unwrap() = Some(ReviewedTree::new(&git(&["rev-parse","HEAD^{tree}"])).unwrap());
+        t.mv(owner, Done).unwrap();
+        for card in [&api, &ui, owner] {
+            let done = t.get(card);
+            assert_eq!(done.status, Done);
+            assert_eq!(done.pr_url, published.pr_url);
+        }
+        t.mv(&next, Working).unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn execution_plan_controls_its_cards_and_releases_blocked_runs() {
         let folder = temp_project("execution-plan");
         let t = team_in(folder.to_str().unwrap());

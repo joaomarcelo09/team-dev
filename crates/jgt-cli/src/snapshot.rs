@@ -484,6 +484,13 @@ pub(crate) fn diff(dir: &Path, key: &str, stat: bool) -> Result<String> {
     git(dir, None, &args)
 }
 
+fn integration_diff(dir: &Path, first_key: &str, stat: bool) -> Result<String> {
+    let epoch = *jgt_core::commit_plan::epochs(dir, first_key)?
+        .first().context("missing group base")?;
+    let base = jgt_core::commit_plan::epoch_base(dir, first_key, epoch)?;
+    commit_diff(dir, &base, stat)
+}
+
 fn commit_diff(dir: &Path, base: &str, stat: bool) -> Result<String> {
     let format = git(dir, None, &["rev-parse", "--show-object-format"])?;
     let length = match format.as_str() {
@@ -789,7 +796,7 @@ async fn refresh_task_base(board: &Board, task: &Task, task_dir: &Path, repo: &P
     } else {
         workspace.join(repo.file_name().context("repository folder name")?)
     };
-    let branch = jgt_core::task_branch::resolve(workspace, &source, &repo, name, &task.id, None)
+    let branch = jgt_core::task_branch::resolve(workspace, &source, &repo, name, task.branch_owner(), None)
         .map_err(anyhow::Error::msg)?;
     let task_dir = task_dir.canonicalize()?;
     let sessions: SessionsResponse = board.client.get("/v1/sessions").await?;
@@ -861,7 +868,7 @@ pub async fn run(args: SnapshotArgs) -> Result<()> {
         let workspace = Path::new(&board.workspace);
         let repo = review_repository(workspace, &dir, &dir)?;
         let name = dir.file_name().and_then(|n| n.to_str()).context("missing worktree name")?;
-        let branch = jgt_core::task_branch::resolve(workspace, workspace, &repo, name, &task.id, None)
+        let branch = jgt_core::task_branch::resolve(workspace, workspace, &repo, name, task.branch_owner(), None)
             .map_err(anyhow::Error::msg)?;
         recover_merge_parent(&repo, &key, &branch, parent)?;
         println!("Verified the saved resolution for {key} with merge parent {parent}.");
@@ -899,7 +906,7 @@ pub async fn run(args: SnapshotArgs) -> Result<()> {
         let source = if crate::worktree::repo_root(workspace).is_some() { workspace.to_path_buf() } else { workspace.join(repo.file_name().context("repository name")?) };
         let name = task_dir.file_name().context("task worktree name")?.to_string_lossy();
         let legacy = format!("jgt/{name}");
-        let branch = jgt_core::task_branch::resolve(workspace, &source, &repo, &name, &task.id, Some(&legacy)).map_err(anyhow::Error::msg)?;
+        let branch = jgt_core::task_branch::resolve(workspace, &source, &repo, &name, task.branch_owner(), Some(&legacy)).map_err(anyhow::Error::msg)?;
         if branch != boundary.branch {
             bail!("review boundary does not match the task worktree branch");
         }
@@ -937,7 +944,7 @@ pub async fn run(args: SnapshotArgs) -> Result<()> {
         println!("Saved {name} with merge parent {parent}.");
         return Ok(());
     }
-    let allow_empty = multi || working_move.as_ref().is_some_and(|event| {
+    let allow_empty = multi || task.as_ref().is_some_and(|t| t.integration() && t.snapshot_round() == 1) || working_move.as_ref().is_some_and(|event| {
         event.meta["commit_blocker"].is_string()
             && task.as_ref().is_some_and(|task| {
                 event.meta["snapshot_round"] == task.snapshot_round()
@@ -967,7 +974,11 @@ fn run_repo(
     allow_empty: bool,
 ) -> Result<()> {
     if args.diff {
-        let text = diff(&dir, &key, args.stat)?;
+        let text = if let Some(group) = task.and_then(|t| t.group.as_ref()).filter(|g| g.integration()) {
+            integration_diff(dir, &group.first_key, args.stat)?
+        } else {
+            diff(dir, key, args.stat)?
+        };
         println!(
             "{}",
             if text.is_empty() {
@@ -1298,6 +1309,26 @@ mod tests {
         sh(&dir, &["merge", "--ff-only", &new]);
         assert_eq!(epoch_base(&dir, "JGT-7", 1).unwrap(), old);
         assert_eq!(refresh_base(&dir, "JGT-7", "task", &new, false).unwrap(), (2, new));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn integration_review_includes_all_members_and_reuses_the_last_commit() {
+        let dir = repo("integration");
+        std::fs::write(dir.join("base"), "unrelated").unwrap();
+        commit(&dir, "base");
+        for (key, file) in [("JGT-1", "api"), ("JGT-2", "ui")] {
+            begin_round(&dir, key, 1).unwrap();
+            std::fs::write(dir.join(file), file).unwrap();
+            save(&dir, key, 1).unwrap();
+            commit(&dir, file);
+            jgt_core::commit_plan::verify_committed_plan(&dir, key).unwrap();
+        }
+        begin_round(&dir, "JGT-3", 1).unwrap();
+        let diff = integration_diff(&dir, "JGT-1", false).unwrap();
+        assert!(diff.contains("+api") && diff.contains("+ui") && !diff.contains("unrelated"));
+        save_round(&dir, "JGT-3", 1, true).unwrap();
+        jgt_core::commit_plan::verify_committed_plan(&dir, "JGT-3").unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

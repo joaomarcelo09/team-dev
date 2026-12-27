@@ -25,7 +25,10 @@ fn active_run(board: &Board<'_>, workspace: &str) -> rusqlite::Result<Option<Str
 
 fn plan_tasks(board: &Board<'_>, workspace: &str, run: &str) -> rusqlite::Result<Vec<Task>> {
     let mut stmt = board.c.prepare(
-        "SELECT task_id FROM execution_plan_tasks WHERE workspace = ?1 AND run = ?2 ORDER BY task_id",
+        "SELECT p.task_id FROM execution_plan_tasks p
+         LEFT JOIN implementation_members m ON m.task_id = p.task_id
+         LEFT JOIN implementation_groups g ON g.delivery_id = m.delivery_id
+         WHERE p.workspace = ?1 AND p.run = ?2 ORDER BY g.rowid, m.ordinal, p.task_id",
     )?;
     let ids = stmt
         .query_map(params![workspace, run], |row| row.get::<_, String>(0))?
@@ -205,7 +208,11 @@ impl Hub {
                 "the Coordinator manages execution plans".into(),
             ));
         }
-        self.db.board(|board| {
+        let groups = match &req.action {
+            ExecutionPlanAction::ActivateGrouped { manifest, .. } => Some(manifest.ordered().map_err(HubError::BadRequest)?),
+            _ => None,
+        };
+        let plan = self.db.board(|board| {
             let current = active_run(board, &workspace)?;
             let (run, summary) = match req.action {
                 ExecutionPlanAction::Show { run } => {
@@ -216,7 +223,8 @@ impl Hub {
                     ).optional()?.ok_or(HubError::NotFound("execution plan"))?;
                     (run, summary)
                 }
-                ExecutionPlanAction::Activate { run, tasks } => {
+                ExecutionPlanAction::Activate { run, tasks } |
+                ExecutionPlanAction::ActivateGrouped { run, tasks, .. } => {
                     if current.as_ref().is_some_and(|active| active != &run) {
                         return Err(HubError::Conflict("finish the current execution plan before starting another".into()));
                     }
@@ -228,15 +236,24 @@ impl Hub {
                     {
                         return Err(HubError::Conflict("finish the Spec-builder's planning run first".into()));
                     }
+                    // Older planning runs predate manifests and can be resumed unchanged.
+                    if groups.is_none() && tasks.len() > 1 && events.iter().any(|event|
+                        event["event"] == "run_started" && event["implementation_manifest"] == 1)
+                    {
+                        return Err(HubError::BadRequest("multi-card plans require --manifest groups.json".into()));
+                    }
                     let previous = plan_tasks(board, &workspace, &run)?;
                     let registered = board.c.query_row(
                         "SELECT EXISTS(SELECT 1 FROM execution_plans WHERE workspace = ?1 AND run = ?2)",
                         params![workspace, run], |row| row.get::<_, bool>(0),
                     )?;
-                    let ids = tasks.iter().map(|key| {
+                    let mut ids = tasks.iter().map(|key| {
                         let number = parse_task_key(key)
                             .ok_or_else(|| HubError::BadRequest(format!("invalid task key {key}")))?;
                         let task = board.task_by_key(&workspace, number)?.ok_or(HubError::NotFound("plan task"))?;
+                        if !registered && task.group.is_some() {
+                            return Err(HubError::Conflict("card already belongs to another implementation".into()));
+                        }
                         if !registered && (task.archived || task.current_worker.is_some()) {
                             return Err(HubError::Conflict(format!("{} is archived or already has a worker", task.key)));
                         }
@@ -245,7 +262,11 @@ impl Hub {
                     if ids.is_empty() {
                         return Err(HubError::BadRequest("an execution plan needs at least one implementation card".into()));
                     }
-                    if registered && !previous.iter().map(|task| &task.id).eq(ids.iter())
+                    if let Some(groups) = &groups {
+                        if ids.len() != tasks.len() { return Err(HubError::BadRequest("duplicate plan card".into())); }
+                        super::groups::activate(board, &workspace, groups, &mut ids, registered)?;
+                    }
+                    if registered && previous.iter().map(|task| task.id.clone()).collect::<std::collections::BTreeSet<_>>() != ids
                     {
                         return Err(HubError::Conflict("the plan's approved card list is already recorded".into()));
                     }
@@ -273,6 +294,9 @@ impl Hub {
                     let members = plan_tasks(board, &workspace, &run)?;
                     if members.iter().any(|member| member.id == follow_up.id) {
                         return Ok(ExecutionPlan { run, tasks: members, summary: None });
+                    }
+                    if members.iter().any(|task| task.group.is_some()) {
+                        return Err(HubError::Conflict("group membership is fixed. Use a fix round or plan a separate implementation".into()));
                     }
                     let parent = members.iter()
                         .find(|member| Some(member.id.as_str()) == follow_up.parent_id.as_deref())
@@ -319,7 +343,7 @@ impl Hub {
                         return Err(HubError::BadRequest("the plan needs a summary".into()));
                     }
                     for task in plan_tasks(board, &workspace, &run)? {
-                        let awaiting = task.status == TaskStatus::ToMerge && task.pr_url.is_some()
+                        let awaiting = task.status == TaskStatus::Approved || task.status == TaskStatus::ToMerge && task.pr_url.is_some()
                             || task.status == TaskStatus::OnQueue && !task.blocked_by.is_empty();
                         let cancelled = task.status == TaskStatus::Backlog && board.events(&task.id)?
                             .iter().rev().find(|event| event.kind == jgt_core::TaskEventKind::Moved)
@@ -354,7 +378,14 @@ impl Hub {
                 }
             };
             Ok(ExecutionPlan { tasks: plan_tasks(board, &workspace, &run)?, run, summary })
-        })
+        })?;
+        if groups.is_some() {
+            self.bump();
+            for task in &plan.tasks {
+                self.emit(jgt_core::Event::Task { task: task.clone() });
+            }
+        }
+        Ok(plan)
     }
 }
 

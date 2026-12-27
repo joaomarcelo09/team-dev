@@ -14,17 +14,12 @@ When the spec is ready, the Coordinator closes the planning run, creates separat
 cards and executes the agreed stack. Ask for planning only to stop at the spec. The Spec-builder
 keeps the same conversation across the stack with no app-imposed context reset.
 
-The Coordinator owns Board updates for the active plan, including queueing, pausing, cancelling
-and deleting its cards. Each card has its own run. A genuine prerequisite waits for the required
-merge, while unrelated tasks proceed in queue order. When a blocker remains, the Coordinator
-moves that card to Blocked with a reason. The hub closes the card's run and releases its WIP
-slot. The Coordinator records standalone checks in the plan or an existing card.
-
-The Coordinator writes the brief into the task, then coder, reviewer and git-coder take each task in
-turn, each in its own chat. Only the git-coder commits, pushes, opens the pull request and merges it.
-Every task gets its own branch and worktree. The reviewer checks the full diff against the spec.
-After review, the git-coder commits, pushes and opens the PR automatically. Enable **Auto-merge PR**
-to let the git-coder merge once the required checks pass.
+The Spec-builder groups tasks by outcome and rollout stage. Each implementation gets one
+branch, worktree and PR. Each member card keeps its own run, review and fix rounds. The
+Git-coder commits approved changes locally so the next member can start. The integration
+review covers the combined diff before publication. Enable **Auto-merge PR** to let the
+Git-coder merge once the required checks pass. A blocked card releases its WIP slot so
+unrelated implementations can proceed.
 The app, its hub and its data run on your machine; the agents use Claude Code, OpenCode, Antigravity or Codex.
 
 ```
@@ -100,7 +95,7 @@ directories are not copied automatically.
   (`jg-team-dev worker coder --worktree <name>`; the reviewer points at the same worktree). In a
   git repository (or a folder of repos) a coder without a worktree is refused unless the Coordinator passes `--main-worktree`
   after warning you. `.team/` is kept out of `git status` through the repository's local exclude
-  file. The git-coder commits each task on its own branch, pushes it, opens a pull request and
+  file. The git-coder commits each implementation on its branch, pushes it, opens a pull request and
   merges it (using `gh pr merge <n> --merge` without `--delete-branch`, deleting the remote branch
   with `git push origin --delete`, removing the worktree, and deleting the local branch with
   `git branch -d`), following `jg-team-dev git-policy`. Commit, push and PR creation follow the
@@ -138,8 +133,8 @@ directories are not copied automatically.
   Coordinator takes over the folder and the old chat is archived, read-only.
 
 - **Kanban Board**: each workspace (a Coordinator's folder) has a Board of tasks in the hub
-  database, `JGT-1`, `JGT-2`, … per workspace (keys are never reused). It has seven columns:
-  Backlog, On Queue, Blocked, Working, Review, To merge, and Done. To merge holds the task PR and Git
+  database, `JGT-1`, `JGT-2`, … per workspace (keys are never reused). It has eight columns.
+  These are Backlog, On Queue, Blocked, Working, Review, Approved, To merge and Done. To merge holds the task PR and Git
   work, including its latest observed
   pipeline status. Its card shows the PR URL and pipeline status (`Unknown`, `Pending`, `Passed` or
   `Failed`). The Coordinator sets `task_update` display fields with `pr_url`, `clear_pr_url=true`
@@ -216,6 +211,57 @@ directories are not copied automatically.
 - **IDE tab**: built-in read-only viewer in the desktop app sidebar (and from the task modal) for
   inspecting workspace files and git worktree changes across `main` and active tasks, featuring
   syntax highlighting, diff toggles, and safety guards (see [IDE tab](#ide-tab) below).
+
+## Planning one PR for several tasks
+
+For example, an export API and its button ship together. A separate bug fix can merge
+independently. The Coordinator creates three fresh Backlog cards, substitutes their Board keys
+in the Spec-builder manifest and saves it as `groups.json` in the planning run.
+
+```json
+{
+  "implementations": [
+    {
+      "id": "export",
+      "type": "feature",
+      "outcome": "Export filtered invoices",
+      "acceptance": ["Only matching invoices appear in the CSV"],
+      "validation": ["Run the filtered export integration test"],
+      "tasks": [
+        {"key": "JGT-1", "kind": "backend"},
+        {"key": "JGT-2", "kind": "frontend", "requires": ["JGT-1"]}
+      ]
+    },
+    {
+      "id": "pagination",
+      "type": "fix",
+      "outcome": "Preserve the current page after refreshing",
+      "acceptance": ["Refreshing page two keeps page two selected"],
+      "validation": ["Run the pagination regression test"],
+      "tasks": [{"key": "JGT-3", "kind": "frontend"}]
+    }
+  ]
+}
+```
+
+After finishing the planning run, the Coordinator activates the manifest from the repository root.
+
+```sh
+jg-team-dev run plan-activate --run "$run" --manifest ".team/runs/$run/groups.json" JGT-1 JGT-2 JGT-3
+jg-team-dev run plan-show
+```
+
+The hub validates complete, unique membership and acyclic dependencies before creating any
+integration card. It orders tasks by `requires`, using manifest order for ties. Members run
+serially on the delivery branch. A verified local commit and review move each member to
+Approved. The generated integration card owns the combined review, PR and CI. The hub moves
+all members to Done together after verifying the merge. A singleton such as JGT-3 delivers itself.
+
+Use `depends_on` on an implementation for required merges and `stage` for separately deployed
+phases. Group assignments are fixed after activation. To resume, use the original manifest and
+input keys. New multi-card plans require a manifest. Older plans retain their original workflow.
+Multi-card implementations require a single Git repository root. The Spec-builder chooses
+semantic boundaries and the hub enforces the declared structure.
 
 ## Configuration
 

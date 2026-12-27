@@ -832,7 +832,7 @@ pub async fn run(args: Args) -> Result<()> {
     };
     let legacy = format!("jgt/{name}");
     let branch =
-        jgt_core::task_branch::resolve(workspace, &source, &dir, &name, &task.id, Some(&legacy))
+        jgt_core::task_branch::resolve(workspace, &source, &dir, &name, task.branch_owner(), Some(&legacy))
             .map_err(anyhow::Error::msg)?;
     ensure!(
         !matches!(branch.as_str(), "main" | "master"),

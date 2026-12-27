@@ -111,7 +111,7 @@ pub struct TextArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TaskListArgs {
-    /// Only this column: backlog, on_queue, blocked, working, testing, review, to_commit, to_push, to_open_pr, to_merge or done.
+    /// Only this column: backlog, on_queue, blocked, working, testing, review, approved, to_commit, to_push, to_open_pr, to_merge or done.
     #[serde(default)]
     pub status: Option<String>,
     /// Include Done tasks (left out by default).
@@ -241,7 +241,7 @@ pub struct TaskUpdateArgs {
 pub struct TaskMoveArgs {
     /// The task key (JGT-12).
     pub key: String,
-    /// The column: backlog, on_queue, blocked, working, testing, review, to_commit, to_push, to_open_pr, to_merge or done.
+    /// The column: backlog, on_queue, blocked, working, testing, review, approved, to_commit, to_push, to_open_pr, to_merge or done.
     pub to: String,
     /// Why, for the activity log. Use "review-only: <evidence or reopening reason>" for a verified task with no Git work.
     #[serde(default)]
@@ -376,7 +376,7 @@ fn render_tasks(tasks: &[Task]) -> String {
     tasks
         .iter()
         .map(|t| {
-            let mut line = format!("- {} [{}] {}", t.key, t.status.label(), t.title);
+            let mut line = format!("- {} [{}] {}", t.card_label(), t.status.label(), t.title);
             if t.priority != TaskPriority::Normal {
                 line.push_str(&format!(" ({})", t.priority));
             }
@@ -775,7 +775,7 @@ impl JgtMcp {
 
     #[tool(
         description = "List this folder's Board in column order (Done left out unless include_done). \
-        Filter with status: backlog, on_queue, blocked, working, testing, review, to_commit, to_push, to_open_pr, to_merge or done."
+        Filter with status: backlog, on_queue, blocked, working, testing, review, approved, to_commit, to_push, to_open_pr, to_merge or done."
     )]
     async fn task_list(
         &self,
@@ -965,7 +965,7 @@ impl JgtMcp {
 
     #[tool(
         description = "Coordinator only. Move a card in the active plan: backlog, on_queue, blocked, working, \
-        testing, review, to_commit, to_push, to_open_pr, to_merge or done. Use a specific reason when moving \
+        testing, review, approved, to_commit, to_push, to_open_pr, to_merge or done. Use a specific reason when moving \
         to Blocked. The card's run closes and its WIP slot is released. Give reason 'cancel: <reason>' to \
         cancel and return an open card to Backlog. The answer lists the authorized Git steps \
         (commit, push, open_pr, merge_pr) and the task's branch. \

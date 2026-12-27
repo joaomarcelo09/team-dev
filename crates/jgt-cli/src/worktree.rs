@@ -123,7 +123,7 @@ pub fn ensure_task(dir: &Path, name: &str, task: &jgt_core::Task, configured: &s
     for repo in repos {
         let path = if repo == workspace { base.clone() } else { base.join(repo.file_name().context("repository folder name")?) };
         let existed = path.join(".git").exists();
-        let stored = jgt_core::task_branch::stored(&workspace, &repo, name, &task.id).map_err(anyhow::Error::msg)?;
+        let stored = jgt_core::task_branch::stored(&workspace, &repo, name, task.branch_owner()).map_err(anyhow::Error::msg)?;
         let branch = stored.as_deref().unwrap_or(configured);
         if !existed {
             let base_commit = fetched_task_base(&repo);
@@ -136,7 +136,7 @@ pub fn ensure_task(dir: &Path, name: &str, task: &jgt_core::Task, configured: &s
         }
         let legacy = format!("{BRANCH_PREFIX}{name}");
         let adopt = if existed { Some(legacy.as_str()) } else { Some(branch) };
-        jgt_core::task_branch::resolve(&workspace, &repo, &path, name, &task.id, adopt).map_err(anyhow::Error::msg)?;
+        jgt_core::task_branch::resolve(&workspace, &repo, &path, name, task.branch_owner(), adopt).map_err(anyhow::Error::msg)?;
     }
     Ok(base)
 }

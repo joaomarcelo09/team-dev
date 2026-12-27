@@ -9,6 +9,7 @@ pub mod coder_resume;
 pub mod config;
 pub mod confined;
 pub mod git_credentials;
+pub mod groups;
 pub mod harness;
 pub mod insights;
 pub mod launch;

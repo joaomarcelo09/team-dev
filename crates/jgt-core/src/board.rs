@@ -28,7 +28,7 @@ pub fn to_markdown(tasks: &[Task]) -> String {
             out.push_str("_No tasks._\n");
         }
         for t in column {
-            out.push_str(&format!("- [{}] {}", t.key, t.title.trim()));
+            out.push_str(&format!("- [{}] {}", t.card_label(), t.title.trim()));
             let mut notes = Vec::new();
             if t.priority != TaskPriority::Normal {
                 notes.push(t.priority.to_string());

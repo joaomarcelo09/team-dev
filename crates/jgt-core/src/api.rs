@@ -531,6 +531,7 @@ pub struct ExecutionPlanRequest {
 pub enum ExecutionPlanAction {
     Show { run: Option<String> },
     Activate { run: String, tasks: Vec<String> },
+    ActivateGrouped { run: String, tasks: Vec<String>, manifest: crate::groups::Manifest },
     AddFollowUp { run: String, task: String },
     Finish { run: String, summary: String },
 }

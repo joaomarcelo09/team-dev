@@ -36,7 +36,7 @@ fn prior_review(board: &Board, task: &Task, policy: &Git) -> HubResult<PriorInte
     }
     if binding.workspace != task.workspace
         || binding.task_id != task.id || binding.task_key != task.key || binding.task_title != task.title
-        || binding.policy != *policy || binding.branch != policy.branch_name(&task.key, &task.title)
+        || binding.policy != *policy || binding.branch != task.configured_branch(policy)
         || binding.binding_id.is_empty()
     {
         return Err(refused());

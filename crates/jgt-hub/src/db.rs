@@ -14,7 +14,7 @@ use jgt_core::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{path::Path, sync::Mutex};
 
-pub(crate) const SCHEMA_VERSION: i64 = 37;
+pub(crate) const SCHEMA_VERSION: i64 = 38;
 pub(crate) const LEGACY_COORDINATOR_HANDOFF: &str = "handed off to workspace scheduler";
 
 const PIPELINE_ROUNDS_SCHEMA: &str = r#"
@@ -64,6 +64,19 @@ CREATE TABLE IF NOT EXISTS task_completed_reviews (
     PRIMARY KEY (task_id, round)
 );
 "#;
+
+const GROUPS_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS implementation_groups (
+    delivery_id TEXT PRIMARY KEY REFERENCES tasks(id),
+    spec TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS implementation_members (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id),
+    delivery_id TEXT NOT NULL REFERENCES implementation_groups(delivery_id),
+    ordinal INTEGER NOT NULL,
+    info TEXT NOT NULL,
+    UNIQUE(delivery_id, ordinal)
+);";
 
 const EXECUTION_PLANS_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS execution_plans (
@@ -307,6 +320,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (35, conversations::PENDING_QUESTION_TRIGGER),
     (36, launches::WORKER_ORIGIN_SCHEMA),
     (37, EXECUTION_PLANS_SCHEMA),
+    (38, GROUPS_SCHEMA),
 ];
 
 /// Columns selected for a `Session`, including the computed counters.
@@ -348,7 +362,10 @@ const TASK_COLUMNS: &str = r#"
     (SELECT json_group_array('JGT-' || p.number ORDER BY p.number)
         FROM task_dependencies d JOIN tasks p ON p.id = d.prerequisite_id WHERE d.task_id = t.id),
     (SELECT json_group_array('JGT-' || p.number ORDER BY p.number)
-        FROM task_dependencies d JOIN tasks p ON p.id = d.prerequisite_id WHERE d.task_id = t.id AND p.status != 'done'),
+        FROM task_dependencies d JOIN tasks p ON p.id = d.prerequisite_id WHERE d.task_id = t.id AND p.status != 'done'
+        AND NOT (p.status='approved' AND EXISTS (
+            SELECT 1 FROM implementation_members a JOIN implementation_members b USING(delivery_id)
+            WHERE a.task_id=t.id AND b.task_id=p.id))),
     EXISTS(SELECT 1 FROM task_dependency_pauses WHERE task_id = t.id),
     (SELECT json_group_array(DISTINCT f.value ->> 'category' ORDER BY f.value ->> 'category')
      FROM task_review_history h, json_each(CASE WHEN json_valid(h.result) THEN h.result END, '$.findings') f
@@ -357,7 +374,8 @@ const TASK_COLUMNS: &str = r#"
     (SELECT json_object('runs',count(*),'successes',count(*) FILTER (WHERE meta ->> 'ok' = 1),
         'reported',count(*) FILTER (WHERE json_type(meta,'$.cost_usd') IN ('integer','real')),
         'usd',total(CASE WHEN json_type(meta,'$.cost_usd') IN ('integer','real') THEN meta ->> 'cost_usd' END))
-     FROM task_events WHERE task_id=t.id AND kind='worker_finished' AND json_valid(meta))
+     FROM task_events WHERE task_id=t.id AND kind='worker_finished' AND json_valid(meta)),
+    (SELECT info FROM implementation_members WHERE task_id=t.id)
 "#;
 
 const TASK_EVENT_COLUMNS: &str = "id, task_id, kind, actor, body, meta, created_at";
@@ -487,6 +505,7 @@ fn task_from_row(row: &Row) -> rusqlite::Result<Task> {
         dependency_paused: row.get(30)?,
         review_categories: json(31, row.get(31)?)?.unwrap_or_default(),
         execution: json(32, row.get(32)?)?.unwrap_or_default(),
+        group: json(33, row.get(33)?)?,
     })
 }
 
@@ -589,6 +608,7 @@ impl Db {
             conn.execute_batch(launches::WORKER_ORIGIN_SCHEMA)?;
             conn.execute_batch(conversations::PENDING_QUESTION_TRIGGER)?;
             conn.execute_batch(EXECUTION_PLANS_SCHEMA)?;
+            conn.execute_batch(GROUPS_SCHEMA)?;
             ensure_task_display_metadata(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         } else if version < SCHEMA_VERSION {

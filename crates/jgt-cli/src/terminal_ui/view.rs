@@ -652,7 +652,7 @@ fn board(frame: &mut Frame, area: Rect, app: &App, p: Colors) {
                 ""
             };
             ListItem::new(vec![
-                Line::from(p.label(format!(" {}{badge}", card.key), color)),
+                Line::from(p.label(format!(" {}{badge}", card.card_label()), color)),
                 Line::from(format!(" {}", clean(&card.title))),
                 Line::default(),
             ])
@@ -689,7 +689,7 @@ fn task(frame: &mut Frame, area: Rect, app: &App, p: Colors) {
         );
         return;
     };
-    let block = p.block(format!("{} · {}", task.key, clean(&task.title)), true);
+    let block = p.block(format!("{} · {}", task.card_label(), clean(&task.title)), true);
     let inner = block.inner(area);
     let mut lines = vec![Line::from(vec![
         p.label(task.status.label(), status_color(task.status, p)),

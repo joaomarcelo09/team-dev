@@ -104,6 +104,9 @@ fn ensure_prerequisites_done(task: &Task) -> HubResult<()> {
 }
 
 pub(super) fn ensure_task_can_run(task: &Task) -> HubResult<()> {
+    if task.status == TaskStatus::Approved || (task.group.is_some() && task.status == TaskStatus::Done) {
+        return Err(HubError::Conflict("this group card has finished implementation".into()));
+    }
     if task.status == TaskStatus::Blocked {
         return Err(HubError::Conflict(format!("{} is Blocked; resolve its blocker before starting work", task.key)));
     }
@@ -158,7 +161,7 @@ fn task_worktrees(task: &Task) -> HubResult<Vec<(std::path::PathBuf, String)>> {
     for source in sources {
         let path = if source == workspace { base.clone() } else { base.join(source.file_name().ok_or_else(|| HubError::Conflict("invalid repository".into()))?) };
         let legacy = format!("jgt/{name}");
-        let branch = jgt_core::task_branch::resolve(workspace, &source, &path, &name, &task.id, Some(&legacy)).map_err(HubError::Conflict)?;
+        let branch = jgt_core::task_branch::resolve(workspace, &source, &path, &name, task.branch_owner(), Some(&legacy)).map_err(HubError::Conflict)?;
         result.push((path, branch));
     }
     Ok(result)
@@ -302,6 +305,44 @@ fn boundary_matches_worktree(task: &Task, boundary: &ReviewBoundary) -> HubResul
                 return Err(HubError::Conflict("review commit does not match the reviewed snapshot".into()));
             }
         } else { return Err(HubError::Conflict("review commit must be the current HEAD of its task repository".into())); }
+    }
+    Ok(())
+}
+
+/// Recheck the approved commit against the live worktree before handing it to
+/// the next member. Each member has its own epoch namespace on the shared branch.
+fn verify_group_review(b: &Board, task: &Task) -> HubResult<()> {
+    let group = task.group.as_ref().ok_or(HubError::NotFound("implementation"))?;
+    let review = task.review_result.as_ref().filter(|r| {
+        r.decision == ReviewDecision::Approved && r.round == task.round().0
+    }).ok_or_else(|| HubError::Conflict("current review approval required".into()))?;
+    if task.status != TaskStatus::Review || task.archived || task.current_worker.is_some() || task.waiting.is_some() {
+        return Err(HubError::Conflict("finish the review and stop its workers before approval".into()));
+    }
+    let boundary = b.review_boundary(&task.id, b.review_cycle(&task.id)?, review.round)?
+        .ok_or_else(|| HubError::Conflict("save the approved commit boundary first".into()))?;
+    boundary_matches_worktree(task, &boundary)?;
+    let previous = if group.ordinal > 1 {
+        let id: String = b.c.query_row("SELECT task_id FROM implementation_members WHERE delivery_id=?1 AND ordinal=?2",
+            rusqlite::params![group.delivery_id, group.ordinal as i64 - 1], |r| r.get(0))?;
+        let prior = b.task(&id)?.ok_or(HubError::NotFound("previous member"))?;
+        if prior.status != TaskStatus::Approved { return Err(HubError::Conflict("previous member is not approved".into())); }
+        Some(b.review_boundary(&id, b.review_cycle(&id)?, prior.round().0)?
+            .ok_or_else(|| HubError::Conflict("missing previous member boundary".into()))?)
+    } else { None };
+    for (path, _) in task_worktrees(task)? {
+        use jgt_core::commit_plan::{epochs, epoch_base, verify_committed_plan};
+        verify_committed_plan(&path, &task.key).map_err(|e| HubError::Conflict(e.to_string()))?;
+        if let Some(prior) = &previous {
+            let epoch = epochs(&path, &task.key).map_err(|e| HubError::Conflict(e.to_string()))?
+                .into_iter().next().ok_or_else(|| HubError::Conflict("missing group snapshot".into()))?;
+            let base = epoch_base(&path, &task.key, epoch).map_err(|e| HubError::Conflict(e.to_string()))?;
+            let repo = if Path::new(&task.workspace).join(".git").exists() { "." }
+                else { path.file_name().and_then(|s| s.to_str()).unwrap_or_default() };
+            if prior.repositories.get(repo).unwrap_or(&prior.commit_id) != &base {
+                return Err(HubError::Conflict("member must start at the preceding approved commit".into()));
+            }
+        }
     }
     Ok(())
 }
@@ -624,7 +665,7 @@ impl Hub {
 
     /// Returns the current task cycle and a boundary recorded in that cycle, if any.
     pub fn review_task_branch(&self, task: &Task) -> HubResult<String> {
-        task_worktree_branch(task, &self.config().git.branch_name(&task.key, &task.title))
+        task_worktree_branch(task, &task.configured_branch(&self.config().git))
     }
 
     pub fn review_boundary(&self, id: &str, workspace: Option<&str>, round: i64) -> HubResult<(i64, Option<ReviewBoundary>)> {
@@ -876,6 +917,14 @@ impl Hub {
             let previous_pr_url = task.pr_url.as_deref();
             let mut task = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
             self.require_plan_task(b, &task, &actor)?;
+            if task.group.is_some() && (req.depends_on.is_some()
+                || req.worktree.as_ref().is_some_and(|name| Some(name) != task.worktree.as_ref())
+                    && (task.group_member() || task.integration())) {
+                return Err(HubError::Conflict("the plan owns group dependencies and shared worktrees".into()));
+            }
+            if task.group_member() && (req.pr_url.is_some() || req.repository_prs.is_some() || req.pipeline_status.is_some()) {
+                return Err(HubError::Conflict("record PR and CI metadata on the integration card".into()));
+            }
             if worker_pr_registration {
                 let conflict = || HubError::Conflict("task PR registration changed; ask the Coordinator to review it".into());
                 if task.archived || task.current_worker.as_deref() != expected_worker
@@ -1086,6 +1135,9 @@ impl Hub {
             self.require_plan_task(b, &task, &actor)?;
             if task.current_worker.is_some() {
                 return Err(HubError::Conflict("stop or wait for the card's worker before deleting it".into()));
+            }
+            if task.group.is_some() {
+                return Err(HubError::Conflict("cannot delete a card in a recorded implementation".into()));
             }
             if !b.dependent_ids(&task.id)?.is_empty() {
                 return Err(HubError::Conflict("remove this prerequisite from its dependent tasks before deleting it".into()));
@@ -1471,6 +1523,19 @@ impl Hub {
         }
         let actor = Self::writer_actor(resolved_actor)?;
         self.db.board(|b| self.require_plan_task(b, &task, &actor))?;
+        if task.status == TaskStatus::Approved || (task.group.is_some() && task.status == TaskStatus::Done) {
+            return Err(HubError::Conflict("delivery history is sealed; create a follow-up for additional work".into()));
+        }
+        if req.to == TaskStatus::Approved && !task.group_member() {
+            return Err(HubError::Conflict("Approved is reserved for group members".into()));
+        }
+        if (task.group_member() || task.integration()) && req.reason.as_deref().is_some_and(|r| r.trim().starts_with("review-only:")) {
+            return Err(HubError::Conflict("group delivery requires verified commit boundaries".into()));
+        }
+        if task.group_member() && (req.to.is_git_stage() || matches!(req.to, TaskStatus::Approved | TaskStatus::Done)) {
+            if req.to.is_git_stage() { return Err(HubError::Conflict("only the integration card publishes a PR".into())); }
+            return self.approve_member(&task, &actor);
+        }
         let cancel = req.to == TaskStatus::Backlog && req.reason.as_deref().is_some_and(|r| r.starts_with("cancel: "));
         if req.to == TaskStatus::Blocked || task.status == TaskStatus::Blocked || cancel {
             return self.move_blocked_or_cancelled(&task, &actor, req, cancel);
@@ -1593,10 +1658,27 @@ impl Hub {
         }
         let board_result = self.db.board(|b| {
             // Re-read inside the transaction, so the gates see what is committed now.
-            let mut task = b.task(&task.id)?.ok_or(HubError::NotFound("task"))?;
+            let observed = &task;
+            let mut task = b.task(&observed.id)?.ok_or(HubError::NotFound("task"))?;
+            if task.group != observed.group {
+                return Err(HubError::Conflict("group changed during move. Reload the card".into()));
+            }
             self.require_plan_task(b, &task, &actor)?;
             let from = task.status;
             from_status = from;
+            if task.integration() && (req.to.is_past_review() || req.to == TaskStatus::Review || req.to == TaskStatus::Working) {
+                super::groups::members(b, &task)?;
+                if req.to.is_past_review() {
+                    if team_type != TeamType::Independent || !matches!((from, req.to),
+                        (TaskStatus::Review, TaskStatus::Done | TaskStatus::ToMerge) |
+                        (TaskStatus::ToMerge, TaskStatus::Done)) && !(task.pipeline_fix_active && from == TaskStatus::Working && req.to == TaskStatus::Done) {
+                        return Err(HubError::Conflict("group publication requires integration review and verified merge".into()));
+                    }
+                    if from == TaskStatus::Review {
+                        verify_group_review(b, &task)?;
+                    }
+                }
+            }
             if req.to != from && !matches!(req.to, TaskStatus::Backlog | TaskStatus::OnQueue) {
                 ensure_task_can_run(&task)?;
             }
@@ -1775,7 +1857,7 @@ impl Hub {
                         single_repository_workspace(&task)
                             .map_err(|failure| independent_merge_conflict(failure.reason()))?;
                     }
-                    let branch = policy.branch_name(&task.key, &task.title);
+                    let branch = task.configured_branch(&policy);
                     bound_branch = Some(task_worktree_branch(&task, &branch)?);
                     if independent_ci_fix_return {
                         let failed_head: String = b.c.query_row(
@@ -1789,16 +1871,33 @@ impl Hub {
                         if git.auto_merge_pr { git_steps.push("merge_pr".into()); }
                     } else {
                         git_steps = moved_git_steps;
+                        if task.integration() {
+                            // The integration boundary is already committed and verified.
+                            git_steps.retain(|step| step != "commit");
+                        }
                     }
                 }
             } else {
                 git_steps = moved_git_steps;
             }
             if git_authorized && bound_branch.is_none() && (!git_steps.is_empty() || to.is_git_stage()) {
-                let expected = policy.branch_name(&task.key, &task.title);
+                let expected = task.configured_branch(&policy);
                 bound_branch = Some(task_worktree_branch(&task, &expected)?);
             }
             self.apply_move(b, &mut task, to, &actor, &mut changes)?;
+            if task.integration() && independent_verified_done_route {
+                for mut member in super::groups::members(b, &task)? {
+                    member.pr_url.clone_from(&task.pr_url);
+                    member.pipeline_status = task.pipeline_status;
+                    member.repository_prs.clone_from(&task.repository_prs);
+                    member.done_at = task.done_at;
+                    b.save(&member)?;
+                    b.place(&member.id, &member.workspace, TaskStatus::Done, None)?;
+                    changes.log(b, &member.id, TaskEventKind::Moved, &Actor::Hub, "Implementation merged",
+                        json!({"from":"approved","to":"done","delivery":task.key}))?;
+                    for id in b.dependent_ids(&member.id)? { changes.task(&id); }
+                }
+            }
             if (from == TaskStatus::Done || independent_verified_done_route)
                 && let Some(number) = task.pr_url.as_deref().and_then(pr_number_from_url)
             {
@@ -1910,7 +2009,7 @@ impl Hub {
         let task = self.task(&task.id, None)?;
         let branch = git_ready.then(|| bound_branch.or_else(|| {
             (!git_steps.is_empty() || task.status.is_git_stage())
-                .then(|| policy.branch_name(&task.key, &task.title))
+                .then(|| task.configured_branch(&policy))
         })).flatten();
         let on_branch = branch
             .as_deref()
@@ -2017,6 +2116,24 @@ impl Hub {
             git_steps,
             branch,
         })
+    }
+
+    fn approve_member(&self, observed: &Task, actor: &Actor) -> HubResult<MoveResponse> {
+        let mut changes = Changes::default();
+        self.db.board(|b| {
+            let task = b.task(&observed.id)?.ok_or(HubError::NotFound("member"))?;
+            self.require_plan_task(b, &task, actor)?;
+            ensure_task_can_run(&task)?;
+            verify_group_review(b, &task)?;
+            b.place(&task.id, &task.workspace, TaskStatus::Approved, None)?;
+            changes.log(b, &task.id, TaskEventKind::Moved, actor, "Approved for integration",
+                json!({"from":"review","to":"approved","delivery":task.group.as_ref().map(|g| &g.delivery_key)}))?;
+            for id in b.dependent_ids(&task.id)? { changes.task(&id); }
+            Ok::<_, HubError>(())
+        })?;
+        self.publish(changes);
+        Ok(MoveResponse { task: self.task(&observed.id, None)?, coordinator: None, queued: false,
+            branch: None, git_steps: vec![] })
     }
 
     fn reopen_blocked_commit(&self, task: &Task, actor: &Actor, req: &MoveTaskRequest, worker: &str, wip_limit: u8) -> HubResult<MoveResponse> {
@@ -2676,6 +2793,10 @@ impl Hub {
                     return Err(HubError::BadRequest(
                         "a limited approval needs a reviewed scope and limitations".into(),
                     ));
+                }
+                if task.integration() && task.review_rounds == 0
+                    && review.scope.as_ref().is_none_or(|s| s.kind != jgt_core::ReviewScopeKind::Full || s.reviewed.trim().is_empty()) {
+                    return Err(HubError::BadRequest("integration requires a full group diff review".into()));
                 }
                 let findings = validate_findings(&review.findings)?;
                 let count = |l: Severity| findings.iter().filter(|f| f.level() == l).count();
