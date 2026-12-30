@@ -1698,6 +1698,54 @@ mod tests {
     }
 
     #[test]
+    fn narrow_model_picker_shows_selected_long_identifier_suffix() {
+        let mut app = app();
+        let agents = TeamAgents::resolve(&Config::default().team, &app.workspace);
+        let mut editor = AgentEditor::new("coder", agents.roles["coder"].clone());
+        editor.picker = Some(ModelPicker {
+            request: 1,
+            harness: jgt_core::Harness::ClaudeCode,
+            result: Some(Ok(vec![
+                "shared-very-long-model-prefix-first".into(),
+                "shared-very-long-model-prefix-second".into(),
+            ])),
+            selected: 1,
+        });
+        app.dialog = Some(Dialog::EditAgent(editor));
+        let mut terminal = Terminal::new(TestBackend::new(34, 12)).unwrap();
+        terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
+        let screen = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect::<String>();
+        assert!(screen.contains("second"));
+        assert!(screen.contains("Esc Back"));
+    }
+
+    #[test]
+    fn narrow_agent_editor_keeps_save_and_validation_visible() {
+        let mut app = app();
+        let agents = TeamAgents::resolve(&Config::default().team, &app.workspace);
+        let mut editor = AgentEditor::new("coder", agents.roles["coder"].clone());
+        editor.fields[0].insert(&"long-model-value".repeat(10));
+        editor.error = Some("model cannot be empty".into());
+        app.dialog = Some(Dialog::EditAgent(editor));
+        let mut terminal = Terminal::new(TestBackend::new(34, 12)).unwrap();
+        terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
+        let screen = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect::<String>();
+        assert!(screen.contains("model cannot be empty"));
+        assert!(screen.contains("Tab then Enter to save"));
+        assert!(screen.contains("Esc Cancel"));
+
+        if let Some(Dialog::EditAgent(editor)) = &mut app.dialog {
+            editor.field = 1;
+            editor.error = Some("Coordinator requires Claude Code or Codex. Change Harness to browse models.".into());
+        }
+        terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
+        let screen = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect::<String>();
+        assert!(screen.contains("browse models."));
+        assert!(screen.contains("Enter Save"));
+        assert!(screen.contains("Harness"));
+    }
+
+    #[test]
     fn coordinator_modes_keep_the_draft_hidden_until_insert() {
         let mut app = app();
         let client = HubClient::new("/unused".into());
