@@ -216,6 +216,14 @@ struct AgentEditor {
     fields: [Editor; 3],
     field: usize,
     error: Option<String>,
+    picker: Option<ModelPicker>,
+}
+
+struct ModelPicker {
+    request: usize,
+    harness: jgt_core::Harness,
+    result: Option<Result<Vec<String>, String>>,
+    selected: usize,
 }
 
 impl AgentEditor {
@@ -238,6 +246,7 @@ impl AgentEditor {
             fields,
             field: 0,
             error: None,
+            picker: None,
         }
     }
 
@@ -274,6 +283,7 @@ enum Update {
     Diff(usize, String, String),
     Notice(String),
     Copy(String),
+    Models(usize, jgt_core::Harness, Result<Vec<String>, String>),
 }
 
 fn copy_to_clipboard(text: &str) -> io::Result<()> {
@@ -341,6 +351,7 @@ struct App {
     draft_target: Option<Session>,
     dialog: Option<Dialog>,
     dialog_id: usize,
+    model_request: usize,
     filter: String,
     notice: Option<String>,
     theme: ThemeName,
@@ -389,6 +400,7 @@ impl App {
             draft_target: None,
             dialog: None,
             dialog_id: 0,
+            model_request: 0,
             filter: String::new(),
             notice: None,
         }
@@ -580,6 +592,19 @@ impl App {
 
     fn update(&mut self, update: Update) {
         match update {
+            Update::Models(request, harness, result) => {
+                if let Some(Dialog::EditAgent(agent)) = &mut self.dialog
+                    && let Some(picker) = &mut agent.picker
+                    && picker.request == request
+                    && picker.harness == harness
+                    && crate::parse_harness(agent.fields[1].value().trim()).ok() == Some(harness)
+                {
+                    if let Ok(models) = &result {
+                        picker.selected = models.iter().position(|model| *model == agent.fields[0].value()).unwrap_or(0);
+                    }
+                    picker.result = Some(result);
+                }
+            }
             Update::Worker(id, detail) => {
                 if self.worker_loading.as_deref() == Some(&id) {
                     self.worker_loading = None;
@@ -777,6 +802,9 @@ impl App {
         }
         if let Some(mut dialog) = self.dialog.take() {
             if key.code == KeyCode::Esc {
+                if let Dialog::EditAgent(agent) = &mut dialog && agent.picker.take().is_some() {
+                    self.dialog = Some(dialog);
+                }
                 return true;
             }
             match &mut dialog {
@@ -837,10 +865,47 @@ impl App {
                         editor.handle(key);
                     }
                 }
+                Dialog::EditAgent(agent) if agent.picker.is_some() => {
+                    let picker = agent.picker.as_mut().unwrap();
+                    match key.code {
+                        KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => picker.selected = picker.selected.saturating_sub(1),
+                        KeyCode::Down | KeyCode::Char('j') if key.modifiers.is_empty() => {
+                            if let Some(Ok(models)) = &picker.result {
+                                picker.selected = (picker.selected + 1).min(models.len().saturating_sub(1));
+                            }
+                        }
+                        KeyCode::Enter if key.modifiers.is_empty() => {
+                            if let Some(Ok(models)) = &picker.result && let Some(model) = models.get(picker.selected) {
+                                let mut editor = Editor::default();
+                                editor.insert(model);
+                                agent.fields[0] = editor;
+                                agent.picker = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 Dialog::EditAgent(agent) => match key.code {
                     KeyCode::Tab => agent.field = (agent.field + 1) % agent.fields.len(),
                     KeyCode::BackTab => {
                         agent.field = (agent.field + agent.fields.len() - 1) % agent.fields.len()
+                    }
+                    KeyCode::Enter if agent.field == 0 => {
+                        match crate::parse_harness(agent.fields[1].value().trim()) {
+                            Ok(harness) if agent.role != jgt_core::COORDINATOR || jgt_core::harness::can_coordinate(harness) => {
+                                self.model_request += 1;
+                                let request = self.model_request;
+                                agent.error = None;
+                                agent.picker = Some(ModelPicker { request, harness, result: None, selected: 0 });
+                                let updates = updates.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let result = jgt_core::harness::models(harness, &Config::load());
+                                    let _ = updates.send(Update::Models(request, harness, result));
+                                });
+                            }
+                            Ok(_) => agent.error = Some("Coordinator requires Claude Code or Codex. Change Harness to browse models.".into()),
+                            Err(error) => agent.error = Some(format!("{error}. Correct Harness to browse models.")),
+                        }
                     }
                     KeyCode::Enter => match agent.save(&self.workspace) {
                         Ok(saved) => {
@@ -1214,7 +1279,9 @@ impl App {
         {
             editor.insert(text);
         } else if let Some(Dialog::EditAgent(agent)) = &mut self.dialog {
-            agent.fields[agent.field].insert(text);
+            if agent.picker.is_none() {
+                agent.fields[agent.field].insert(text);
+            }
         }
     }
 }
@@ -1527,7 +1594,7 @@ mod tests {
         let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         let clear = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
-        for key in [down, enter, clear, enter] {
+        for key in [down, enter, clear, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), enter] {
             assert!(app.key(key, &client, &commands, &updates));
         }
         assert!(
@@ -1541,7 +1608,9 @@ mod tests {
             .set_role("coder", None, None, Some("high".into()))
             .unwrap();
         agents.write(&workspace).unwrap();
+        assert!(app.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), &client, &commands, &updates));
         app.paste("updated-model");
+        assert!(app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &client, &commands, &updates));
         assert!(app.key(enter, &client, &commands, &updates));
         assert!(app.dialog.is_none());
         let saved = TeamAgents::load(&workspace).unwrap();
@@ -1552,6 +1621,80 @@ mod tests {
         std::fs::remove_file(workspace.join(".team/agents.json")).unwrap();
         std::fs::remove_dir(workspace.join(".team")).unwrap();
         std::fs::remove_dir(workspace).unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_picker_handles_navigation_cancellation_and_stale_results() {
+        let mut app = app();
+        let agents = TeamAgents::resolve(&Config::default().team, &app.workspace);
+        let mut editor = AgentEditor::new("coder", agents.roles["coder"].clone());
+        editor.fields[1] = Editor::default();
+        editor.fields[1].insert("claude-code");
+        editor.fields[0] = Editor::default();
+        editor.fields[0].insert("second");
+        app.dialog = Some(Dialog::EditAgent(editor));
+        let client = HubClient::new("/unused".into());
+        let (commands, _) = mpsc::unbounded_channel();
+        let (updates, _) = mpsc::unbounded_channel();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.key(key(KeyCode::Enter), &client, &commands, &updates);
+        let request = app.model_request;
+        app.update(Update::Models(request, jgt_core::Harness::ClaudeCode, Ok(vec!["first".into(), "second".into(), "third".into()])));
+        assert!(matches!(&app.dialog, Some(Dialog::EditAgent(agent)) if agent.picker.as_ref().unwrap().selected == 1));
+        app.paste("ignored");
+        app.key(key(KeyCode::Tab), &client, &commands, &updates);
+        app.key(key(KeyCode::Down), &client, &commands, &updates);
+        app.key(key(KeyCode::Enter), &client, &commands, &updates);
+        assert!(matches!(&app.dialog, Some(Dialog::EditAgent(agent)) if agent.field == 0 && agent.fields[0].value() == "third" && agent.picker.is_none()));
+        app.key(key(KeyCode::Enter), &client, &commands, &updates);
+        app.update(Update::Models(request, jgt_core::Harness::ClaudeCode, Ok(vec!["stale".into()])));
+        assert!(matches!(&app.dialog, Some(Dialog::EditAgent(agent)) if agent.picker.as_ref().unwrap().result.is_none()));
+        app.key(key(KeyCode::Esc), &client, &commands, &updates);
+        assert!(matches!(&app.dialog, Some(Dialog::EditAgent(agent)) if agent.fields[0].value() == "third" && agent.picker.is_none()));
+        app.key(key(KeyCode::Esc), &client, &commands, &updates);
+        assert!(app.dialog.is_none());
+    }
+
+    #[tokio::test]
+    async fn model_picker_keeps_failures_and_empty_results_in_editor() {
+        let mut app = app();
+        let agents = TeamAgents::resolve(&Config::default().team, &app.workspace);
+        let mut editor = AgentEditor::new(jgt_core::COORDINATOR, agents.roles[jgt_core::COORDINATOR].clone());
+        editor.fields[1] = Editor::default();
+        editor.fields[1].insert("claude-code");
+        app.dialog = Some(Dialog::EditAgent(editor));
+        let client = HubClient::new("/unused".into());
+        let (commands, _) = mpsc::unbounded_channel();
+        let (updates, _) = mpsc::unbounded_channel();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        for result in [Err("discovery failed".into()), Ok(Vec::new())] {
+            app.key(enter, &client, &commands, &updates);
+            app.update(Update::Models(app.model_request, jgt_core::Harness::ClaudeCode, result));
+            app.key(enter, &client, &commands, &updates);
+            assert!(matches!(&app.dialog, Some(Dialog::EditAgent(agent)) if agent.picker.is_some()));
+            app.key(esc, &client, &commands, &updates);
+        }
+    }
+
+    #[test]
+    fn model_picker_renders_selected_option_at_constrained_sizes() {
+        for width in [34, 100] {
+            let mut app = app();
+            let agents = TeamAgents::resolve(&Config::default().team, &app.workspace);
+            let mut editor = AgentEditor::new("coder", agents.roles["coder"].clone());
+            editor.picker = Some(ModelPicker {
+                request: 1,
+                harness: jgt_core::Harness::ClaudeCode,
+                result: Some(Ok((0..40).map(|i| format!("model-{i}")).collect())),
+                selected: 39,
+            });
+            app.dialog = Some(Dialog::EditAgent(editor));
+            let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
+            terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
+            let screen = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect::<String>();
+            assert!(screen.contains("model-39"));
+        }
     }
 
     #[test]

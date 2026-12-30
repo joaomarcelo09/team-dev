@@ -73,7 +73,9 @@ directories are not copied automatically.
   terminal. The TUI uses the workspace's existing Board, workers and persistent terminal
   conversation. Press `b` for the Board, `w` for worker details, `e` for workspace diffs, or
   `c` for the Coordinator. Press `s` for Settings. Edit a role's model, harness, or effort for the
-  current workspace, or select **Auto-merge PR** and press Enter or Space to toggle the shared
+  current workspace. Press Enter on Model to browse suggestions for the current harness; select a
+  model with Enter, then press Tab and Enter to save. Esc returns to manual entry or cancels the
+  editor. You can also select **Auto-merge PR** and press Enter or Space to toggle the shared
   Git setting. With `i`, Enter sends and Alt+Enter inserts a line break. Use
   `/answer <id> <text>` for pending Coordinator questions. Press `?` for shortcuts and `q` to
   detach. The hub and active sessions continue running.

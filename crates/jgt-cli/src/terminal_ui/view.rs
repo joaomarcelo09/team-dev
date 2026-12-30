@@ -950,6 +950,7 @@ fn draw_dialog(
         Dialog::Search(_) => 5,
         Dialog::Palette { .. } => 17,
         Dialog::NewTask(_) => 10,
+        Dialog::EditAgent(agent) if agent.picker.is_some() => 20,
         Dialog::EditAgent(_) => 12,
         Dialog::MoveTask { .. } => 15,
         Dialog::Help => 16,
@@ -1022,6 +1023,24 @@ fn draw_dialog(
 }
 
 fn edit_agent(frame: &mut Frame, area: Rect, agent: &AgentEditor, p: Colors) {
+    if let Some(picker) = &agent.picker {
+        let [heading, options, footer] = Layout::vertical([
+            Constraint::Length(1), Constraint::Min(0), Constraint::Length(2),
+        ]).areas(area);
+        frame.render_widget(Paragraph::new(clean(&format!(" {} · {}", agent.role, picker.harness.as_str()))), heading);
+        match &picker.result {
+            None => frame.render_widget(Paragraph::new(" Loading models…"), options),
+            Some(Err(error)) => frame.render_widget(Paragraph::new(format!(" Could not load models: {}\n Esc to enter a model manually.", clean(error))).wrap(Wrap { trim: false }), options),
+            Some(Ok(models)) if models.is_empty() => frame.render_widget(Paragraph::new(" No models found. Esc to enter a model manually.").wrap(Wrap { trim: false }), options),
+            Some(Ok(models)) => {
+                let mut state = ListState::default().with_selected(Some(picker.selected));
+                let items = models.iter().map(|model| ListItem::new(format!(" {}", clean(model))));
+                frame.render_stateful_widget(List::new(items).highlight_style(p.selected()).highlight_symbol("›"), options, &mut state);
+            }
+        }
+        frame.render_widget(Paragraph::new(p.muted(" ↑↓ Select · Enter Choose · Esc Back")).wrap(Wrap { trim: false }), footer);
+        return;
+    }
     let mut lines: Vec<_> = AgentEditor::LABELS
         .into_iter()
         .zip(&agent.fields)
@@ -1050,7 +1069,11 @@ fn edit_agent(frame: &mut Frame, area: Rect, agent: &AgentEditor, p: Colors) {
     if let Some(error) = &agent.error {
         lines.push(Line::from(p.label(clean(error), p.danger)));
     }
-    lines.push(Line::from(p.muted(" Tab Field · Ctrl+U Clear")));
-    lines.push(Line::from(p.muted(" Enter Save · Esc Cancel")));
+    if agent.field == 0 {
+        lines.push(Line::from(p.muted(" Enter Models · Tab Field · Ctrl+U Clear · Esc Cancel")));
+        lines.push(Line::from(p.muted(" Tab then Enter to save")));
+    } else {
+        lines.push(Line::from(p.muted(" Enter Save · Tab Field · Ctrl+U Clear · Esc Cancel")));
+    }
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
