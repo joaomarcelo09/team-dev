@@ -950,6 +950,7 @@ fn draw_dialog(
         Dialog::Search(_) => 5,
         Dialog::Palette { .. } => 17,
         Dialog::NewTask(_) => 10,
+        Dialog::EditAgent(agent) if agent.picker.is_some() => 20,
         Dialog::EditAgent(_) => 12,
         Dialog::MoveTask { .. } => 15,
         Dialog::Help => 16,
@@ -1022,7 +1023,41 @@ fn draw_dialog(
 }
 
 fn edit_agent(frame: &mut Frame, area: Rect, agent: &AgentEditor, p: Colors) {
-    let mut lines: Vec<_> = AgentEditor::LABELS
+    if let Some(picker) = &agent.picker {
+        let [heading, options, footer] = Layout::vertical([
+            Constraint::Length(1), Constraint::Min(0), Constraint::Length(2),
+        ]).areas(area);
+        frame.render_widget(Paragraph::new(clean(&format!(" {} · {}", agent.role, picker.harness.as_str()))), heading);
+        match &picker.result {
+            None => frame.render_widget(Paragraph::new(" Loading models…"), options),
+            Some(Err(error)) => {
+                let guidance = Paragraph::new(" Esc to enter a model manually.").wrap(Wrap { trim: false });
+                let guidance_height = (guidance.line_count(options.width) as u16).min(options.height);
+                let [error_area, guidance_area] = Layout::vertical([
+                    Constraint::Min(0), Constraint::Length(guidance_height),
+                ]).areas(options);
+                frame.render_widget(Paragraph::new(format!(" Could not load models: {}", clean(error))).wrap(Wrap { trim: false }), error_area);
+                frame.render_widget(guidance, guidance_area);
+            }
+            Some(Ok(models)) if models.is_empty() => frame.render_widget(Paragraph::new(" No models found. Esc to enter a model manually.").wrap(Wrap { trim: false }), options),
+            Some(Ok(models)) => {
+                let selected = models.get(picker.selected).map(|model| clean(model)).unwrap_or_default();
+                let detail = Paragraph::new(format!(" › {selected}")).style(p.selected()).wrap(Wrap { trim: false });
+                let detail_height = (detail.line_count(options.width) as u16).min(options.height.saturating_sub(1));
+                let [list, detail_area] = Layout::vertical([
+                    Constraint::Min(0), Constraint::Length(detail_height),
+                ]).areas(options);
+                let mut state = ListState::default().with_selected(Some(picker.selected));
+                let items = models.iter().map(|model| ListItem::new(format!(" {}", clean(model))));
+                frame.render_stateful_widget(List::new(items).highlight_style(p.selected()).highlight_symbol("›"), list, &mut state);
+                let scroll = paragraph_height(&detail, detail_area) as u16;
+                frame.render_widget(detail.scroll((scroll, 0)), detail_area);
+            }
+        }
+        frame.render_widget(Paragraph::new(p.muted(" ↑↓ Select · Enter Choose · Esc Back")).wrap(Wrap { trim: false }), footer);
+        return;
+    }
+    let lines: Vec<_> = AgentEditor::LABELS
         .into_iter()
         .zip(&agent.fields)
         .enumerate()
@@ -1030,11 +1065,19 @@ fn edit_agent(frame: &mut Frame, area: Rect, agent: &AgentEditor, p: Colors) {
             let active = index == agent.field;
             let name = format!(" {} {label:<8}", if active { "›" } else { " " });
             let value = if active {
-                editor_lines(editor, p)
+                let spans = editor_lines(editor, p)
                     .into_iter()
                     .next()
                     .unwrap_or_default()
-                    .spans
+                    .spans;
+                let width = (area.width as usize).saturating_sub(Span::raw(name.clone()).width());
+                let mut cursor_width: usize = spans.iter().take(editor.cursor + 1).map(Span::width).sum();
+                let mut start = 0;
+                while cursor_width > width && start < editor.cursor && start < spans.len() {
+                    cursor_width = cursor_width.saturating_sub(spans[start].width());
+                    start += 1;
+                }
+                spans.into_iter().skip(start).collect()
             } else {
                 vec![Span::raw(clean(&editor.value()))]
             };
@@ -1043,14 +1086,26 @@ fn edit_agent(frame: &mut Frame, area: Rect, agent: &AgentEditor, p: Colors) {
             Line::from(spans)
         })
         .collect();
-    lines.push(Line::default());
+    let error_height = agent.error.as_ref().map(|message| {
+        Paragraph::new(clean(message)).wrap(Wrap { trim: false }).line_count(area.width)
+            .min(area.height.saturating_sub(4) as usize) as u16
+    }).unwrap_or(0);
+    let fields_height = area.height.saturating_sub(3 + error_height).min(3);
+    let [fields, capability, error, instruction_area] = Layout::vertical([
+        Constraint::Length(fields_height), Constraint::Min(0), Constraint::Length(error_height), Constraint::Length(3),
+    ]).areas(area);
+    let field_scroll = (agent.field + 1).saturating_sub(fields_height as usize) as u16;
+    frame.render_widget(Paragraph::new(lines).scroll((field_scroll, 0)), fields);
     if agent.role != jgt_core::COORDINATOR && let Ok(harness) = agent.fields[1].value().trim().parse() {
-        lines.push(Line::from(p.muted(jgt_core::harness::capability_summary(harness))));
+        frame.render_widget(Paragraph::new(p.muted(jgt_core::harness::capability_summary(harness))).wrap(Wrap { trim: false }), capability);
     }
-    if let Some(error) = &agent.error {
-        lines.push(Line::from(p.label(clean(error), p.danger)));
+    if let Some(message) = &agent.error {
+        frame.render_widget(Paragraph::new(p.label(clean(message), p.danger)).wrap(Wrap { trim: false }), error);
     }
-    lines.push(Line::from(p.muted(" Tab Field · Ctrl+U Clear")));
-    lines.push(Line::from(p.muted(" Enter Save · Esc Cancel")));
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+    let instructions = if agent.field == 0 {
+        vec![" Enter Models · Tab Field", " Tab then Enter to save", " Ctrl+U Clear · Esc Cancel"]
+    } else {
+        vec![" Enter Save · Tab Field", " Ctrl+U Clear · Esc Cancel"]
+    };
+    frame.render_widget(Paragraph::new(instructions.into_iter().map(|line| Line::from(p.muted(line))).collect::<Vec<_>>()), instruction_area);
 }
