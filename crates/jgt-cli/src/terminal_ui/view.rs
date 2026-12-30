@@ -1030,7 +1030,15 @@ fn edit_agent(frame: &mut Frame, area: Rect, agent: &AgentEditor, p: Colors) {
         frame.render_widget(Paragraph::new(clean(&format!(" {} · {}", agent.role, picker.harness.as_str()))), heading);
         match &picker.result {
             None => frame.render_widget(Paragraph::new(" Loading models…"), options),
-            Some(Err(error)) => frame.render_widget(Paragraph::new(format!(" Could not load models: {}\n Esc to enter a model manually.", clean(error))).wrap(Wrap { trim: false }), options),
+            Some(Err(error)) => {
+                let guidance = Paragraph::new(" Esc to enter a model manually.").wrap(Wrap { trim: false });
+                let guidance_height = (guidance.line_count(options.width) as u16).min(options.height);
+                let [error_area, guidance_area] = Layout::vertical([
+                    Constraint::Min(0), Constraint::Length(guidance_height),
+                ]).areas(options);
+                frame.render_widget(Paragraph::new(format!(" Could not load models: {}", clean(error))).wrap(Wrap { trim: false }), error_area);
+                frame.render_widget(guidance, guidance_area);
+            }
             Some(Ok(models)) if models.is_empty() => frame.render_widget(Paragraph::new(" No models found. Esc to enter a model manually.").wrap(Wrap { trim: false }), options),
             Some(Ok(models)) => {
                 let selected = models.get(picker.selected).map(|model| clean(model)).unwrap_or_default();

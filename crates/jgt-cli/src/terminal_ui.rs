@@ -1925,6 +1925,27 @@ mod tests {
     }
 
     #[test]
+    fn narrow_model_picker_keeps_manual_entry_guidance_visible_after_long_error() {
+        let mut app = app();
+        let agents = TeamAgents::resolve(&Config::default().team, &app.workspace);
+        let mut editor = AgentEditor::new("coder", agents.roles["coder"].clone());
+        editor.picker = Some(ModelPicker {
+            request: 1,
+            harness: jgt_core::Harness::ClaudeCode,
+            result: Some(Err("provider error ".repeat(30))),
+            selected: 0,
+        });
+        app.dialog = Some(Dialog::EditAgent(editor));
+        let mut terminal = Terminal::new(TestBackend::new(34, 12)).unwrap();
+        terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
+        let screen = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect::<String>();
+        assert!(screen.contains("Could not load models:"));
+        assert!(screen.contains("Esc to enter a model"));
+        assert!(screen.contains("manually."));
+        assert!(screen.contains("Esc Back"));
+    }
+
+    #[test]
     fn narrow_agent_editor_keeps_save_and_validation_visible() {
         let mut app = app();
         let agents = TeamAgents::resolve(&Config::default().team, &app.workspace);
