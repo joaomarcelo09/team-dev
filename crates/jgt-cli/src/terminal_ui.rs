@@ -1677,6 +1677,191 @@ mod tests {
         }
     }
 
+    struct SettingsFixture {
+        app: App,
+        client: HubClient,
+        commands: mpsc::UnboundedSender<UiCommand>,
+        updates: mpsc::UnboundedSender<Update>,
+    }
+
+    impl SettingsFixture {
+        fn new(name: &str) -> Self {
+            let mut app = app();
+            app.workspace = std::env::temp_dir().join(format!("jgt-tui-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&app.workspace).unwrap();
+            let mut agents = TeamAgents::resolve(&Config::default().team, &app.workspace);
+            for role in ["coordinator", "coder"] {
+                agents.set_role(role, Some(jgt_core::Harness::ClaudeCode), Some("custom-model".into()), Some("medium".into())).unwrap();
+            }
+            agents.write(&app.workspace).unwrap();
+            app.page = Page::Settings;
+            app.settings = Some(WorkspaceSettings { agents, selected: 0, wip_limit: 1, auto_merge_pr: false });
+            let (commands, _) = mpsc::unbounded_channel();
+            let (updates, _) = mpsc::unbounded_channel();
+            Self { app, client: HubClient::new("/unused".into()), commands, updates }
+        }
+
+        fn key(&mut self, code: KeyCode) {
+            assert!(self.app.key(KeyEvent::new(code, KeyModifiers::NONE), &self.client, &self.commands, &self.updates));
+        }
+
+        fn open(&mut self, role: &str) {
+            self.app.settings.as_mut().unwrap().selected = config::roles().position(|item| item == role).unwrap();
+            self.key(KeyCode::Enter);
+        }
+
+        fn models(&mut self, models: &[&str]) {
+            self.app.update(Update::Models(self.app.model_request, jgt_core::Harness::ClaudeCode, Ok(models.iter().map(|model| (*model).into()).collect())));
+        }
+    }
+
+    impl Drop for SettingsFixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.app.workspace).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn picker_selection_requires_explicit_save_for_each_role() {
+        for role in ["coordinator", "coder"] {
+            let mut fixture = SettingsFixture::new(role);
+            let before = TeamAgents::load(&fixture.app.workspace).unwrap();
+            fixture.open(role);
+            fixture.key(KeyCode::Enter);
+            assert!(matches!(&fixture.app.dialog, Some(Dialog::EditAgent(agent)) if agent.picker.is_some()));
+            assert_eq!(TeamAgents::load(&fixture.app.workspace).unwrap().roles, before.roles);
+            fixture.models(&["first", "second"]);
+            assert!(matches!(&fixture.app.dialog, Some(Dialog::EditAgent(agent)) if agent.picker.as_ref().unwrap().selected == 0));
+            fixture.key(KeyCode::Down);
+            fixture.key(KeyCode::Enter);
+            assert!(matches!(&fixture.app.dialog, Some(Dialog::EditAgent(agent)) if agent.fields[0].value() == "second" && agent.picker.is_none()));
+            assert_eq!(TeamAgents::load(&fixture.app.workspace).unwrap().roles, before.roles);
+            let mut concurrent = before.clone();
+            concurrent.set_role(role, None, None, Some("high".into())).unwrap();
+            concurrent.write(&fixture.app.workspace).unwrap();
+            fixture.key(KeyCode::Tab);
+            fixture.key(KeyCode::Enter);
+            let saved = TeamAgents::load(&fixture.app.workspace).unwrap();
+            assert_eq!(saved.roles[role].model, "second");
+            assert_eq!(saved.roles[role].effort, "high");
+            for (other, settings) in &before.roles {
+                if other != role { assert_eq!(&saved.roles[other], settings); }
+            }
+            let notice = if role == "coordinator" { "Saved Coordinator settings. Applies after a reset." } else { "Saved coder settings for new workers." };
+            assert_eq!(fixture.app.notice.as_deref(), Some(notice));
+        }
+    }
+
+    #[tokio::test]
+    async fn picker_clamps_navigation_and_does_not_edit_the_form() {
+        let mut fixture = SettingsFixture::new("navigation");
+        fixture.open("coder");
+        fixture.key(KeyCode::Enter);
+        let models: Vec<String> = (0..40).map(|i| format!("model-{i}")).collect();
+        fixture.app.update(Update::Models(fixture.app.model_request, jgt_core::Harness::ClaudeCode, Ok(models)));
+        fixture.key(KeyCode::Up);
+        assert!(matches!(&fixture.app.dialog, Some(Dialog::EditAgent(agent)) if agent.picker.as_ref().unwrap().selected == 0));
+        for _ in 0..50 { fixture.key(KeyCode::Down); }
+        fixture.key(KeyCode::Char('x'));
+        fixture.key(KeyCode::Tab);
+        fixture.app.paste("ignored");
+        assert!(matches!(&fixture.app.dialog, Some(Dialog::EditAgent(agent)) if agent.picker.as_ref().unwrap().selected == 39 && agent.field == 0 && agent.fields[0].value() == "custom-model"));
+        let mut terminal = Terminal::new(TestBackend::new(60, 15)).unwrap();
+        terminal.draw(|frame| view::draw(frame, &mut fixture.app)).unwrap();
+        let screen = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect::<String>();
+        assert!(screen.contains("model-39"));
+        assert!(screen.contains("Enter Choose"));
+        assert!(screen.contains("›"));
+        fixture.key(KeyCode::Esc);
+        assert!(matches!(&fixture.app.dialog, Some(Dialog::EditAgent(agent)) if agent.fields[0].value() == "custom-model" && agent.picker.is_none()));
+        fixture.key(KeyCode::Tab);
+        fixture.app.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), &fixture.client, &fixture.commands, &fixture.updates);
+        assert!(matches!(&fixture.app.dialog, Some(Dialog::EditAgent(agent)) if agent.field == 0));
+        fixture.app.paste("-edited");
+        fixture.key(KeyCode::Enter);
+        fixture.key(KeyCode::Esc);
+        assert!(matches!(&fixture.app.dialog, Some(Dialog::EditAgent(agent)) if agent.fields[0].value() == "custom-model-edited"));
+        fixture.key(KeyCode::Esc);
+        assert!(fixture.app.dialog.is_none());
+        assert_eq!(TeamAgents::load(&fixture.app.workspace).unwrap().roles["coder"].model, "custom-model");
+    }
+
+    #[tokio::test]
+    async fn picker_rejects_stale_results_after_context_changes() {
+        let mut fixture = SettingsFixture::new("stale-context");
+        fixture.open("coder");
+        fixture.key(KeyCode::Enter);
+        let old = fixture.app.model_request;
+        fixture.key(KeyCode::Esc);
+        fixture.app.update(Update::Models(old, jgt_core::Harness::ClaudeCode, Ok(vec!["stale".into()])));
+        assert!(matches!(&fixture.app.dialog, Some(Dialog::EditAgent(agent)) if agent.picker.is_none()));
+        fixture.key(KeyCode::Enter);
+        fixture.app.update(Update::Models(old, jgt_core::Harness::ClaudeCode, Ok(vec!["stale".into()])));
+        assert!(matches!(&fixture.app.dialog, Some(Dialog::EditAgent(agent)) if agent.picker.as_ref().unwrap().result.is_none()));
+        if let Some(Dialog::EditAgent(agent)) = &mut fixture.app.dialog {
+            agent.fields[1] = Editor::default();
+            agent.fields[1].insert("codex");
+        }
+        fixture.models(&["stale"]);
+        assert!(matches!(&fixture.app.dialog, Some(Dialog::EditAgent(agent)) if agent.picker.as_ref().unwrap().result.is_none()));
+        let old = fixture.app.model_request;
+        fixture.key(KeyCode::Esc);
+        fixture.key(KeyCode::Esc);
+        fixture.open("coordinator");
+        fixture.key(KeyCode::Enter);
+        fixture.app.update(Update::Models(old, jgt_core::Harness::ClaudeCode, Ok(vec!["stale".into()])));
+        assert!(matches!(&fixture.app.dialog, Some(Dialog::EditAgent(agent)) if agent.role == "coordinator" && agent.picker.as_ref().unwrap().result.is_none()));
+    }
+
+    #[tokio::test]
+    async fn invalid_harness_and_loading_picker_cannot_save() {
+        let mut fixture = SettingsFixture::new("invalid-harness");
+        fixture.open("coordinator");
+        fixture.key(KeyCode::Enter);
+        fixture.key(KeyCode::Enter);
+        assert!(matches!(&fixture.app.dialog, Some(Dialog::EditAgent(agent)) if agent.picker.as_ref().unwrap().result.is_none()));
+        fixture.key(KeyCode::Esc);
+        for harness in ["invalid-harness", "opencode"] {
+            if let Some(Dialog::EditAgent(agent)) = &mut fixture.app.dialog {
+                agent.fields[1] = Editor::default();
+                agent.fields[1].insert(harness);
+            }
+            fixture.key(KeyCode::Enter);
+            assert!(matches!(&fixture.app.dialog, Some(Dialog::EditAgent(agent)) if agent.picker.is_none() && agent.error.is_some()));
+        }
+        assert_eq!(TeamAgents::load(&fixture.app.workspace).unwrap().roles["coordinator"].model, "custom-model");
+    }
+
+    #[test]
+    fn manual_entry_rejects_multiline_and_unchanged_form_closes() {
+        let mut fixture = SettingsFixture::new("manual-entry");
+        fixture.open("coder");
+        fixture.app.paste("\ninvalid");
+        fixture.key(KeyCode::Tab);
+        fixture.key(KeyCode::Enter);
+        assert!(matches!(&fixture.app.dialog, Some(Dialog::EditAgent(agent)) if agent.error.as_deref() == Some("Use one line per field.")));
+        assert_eq!(TeamAgents::load(&fixture.app.workspace).unwrap().roles["coder"].model, "custom-model");
+        fixture.key(KeyCode::Esc);
+        fixture.open("coder");
+        fixture.key(KeyCode::Tab);
+        fixture.key(KeyCode::Enter);
+        assert!(fixture.app.dialog.is_none());
+        assert!(fixture.app.notice.is_none());
+        assert_eq!(TeamAgents::load(&fixture.app.workspace).unwrap().roles["coder"].model, "custom-model");
+    }
+
+    #[test]
+    fn unchanged_editor_save_keeps_concurrent_settings() {
+        let fixture = SettingsFixture::new("unchanged");
+        let agents = TeamAgents::load(&fixture.app.workspace).unwrap();
+        let editor = AgentEditor::new("coder", agents.roles["coder"].clone());
+        let mut concurrent = agents.clone();
+        concurrent.set_role("coder", None, Some("concurrent".into()), None).unwrap();
+        concurrent.write(&fixture.app.workspace).unwrap();
+        assert!(editor.save(&fixture.app.workspace).unwrap().is_none());
+        assert_eq!(TeamAgents::load(&fixture.app.workspace).unwrap().roles["coder"].model, "concurrent");
+    }
+
     #[test]
     fn model_picker_renders_selected_option_at_constrained_sizes() {
         for width in [34, 100] {
