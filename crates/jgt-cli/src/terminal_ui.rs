@@ -1772,6 +1772,11 @@ mod tests {
         assert!(screen.contains("model-39"));
         assert!(screen.contains("Enter Choose"));
         assert!(screen.contains("›"));
+        let rows: Vec<String> = terminal.backend().buffer().content.chunks(60)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect()).collect();
+        let previous = rows.iter().position(|row| row.contains("model-38")).unwrap();
+        assert!(rows[previous + 1].contains("› model-39"));
+        assert!(rows[previous + 2].contains("› model-39"));
         fixture.key(KeyCode::Esc);
         assert!(matches!(&fixture.app.dialog, Some(Dialog::EditAgent(agent)) if agent.fields[0].value() == "custom-model" && agent.picker.is_none()));
         fixture.key(KeyCode::Tab);
@@ -1830,6 +1835,21 @@ mod tests {
             assert!(matches!(&fixture.app.dialog, Some(Dialog::EditAgent(agent)) if agent.picker.is_none() && agent.error.is_some()));
         }
         assert_eq!(TeamAgents::load(&fixture.app.workspace).unwrap().roles["coordinator"].model, "custom-model");
+    }
+
+    #[test]
+    fn manual_character_entry_saves_model() {
+        let mut fixture = SettingsFixture::new("manual-character-entry");
+        fixture.open("coder");
+        for character in "-typed".chars() {
+            fixture.key(KeyCode::Char(character));
+        }
+        assert!(matches!(&fixture.app.dialog, Some(Dialog::EditAgent(agent)) if agent.fields[0].value() == "custom-model-typed"));
+        assert_eq!(TeamAgents::load(&fixture.app.workspace).unwrap().roles["coder"].model, "custom-model");
+        fixture.key(KeyCode::Tab);
+        fixture.key(KeyCode::Enter);
+        assert!(fixture.app.dialog.is_none());
+        assert_eq!(TeamAgents::load(&fixture.app.workspace).unwrap().roles["coder"].model, "custom-model-typed");
     }
 
     #[test]
