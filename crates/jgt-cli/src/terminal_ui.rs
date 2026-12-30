@@ -1746,6 +1746,46 @@ mod tests {
     }
 
     #[test]
+    fn narrow_agent_editor_keeps_long_model_cursor_visible() {
+        let mut app = app();
+        let agents = TeamAgents::resolve(&Config::default().team, &app.workspace);
+        let mut editor = AgentEditor::new("coder", agents.roles["coder"].clone());
+        editor.fields[0] = Editor::default();
+        editor.fields[0].insert("beginning-middle-ending");
+        editor.error = Some("model cannot be empty".into());
+        app.dialog = Some(Dialog::EditAgent(editor));
+        let mut terminal = Terminal::new(TestBackend::new(34, 12)).unwrap();
+        let render = |terminal: &mut Terminal<TestBackend>, app: &mut App, expected: &str, cursor: &str| {
+            terminal.draw(|frame| view::draw(frame, app)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let screen = buffer.content.iter().map(|cell| cell.symbol()).collect::<String>();
+            assert!(screen.contains(expected));
+            assert!(screen.contains("model cannot be empty"));
+            assert!(screen.contains("Tab then Enter to save"));
+            assert!(screen.contains("Esc Cancel"));
+            let row = buffer.content.chunks(34).find(|row| row.iter().map(|cell| cell.symbol()).collect::<String>().contains("Model")).unwrap();
+            let selected = row.iter().find(|cell| cell.bg == ratatui::style::Color::Rgb(0x34, 0x2d, 0x4e)).unwrap();
+            assert_eq!(selected.symbol(), cursor);
+        };
+        render(&mut terminal, &mut app, "ending", " ");
+        if let Some(Dialog::EditAgent(editor)) = &mut app.dialog {
+            editor.fields[0].handle(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        }
+        render(&mut terminal, &mut app, "beginning", "b");
+        if let Some(Dialog::EditAgent(editor)) = &mut app.dialog {
+            for code in [KeyCode::Right, KeyCode::Char('X')] {
+                editor.fields[0].handle(KeyEvent::new(code, KeyModifiers::NONE));
+            }
+        }
+        render(&mut terminal, &mut app, "bXeginning", "e");
+        if let Some(Dialog::EditAgent(editor)) = &mut app.dialog {
+            editor.fields[0].handle(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+            editor.fields[0].handle(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        }
+        render(&mut terminal, &mut app, "ending", "g");
+    }
+
+    #[test]
     fn coordinator_modes_keep_the_draft_hidden_until_insert() {
         let mut app = app();
         let client = HubClient::new("/unused".into());

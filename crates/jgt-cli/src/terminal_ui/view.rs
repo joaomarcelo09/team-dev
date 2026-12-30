@@ -1057,11 +1057,19 @@ fn edit_agent(frame: &mut Frame, area: Rect, agent: &AgentEditor, p: Colors) {
             let active = index == agent.field;
             let name = format!(" {} {label:<8}", if active { "›" } else { " " });
             let value = if active {
-                editor_lines(editor, p)
+                let spans = editor_lines(editor, p)
                     .into_iter()
                     .next()
                     .unwrap_or_default()
-                    .spans
+                    .spans;
+                let width = (area.width as usize).saturating_sub(Span::raw(name.clone()).width());
+                let mut cursor_width: usize = spans.iter().take(editor.cursor + 1).map(Span::width).sum();
+                let mut start = 0;
+                while cursor_width > width && start < editor.cursor && start < spans.len() {
+                    cursor_width = cursor_width.saturating_sub(spans[start].width());
+                    start += 1;
+                }
+                spans.into_iter().skip(start).collect()
             } else {
                 vec![Span::raw(clean(&editor.value()))]
             };
